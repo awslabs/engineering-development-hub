@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Calendar Versioning](https://calver.org/).
 
+## [Unreleased]
+
+### Fixes
+
+- Fixed NVIDIA GPU nodes on Ubuntu failing their bootstrap when the running kernel has no `linux-modules-extra` package, as on the Ubuntu 24.04 aws 7.0 kernel line. The GRID driver step now installs `linux-modules-extra-$(uname -r)` only when apt has a candidate for it, instead of retrying the install 10 times and stopping the bootstrap
+
 ## [26.11.0] - 2026-11-05
 
 ### Features

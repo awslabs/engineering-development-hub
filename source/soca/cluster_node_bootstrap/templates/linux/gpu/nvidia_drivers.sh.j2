@@ -56,7 +56,15 @@ function install_nvidia_grid_drivers () {
         packages_install vulkan-loader
     {% elif context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
         log_info "Installing additional packages for Ubuntu"
-        packages_install dkms linux-headers-$(uname -r) linux-modules-extra-$(uname -r) 
+        local _ubuntu_gpu_packages=(dkms "linux-headers-$(uname -r)")
+        # Some kernel lines ship no linux-modules-extra package (for example the 7.0 aws line on 24.04, where
+        # those modules are part of linux-modules). Install it only when apt has a candidate for it.
+        if apt-cache policy "linux-modules-extra-$(uname -r)" 2>/dev/null | grep -qE '^[[:space:]]+Candidate: [^(]'; then
+            _ubuntu_gpu_packages+=("linux-modules-extra-$(uname -r)")
+        else
+            log_info "linux-modules-extra-$(uname -r) has no install candidate on this kernel line, skipping it"
+        fi
+        packages_install "${_ubuntu_gpu_packages[@]}"
     {% endif %}
 
     local x_server_pid=$(cat /tmp/.X0-lock)
