@@ -27,10 +27,21 @@ from utils.cast import SocaCastEngine
 from utils.validators import Validators
 from utils.datamodels.hpc.scheduler import get_schedulers
 from utils.hpc.job_fetcher import SocaHpcJobFetcher
+from api.v1.scheduler.jobs import resolve_caller_job_scope
 from utils.hpc.job_controller import SocaHpcJobController
 from utils.hpc.job_submit import SocaHpcJobSubmit, SocaShellScriptSubmit
 
 logger = logging.getLogger("soca_logger")
+
+# A sequence number with an optional array index, and an optional ".<server>" suffix that is dropped.
+_JOB_ID_PATTERN = re.compile(r"^([0-9]+(?:\[[0-9]*\])?)(?:\.[A-Za-z0-9_.-]+)?$")
+
+
+def _local_job_id(job_id: str):
+    if not Validators.is_string_not_empty(value=job_id):
+        return None
+    _match = _JOB_ID_PATTERN.match(job_id)
+    return _match.group(1) if _match else None
 
 
 def _shell_interpreter_authorized(user):
@@ -65,7 +76,7 @@ class Job(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: admin
           - name: X-EDH-TOKEN
             in: header
@@ -73,7 +84,7 @@ class Job(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA authentication token
+            description: EDH authentication token
             example: abc123token
           - name: scheduler_id
             in: query
@@ -93,11 +104,20 @@ class Job(Resource):
             required: false
             description: Choose whether to serialize output. Recommended to set to true
             example: "true"
+          - name: include_finished
+            in: query
+            schema:
+              type: string
+              enum: ["true", "false"]
+              minLength: 1
+            required: false
+            description: Also return the job once it has finished
+            example: "true"
           - name: job_id
             in: query
             schema:
               type: string
-              pattern: '^[0-9]+\.[a-zA-Z0-9_.-]+$'
+              pattern: '^[0-9]+(\[[0-9]*\])?(\.[a-zA-Z0-9_.-]+)?$'
               minLength: 1
             required: true
             description: ID of the job to retrieve
@@ -140,16 +160,26 @@ class Job(Resource):
         parser.add_argument("job_id", type=str, location="args")
         parser.add_argument("scheduler_id", type=str, location="args")
         parser.add_argument("serialize", type=str, location="args")
+        parser.add_argument("include_finished", type=str, location="args")
         args = parser.parse_args()
         _job_id = args.get("job_id", "")
+        _include_cast = SocaCastEngine(data=args.get("include_finished")).cast_as(expected_type=bool)
+        _include_finished = (
+            _include_cast.get("message") is True
+            if _include_cast.get("success") is True
+            else False
+        )
         _scheduler_id = args.get("scheduler_id", "")
         logger.info(f"Get job information for job_id: {_job_id=} {_scheduler_id=}")
         if not _job_id:
             return SocaError.CLIENT_MISSING_PARAMETER(parameter="job_id").as_flask()
 
-        _scheduler_id = args.get("scheduler_id", "")
-        if not _job_id:
-            return SocaError.CLIENT_MISSING_PARAMETER(parameter="job_id").as_flask()
+        _job_id = _local_job_id(job_id=_job_id)
+        if _job_id is None:
+            return SocaError.GENERIC_ERROR(
+                helper="job_id is not valid, must be a job number on the selected scheduler, optionally with an array index",
+                status_code=400,
+            ).as_flask()
 
         _all_schedulers = get_schedulers()
         if not _scheduler_id:
@@ -157,7 +187,7 @@ class Job(Resource):
                 _scheduler = _all_schedulers[0]
             else:
                 logger.error(
-                    "There is more than 1 scheduler configured for this SOCA, scheduler_id must be set"
+                    "There is more than 1 scheduler configured for this cluster, scheduler_id must be set"
                 )
                 return SocaError.CLIENT_MISSING_PARAMETER(
                     parameter="scheduler_id"
@@ -177,10 +207,18 @@ class Job(Resource):
                 ).as_flask()
 
         _get_job = SocaHpcJobFetcher(scheduler_info=_scheduler).by_job_id(
-            job_id=_job_id
+            job_id=_job_id, include_finished=_include_finished
         )
 
         if _get_job.get("success") is True:
+            _allowed_owners = resolve_caller_job_scope().get("message").allowed_owners
+            if _allowed_owners is not None and any(
+                _job.job_owner not in _allowed_owners
+                for _job in (_get_job.get("message") or [])
+            ):
+                return SocaError.GENERIC_ERROR(
+                    helper=f"Job {_job_id} is not visible to you", status_code=403
+                ).as_flask()
             _serialize_output = SocaCastEngine(
                 data=_get_job.get("message")
             ).serialize_json()
@@ -215,7 +253,7 @@ class Job(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: admin
           - name: X-EDH-TOKEN
             in: header
@@ -223,7 +261,7 @@ class Job(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA authentication token
+            description: EDH authentication token
             example: abc123token
         requestBody:
           required: true
@@ -347,7 +385,7 @@ class Job(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: admin
           - name: X-EDH-TOKEN
             in: header
@@ -355,7 +393,7 @@ class Job(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA authentication token
+            description: EDH authentication token
             example: abc123token
         requestBody:
           required: true
@@ -368,7 +406,7 @@ class Job(Resource):
                 properties:
                   job_id:
                     type: string
-                    pattern: '^[0-9]+\.[a-zA-Z0-9_.-]+$'
+                    pattern: '^[0-9]+(\[[0-9]*\])?(\.[a-zA-Z0-9_.-]+)?$'
                     minLength: 1
                     description: ID of the job to delete
                     example: "123"
@@ -414,6 +452,13 @@ class Job(Resource):
         if not _job_id:
             return SocaError.CLIENT_MISSING_PARAMETER(parameter="job_id").as_flask()
 
+        _job_id = _local_job_id(job_id=_job_id)
+        if _job_id is None:
+            return SocaError.GENERIC_ERROR(
+                helper="job_id is not valid, must be a job number on the selected scheduler, optionally with an array index",
+                status_code=400,
+            ).as_flask()
+
         _all_schedulers = get_schedulers()
         if not _scheduler_id:
             if len(_all_schedulers) == 1:
@@ -421,7 +466,7 @@ class Job(Resource):
                 _scheduler_id = _scheduler.identifier
             else:
                 logger.error(
-                    "There is more than 1 scheduler configured for this SOCA, scheduler_id must be set"
+                    "There is more than 1 scheduler configured for this cluster, scheduler_id must be set"
                 )
                 return SocaError.CLIENT_MISSING_PARAMETER(
                     parameter="scheduler_id"
@@ -455,7 +500,18 @@ class Job(Resource):
                     helper=f"Job {_job_id} not found"
                 ).as_flask()
 
-            _job_info = _get_job_info.get("message")[0]
+            # The owner check and the delete must act on the same job object.
+            _requested = [
+                _job
+                for _job in _get_job_info.get("message")
+                if f"{_job.job_id}" == _job_id
+            ]
+            if not Validators.is_list_length_equal_of(value=_requested, number=1):
+                return SocaError.GENERIC_ERROR(
+                    helper=f"Job {_job_id} did not resolve to a single job on {_scheduler_id}"
+                ).as_flask()
+
+            _job_info = _requested[0]
             _job_owner = _job_info.job_owner
             _request_user = request.headers.get("X-EDH-USER")
             if _request_user is None:

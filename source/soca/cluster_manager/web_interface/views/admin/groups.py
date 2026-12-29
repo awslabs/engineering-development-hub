@@ -12,14 +12,25 @@
 ######################################################################################################################
 
 import logging
+from urllib.parse import quote
 import config
 from flask import render_template, Blueprint, request, redirect, session, flash
 from flask_babel import gettext as _
-from requests import get, post, delete, put
+from utils.http_client import SocaHttpClient
+from utils.validators import Validators
 from decorators import login_required, admin_only, feature_flag, directory_writable, directory_is_externally_owned
 
 logger = logging.getLogger("soca_logger")
 admin_groups = Blueprint("admin_groups", __name__, template_folder="templates")
+
+
+def _group_api() -> SocaHttpClient:
+    """Client for /api/ldap/group acting as the signed-in admin, so the API runs
+    its own authorization against them rather than the cluster root key."""
+    return SocaHttpClient(
+        endpoint="/api/ldap/group",
+        headers={"X-EDH-TOKEN": session["api_key"], "X-EDH-USER": session["user"]},
+    )
 
 
 @admin_groups.route("/admin/groups", methods=["GET"])
@@ -31,16 +42,36 @@ def index():
     # typeaheads against /api/ldap/users?q= and /api/ldap/groups?q=, so this
     # view no longer fetches the full user/group lists (which at scale shipped
     # thousands of <option> nodes per page).
-    all_groups = []
-    all_users = []
+    _checked_group = request.args.get("checked_group")
+    _group_dn = None
+    _members = None
+
+    if Validators.is_string_not_empty(value=_checked_group):
+        _group = _group_api().get(params={"group": _checked_group})
+        if _group.get("success") is not True:
+            flash(
+                _(
+                    "Could not read membership of %(group)s: %(reason)s",
+                    group=_checked_group,
+                    reason=_group.get("message"),
+                ),
+                "error",
+            )
+            _checked_group = None
+        else:
+            _payload = _group.get("message")
+            _group_dn = _payload.get("group_dn")
+            _members = _payload.get("member_details") or []
 
     return render_template(
         "admin/groups.html",
-        sudoers=session["sudoers"],
-        all_groups=sorted(all_groups),
-        all_users=sorted(all_users),
+        page="admin_groups",
         directory=config.Config.DIRECTORY_AUTH_PROVIDER,
         directory_read_only=directory_is_externally_owned(),
+        active_tab="check" if _checked_group else "create",
+        checked_group=_checked_group,
+        checked_group_dn=_group_dn,
+        group_members=_members,
     )
 
 
@@ -50,25 +81,23 @@ def index():
 @feature_flag(flag_name="USERS_GROUPS_MANAGEMENT", mode="view")
 @directory_writable(mode="view")
 def create_group():
-    group_name = request.form.get("group_name")
-    members = request.form.getlist("members")
-    create_group = post(
-        config.Config.FLASK_ENDPOINT + "/api/ldap/group",
-        headers={"X-EDH-TOKEN": session["api_key"], "X-EDH-USER": session["user"]},
-        data={"group": group_name, "members": ",".join(members)},
-        verify=False,
-    )  # nosec
+    _group_name = request.form.get("group_name")
+    _members = request.form.getlist("members")
+    _create = _group_api().post(
+        data={"group": _group_name, "members": ",".join(_members)}
+    )
 
-    if create_group.status_code == 200:
-        flash(_("Group ") + group_name + " created successfully", "success")
-    else:
-        flash(_(
-            "Error while creating ")
-            + group_name
-            + " because of "
-            + create_group.json()["message"],
+    if _create.get("success") is not True:
+        flash(
+            _(
+                "Could not create group %(group)s: %(reason)s",
+                group=_group_name,
+                reason=_create.get("message"),
+            ),
             "error",
         )
+    else:
+        flash(_("Group %(group)s created", group=_group_name), "success")
 
     return redirect("/admin/groups")
 
@@ -79,28 +108,26 @@ def create_group():
 @feature_flag(flag_name="USERS_GROUPS_MANAGEMENT", mode="view")
 @directory_writable(mode="view")
 def delete_group():
-    group = str(request.form.get("group_to_delete"))
-    if session["user"] == group:  # user group name is <username>group
+    _group = request.form.get("group_to_delete")
+    # A user's own group owns their home directory and their primary GID.
+    _own_group = f"{session['user']}{config.Config.DIRECTORY_GROUP_NAME_SUFFIX}"
+    if _group in [session["user"], _own_group]:
         flash(_("You cannot delete your own group."), "error")
         return redirect("/admin/groups")
 
-    group_to_delete = delete(
-        config.Config.FLASK_ENDPOINT + "/api/ldap/group",
-        headers={"X-EDH-TOKEN": session["api_key"], "X-EDH-USER": session["user"]},
-        data={"group": group},
-        verify=False,
-    )  # nosec
+    _delete = _group_api().delete(data={"group": _group})
 
-    if group_to_delete.status_code == 200:
-        flash(_("Group: ") + group + " has been deleted correctly", "success")
-    else:
-        flash(_(
-            "Could not delete group: ")
-            + group
-            + ". Check trace: "
-            + str(group_to_delete.text),
+    if _delete.get("success") is not True:
+        flash(
+            _(
+                "Could not delete group %(group)s: %(reason)s",
+                group=_group,
+                reason=_delete.get("message"),
+            ),
             "error",
         )
+    else:
+        flash(_("Group %(group)s deleted", group=_group), "success")
 
     return redirect("/admin/groups")
 
@@ -110,29 +137,10 @@ def delete_group():
 @admin_only
 @feature_flag(flag_name="USERS_GROUPS_MANAGEMENT", mode="view")
 def check_group():
-    group = str(request.form.get("group"))
-    check_group = get(
-        config.Config.FLASK_ENDPOINT + "/api/ldap/group",
-        headers={"X-EDH-TOKEN": session["api_key"], "X-EDH-USER": session["user"]},
-        params={"group": group},
-        verify=False,
-    )  # nosec
-
-    if check_group.status_code == 200:
-        members = check_group.json()["message"]["members"]
-        if members.__len__() == 0:
-            members = ["No member found."]
-        flash(_("List of users of ") + group + ": <hr> " + " ".join(members), "success")
-    else:
-        flash(_(
-            "Could not check group membership: ")
-            + group
-            + ". Check trace: "
-            + check_group.json()["message"],
-            "error",
-        )
-
-    return redirect("/admin/groups")
+    # Membership is a result set, not a notification, so the lookup lands on a
+    # GET the admin can refresh and bookmark and index() renders it as a table.
+    _group = request.form.get("group") or ""
+    return redirect(f"/admin/groups?checked_group={quote(_group)}")
 
 
 @admin_groups.route("/admin/manage_group", methods=["POST"])
@@ -141,19 +149,30 @@ def check_group():
 @feature_flag(flag_name="USERS_GROUPS_MANAGEMENT", mode="view")
 @directory_writable(mode="view")
 def manage_group():
-    group = request.form.get("group")
-    user = request.form.get("user")
-    action = request.form.get("action")
-    update_group = put(
-        config.Config.FLASK_ENDPOINT + "/api/ldap/group",
-        headers={"X-EDH-TOKEN": session["api_key"], "X-EDH-USER": session["user"]},
-        data={"group": group, "user": user, "action": action},
-        verify=False,
-    )  # nosec
+    _group = request.form.get("group")
+    _user = request.form.get("user")
+    _action = request.form.get("action")
+    _update = _group_api().put(
+        data={"group": _group, "user": _user, "action": _action}
+    )
 
-    if update_group.status_code == 200:
-        flash(_("Group update successfully"), "success")
+    if _update.get("success") is not True:
+        flash(
+            _(
+                "Could not update %(group)s: %(reason)s",
+                group=_group,
+                reason=_update.get("message"),
+            ),
+            "error",
+        )
+    elif _action == "remove":
+        flash(_("%(user)s removed from %(group)s", user=_user, group=_group), "success")
     else:
-        flash(_("Unable to update group: ") + update_group.json()["message"], "error")
+        flash(_("%(user)s added to %(group)s", user=_user, group=_group), "success")
+
+    # Returning to the membership table keeps the admin on the result they were
+    # working from instead of resetting the page.
+    if request.form.get("return_to") == "check":
+        return redirect(f"/admin/groups?checked_group={quote(_group or '')}")
 
     return redirect("/admin/groups")

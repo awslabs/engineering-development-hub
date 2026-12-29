@@ -39,6 +39,253 @@
       fi
     }
 
+    function fsx_ontap_assert_admin_group_exists () {
+      # FSx creates the SVM's computer object BEFORE it validates the file
+      # system administrators group, so a group that does not resolve leaves
+      # that object behind and every retry of the same join then fails on the
+      # duplicate. Resolve the group here, while nothing has been created.
+      #
+      # Fatal only when a search that RAN matched nothing. A search that could
+      # not run reports that the group was unchecked and the join proceeds.
+      local ADMIN_GROUP="${1}"
+      local BIND_USER="${2}"
+      local BIND_PASSWORD="${3}"
+      local DOMAIN_NAME="${4}"
+      local DC_HOST="${5}"
+      local SEARCH_BASE="${6}"
+      local LDAP_ENDPOINT="${7}"
+
+      if [[ -z "${ADMIN_GROUP}" ]]; then
+        log_info "No file system administrators group configured; FSx applies the domain's Domain Admins group"
+        return 0
+      fi
+
+      if [[ -z "${SEARCH_BASE}" || -z "${DC_HOST}" || -z "${DOMAIN_NAME}" ]]; then
+        log_warning "Cannot verify file system administrators group '${ADMIN_GROUP}': no search base, domain controller or domain name resolved. The group was NOT checked."
+        return 0
+      fi
+
+      if ! verify_package_installed openldap-clients && ! command -v ldapsearch >/dev/null 2>&1; then
+        log_warning "Cannot verify file system administrators group '${ADMIN_GROUP}': ldapsearch is not installed. The group was NOT checked."
+        return 0
+      fi
+
+      # -y reads the password from a file so it is not in the process list.
+      #
+      # edh_temp_file, not mktemp: the bootstrap runs as root and /tmp is
+      # world-writable, so the file holding this bind password must not sit
+      # there. The helper returns a status rather than aborting; without the
+      # file there is no way to bind, so a refusal reports the group as
+      # unchecked, which is this function's contract for a search that could
+      # not run.
+      local PW_FILE
+      if ! PW_FILE=$(edh_temp_file); then
+        log_warning "Cannot verify file system administrators group '${ADMIN_GROUP}': no private temporary file for the bind password. The group was NOT checked."
+        return 0
+      fi
+      printf '%s' "${BIND_PASSWORD}" > "${PW_FILE}"
+
+      # Prefer the directory's configured endpoint when it is ldaps://. A DC
+      # that requires LDAP signing refuses the unsigned simple bind ldap://
+      # makes, which would degrade this check to a skip on exactly the
+      # directories the join change exists for. Certificate validation stays
+      # on, so an LDAPS endpoint the host does not trust falls through to
+      # ldap:// instead of being accepted.
+      local LDAP_URIS=()
+      if [[ "${LDAP_ENDPOINT}" == ldaps://* ]]; then
+        LDAP_URIS+=("${LDAP_ENDPOINT}")
+      fi
+      LDAP_URIS+=("ldap://${DC_HOST}")
+
+      # Same reasoning as PW_FILE above, with a softer degrade: this file only
+      # carries ldapsearch's stderr for one log line, so a refused temp base
+      # costs the detail and nothing else.
+      local LDAP_STDERR
+      if ! LDAP_STDERR=$(edh_temp_file); then
+        log_warning "Could not create a private temporary file; the group lookup's stderr will not be reported"
+        LDAP_STDERR=""
+      fi
+      local LDAP_STDERR_SINK="${LDAP_STDERR:-/dev/null}"
+      # Declare first, assign second: `local X=$(cmd)` returns the status of
+      # the local builtin, which would make the rc check unreachable.
+      local GROUP_ENTRY
+      local LDAP_RC=1
+      local LDAP_URI
+      for LDAP_URI in "${LDAP_URIS[@]}"; do
+        GROUP_ENTRY=$(ldapsearch -x -LLL \
+          -H "${LDAP_URI}" \
+          -D "${BIND_USER}@${DOMAIN_NAME}" -y "${PW_FILE}" \
+          -b "${SEARCH_BASE}" \
+          "(&(objectClass=group)(|(sAMAccountName=${ADMIN_GROUP})(cn=${ADMIN_GROUP})))" dn 2>"${LDAP_STDERR_SINK}")
+        LDAP_RC=$?
+        if [[ ${LDAP_RC} -eq 0 ]]; then
+          break
+        fi
+        if [[ -n "${LDAP_STDERR}" ]]; then
+          log_info "Group lookup over ${LDAP_URI} exited ${LDAP_RC} ($(tr -d '\n' < "${LDAP_STDERR}" | cut -c1-200))"
+        else
+          log_info "Group lookup over ${LDAP_URI} exited ${LDAP_RC}"
+        fi
+      done
+      rm -f "${PW_FILE}"
+
+      if [[ ${LDAP_RC} -ne 0 ]]; then
+        log_warning "Cannot verify file system administrators group '${ADMIN_GROUP}': no LDAP endpoint answered (tried ${LDAP_URIS[*]}). The group was NOT checked."
+        [[ -n "${LDAP_STDERR}" ]] && rm -f "${LDAP_STDERR}"
+        return 0
+      fi
+      # Guarded on non-empty: LDAP_STDERR is empty when edh_temp_file refused,
+      # and the redirect used LDAP_STDERR_SINK, so /dev/null never reaches rm.
+      [[ -n "${LDAP_STDERR}" ]] && rm -f "${LDAP_STDERR}"
+
+      # A matched entry, not just output: a subtree search rooted at the domain
+      # base makes AD return LDIF `ref:` continuation references for the
+      # subordinate naming contexts, which -LLL does not suppress, so a
+      # non-empty result does not mean the group was found. Filtered here
+      # rather than by piping ldapsearch, which would replace LDAP_RC.
+      if ! grep -q '^dn:' <<< "${GROUP_ENTRY}"; then
+        exit_fail "File system administrators group '${ADMIN_GROUP}' does not exist in ${DOMAIN_NAME} under ${SEARCH_BASE}. FSx creates the SVM computer object before validating this group, so the join would leave an orphan object in AD and every retry would then fail as a duplicate. Correct it with: edhctl filesystems update -n <filesystem> --key svm_file_system_administrators_group --value '<an existing AD group>'"
+      fi
+
+      log_info "File system administrators group '${ADMIN_GROUP}' resolves in ${DOMAIN_NAME}"
+    }
+
+    function fsx_ontap_assert_svm_netbios_free () {
+      # Named "assert" to sit beside fsx_ontap_assert_admin_group_exists, but
+      # the two differ on purpose: that one is fatal when a search that ran
+      # found nothing, this one is never fatal at all.
+      #
+      # A NetBIOS name already held anywhere in the forest makes FSx refuse the
+      # join, and FSx reports that only as MISCONFIGURED, after five attempts
+      # and roughly 25 minutes, naming no object. Read the forest-wide index
+      # first so the holder is in the log at second zero instead of being
+      # inferred from AD afterwards.
+      #
+      # Never fatal. Reporting is the whole value here: a hit may be a third
+      # party's object, which FSx will refuse, or this SVM's own leftover from
+      # a failed attempt, which it cannot tell apart from here -- see the
+      # comment on the hit itself. Aborting on the second case would dead-end
+      # the documented recovery. A search that could not run says so, for the
+      # same reason: the FSx call remains the authoritative answer either way.
+      local SVM_NETBIOS="${1}"
+      local BIND_USER="${2}"
+      local BIND_PASSWORD="${3}"
+      local DOMAIN_NAME="${4}"
+
+      if [[ -z "${SVM_NETBIOS}" || -z "${DOMAIN_NAME}" ]]; then
+        log_warning "Cannot check whether NetBIOS name '${SVM_NETBIOS}' is free: no name or no domain name resolved. The name was NOT checked."
+        return 0
+      fi
+
+      if ! verify_package_installed openldap-clients && ! command -v ldapsearch >/dev/null 2>&1; then
+        log_warning "Cannot check whether NetBIOS name '${SVM_NETBIOS}' is free: ldapsearch is not installed. The name was NOT checked."
+        return 0
+      fi
+
+      # The global catalog, not a domain controller. AD enforces computer
+      # sAMAccountName uniqueness forest-wide, so a name held in a sibling
+      # domain still refuses the join and a domain-scoped search would miss it.
+      local GC_HOST
+      GC_HOST=$(dig +short SRV "_gc._tcp.${DOMAIN_NAME}" 2>/dev/null | awk 'NR==1 { sub(/\.$/,"",$4); print $4 }')
+      if [[ -z "${GC_HOST}" ]]; then
+        log_warning "Cannot check whether NetBIOS name '${SVM_NETBIOS}' is free: no _gc._tcp.${DOMAIN_NAME} SRV record. The name was NOT checked."
+        return 0
+      fi
+
+      # ldaps://:3269 before ldap://:3268, for the same reason the group check
+      # prefers the LDAPS endpoint: a DC that requires LDAP signing refuses the
+      # unsigned simple bind ldap:// makes, which would degrade this check to a
+      # skip on exactly the directories it exists for. Certificate validation
+      # stays on, so a global catalog the host does not trust falls through to
+      # ldap:// rather than being accepted.
+      local LDAP_URIS=("ldaps://${GC_HOST}:3269" "ldap://${GC_HOST}:3268")
+
+      # edh_temp_file, not mktemp: the bootstrap runs as root and /tmp is
+      # world-writable, so a predictable name there is a name an unprivileged
+      # user can pre-create as a symlink. The helper returns a status rather
+      # than aborting, and this function is documented not to abort, so a
+      # refused temp base costs the stderr detail below and nothing else.
+      local LDAP_STDERR
+      if ! LDAP_STDERR=$(edh_temp_file); then
+        log_warning "Could not create a private temporary file; the global catalog lookup's stderr will not be reported"
+        LDAP_STDERR=""
+      fi
+      local LDAP_STDERR_SINK="${LDAP_STDERR:-/dev/null}"
+      # Declare first, assign second: `local X=$(cmd)` returns the status of
+      # the local builtin, which would make the rc check unreachable.
+      local HOLDER
+      local LDAP_RC=1
+      local LDAP_URI
+      for LDAP_URI in "${LDAP_URIS[@]}"; do
+        log_info "Checking whether NetBIOS name ${SVM_NETBIOS} is already in use, via ${LDAP_URI}"
+        # The password reaches ldapsearch on a pipe, so it is in neither the
+        # process list nor a file. Re-piped each iteration because /dev/stdin
+        # is readable once.
+        #
+        # An empty base DN with subtree scope is how the global catalog is
+        # searched across every domain in the forest at once.
+        HOLDER=$(printf '%s' "${BIND_PASSWORD}" \
+          | ldapsearch -x -LLL -o nettimeout=15 -o ldif-wrap=no \
+              -H "${LDAP_URI}" \
+              -D "${BIND_USER}@${DOMAIN_NAME}" -y /dev/stdin \
+              -b "" -s sub "(sAMAccountName=${SVM_NETBIOS}\$)" \
+              dn whenCreated dNSHostName 2>"${LDAP_STDERR_SINK}")
+        LDAP_RC=$?
+        if [[ ${LDAP_RC} -eq 0 ]]; then
+          break
+        fi
+        if [[ -n "${LDAP_STDERR}" ]]; then
+          log_info "NetBIOS name lookup over ${LDAP_URI} exited ${LDAP_RC} ($(tr -d '\n' < "${LDAP_STDERR}" | cut -c1-200))"
+        else
+          log_info "NetBIOS name lookup over ${LDAP_URI} exited ${LDAP_RC}"
+        fi
+      done
+
+      if [[ ${LDAP_RC} -ne 0 ]]; then
+        log_warning "Cannot check whether NetBIOS name '${SVM_NETBIOS}' is free: no global catalog endpoint answered (tried ${LDAP_URIS[*]}). The name was NOT checked."
+        [[ -n "${LDAP_STDERR}" ]] && rm -f "${LDAP_STDERR}"
+        return 0
+      fi
+      # Guarded on non-empty: LDAP_STDERR is empty when edh_temp_file refused,
+      # and the redirect used LDAP_STDERR_SINK, so /dev/null never reaches rm.
+      [[ -n "${LDAP_STDERR}" ]] && rm -f "${LDAP_STDERR}"
+
+      # A matched entry, not merely output: a subtree search makes AD return
+      # LDIF `ref:` continuation references, which -LLL does not suppress, so a
+      # non-empty result is not proof that a holder exists. Treating output as
+      # proof would fail a join that had no conflict at all.
+      if ! grep -q '^dn:' <<< "${HOLDER}"; then
+        log_info "NetBIOS name ${SVM_NETBIOS} is not in use anywhere in the ${DOMAIN_NAME} forest"
+        return 0
+      fi
+
+      # Not fatal, deliberately. A name held in the forest is usually a third
+      # party's object, in which case FSx will refuse the join and this log
+      # line is why. But it is also exactly what this SVM's OWN leftover looks
+      # like: FSx creates the computer object before it validates the
+      # administrators group, so a join that failed on that validation leaves
+      # an object whose sAMAccountName is this very value. From here those two
+      # cases are indistinguishable -- same name, same domain, and a sibling
+      # cluster's object would sit in the same OU.
+      #
+      # Aborting would turn the documented recovery, re-running the filesystem
+      # mount, into a dead end for the case that is most likely to reach this
+      # code at all: a retry. So this reports and stands aside, which is the
+      # same contract the rest of this function already follows. The holder is
+      # named at second zero either way, which was the point; the FSx call
+      # remains the authority on whether the join can proceed.
+      log_warning "NetBIOS name ${SVM_NETBIOS} is already present in the ${DOMAIN_NAME} forest. The existing object is:"
+      while IFS= read -r _HOLDER_LINE; do
+        [[ -z "${_HOLDER_LINE}" ]] && continue
+        # Referrals are naming contexts, not the object; keep them out of a
+        # dump an operator is meant to read.
+        [[ "${_HOLDER_LINE}" == ref:* ]] && continue
+        log_warning "    ${_HOLDER_LINE}"
+      done <<< "${HOLDER}"
+      log_warning "Two things look like this. If that object is a leftover from an earlier join attempt by this same filesystem, delete it and re-run the filesystem mount -- check whenCreated above against when this filesystem was created. If it belongs to anything else, Amazon FSx will refuse this join, and the fix is a name unique to the directory: edhctl filesystems update -n <filesystem> -k svm_netbios_name -v <NAME> --force , then re-run the filesystem mount."
+      return 0
+    }
+
     function fsx_ontap_svm_domain_join () {
       # Join the SVM to Active Directory from here, not from CloudFormation.
       # AWS::FSx::StorageVirtualMachine creates the SVM and joins it as one
@@ -64,10 +311,15 @@
 
       # Read at RUNTIME, not from jinja context: this template renders at CDK
       # time, before the directory's SSM keys exist.
+      #
+      # --quiet-error on every get-parameter below: aws_cli prints a
+      # non-throttling error to STDOUT, so without it an absent parameter is
+      # captured as "An error occurred (ParameterNotFound) ..." -- a non-empty
+      # value that defeats the emptiness guards and is sent to FSx verbatim.
       local DS_SSM_BASE="/edh/{{ context.get("/configuration/ClusterId") }}/configuration/UserDirectory"
-      local DS_DOMAIN_NAME=$(aws_cli ssm get-parameter --name "${DS_SSM_BASE}/domain_name" --query "Parameter.Value" --output text 2>/dev/null)
-      local DS_SECRET_ARN=$(aws_cli ssm get-parameter --name "${DS_SSM_BASE}/service_account_secret_arn" --query "Parameter.Value" --output text 2>/dev/null)
-      local DS_DC_IPS_RAW=$(aws_cli ssm get-parameter --name "${DS_SSM_BASE}/domain_controller_ips" --query "Parameter.Value" --output text 2>/dev/null)
+      local DS_DOMAIN_NAME=$(aws_cli --quiet-error ssm get-parameter --name "${DS_SSM_BASE}/domain_name" --query "Parameter.Value" --output text 2>/dev/null)
+      local DS_SECRET_ARN=$(aws_cli --quiet-error ssm get-parameter --name "${DS_SSM_BASE}/service_account_secret_arn" --query "Parameter.Value" --output text 2>/dev/null)
+      local DS_DC_IPS_RAW=$(aws_cli --quiet-error ssm get-parameter --name "${DS_SSM_BASE}/domain_controller_ips" --query "Parameter.Value" --output text 2>/dev/null)
 
       for DS_VALUE in "DS_DOMAIN_NAME" "DS_SECRET_ARN" "DS_DC_IPS_RAW"; do
         if [[ "${!DS_VALUE}" == "None" ]]; then
@@ -86,14 +338,14 @@
         exit_fail "Unable to join SVM ${FSX_SVM_NAME}: domain_controller_ips did not parse as a JSON array (raw value: ${DS_DC_IPS_RAW})"
       fi
 
-      local SVM_NETBIOS=$(aws_cli ssm get-parameter --name "${FS_SSM_BASE}/svm_netbios_name" --query "Parameter.Value" --output text 2>/dev/null)
-      local SVM_OU=$(aws_cli ssm get-parameter --name "${FS_SSM_BASE}/svm_organizational_unit" --query "Parameter.Value" --output text 2>/dev/null)
+      local SVM_NETBIOS=$(aws_cli --quiet-error ssm get-parameter --name "${FS_SSM_BASE}/svm_netbios_name" --query "Parameter.Value" --output text 2>/dev/null)
+      local SVM_OU=$(aws_cli --quiet-error ssm get-parameter --name "${FS_SSM_BASE}/svm_organizational_unit" --query "Parameter.Value" --output text 2>/dev/null)
       # Fall back to the directory-wide chain when this filesystem names no OU:
       # computer_ou/storage, then computer_ou/default. The per-filesystem key
       # keeps precedence so an existing config does not change meaning.
       if [[ -z "${SVM_OU}" || "${SVM_OU}" == "None" ]]; then
         for _OU_KEY in "computer_ou/storage" "computer_ou/default"; do
-          SVM_OU=$(aws_cli ssm get-parameter --name "${DS_SSM_BASE}/${_OU_KEY}" --query "Parameter.Value" --output text 2>/dev/null)
+          SVM_OU=$(aws_cli --quiet-error ssm get-parameter --name "${DS_SSM_BASE}/${_OU_KEY}" --query "Parameter.Value" --output text 2>/dev/null)
           if [[ -n "${SVM_OU}" && "${SVM_OU}" != "None" ]]; then
             log_info "SVM OU not set for this filesystem; using ${DS_SSM_BASE}/${_OU_KEY} (${SVM_OU})"
             break
@@ -101,21 +353,53 @@
           SVM_OU=""
         done
       fi
-      local SVM_ADMIN_GROUP=$(aws_cli ssm get-parameter --name "${FS_SSM_BASE}/svm_file_system_administrators_group" --query "Parameter.Value" --output text 2>/dev/null)
+      local SVM_ADMIN_GROUP=$(aws_cli --quiet-error ssm get-parameter --name "${FS_SSM_BASE}/svm_file_system_administrators_group" --query "Parameter.Value" --output text 2>/dev/null)
+      [[ "${SVM_ADMIN_GROUP}" == "None" ]] && SVM_ADMIN_GROUP=""
+
+      # A filesystem may name its own join account, of the same shape as the
+      # directory service account. Unset: the directory-wide one is used.
+      local SVM_SECRET_ARN=$(aws_cli --quiet-error ssm get-parameter --name "${FS_SSM_BASE}/svm_service_account_secret_arn" --query "Parameter.Value" --output text 2>/dev/null)
+      [[ "${SVM_SECRET_ARN}" == "None" ]] && SVM_SECRET_ARN=""
+      local JOIN_SECRET_ARN="${DS_SECRET_ARN}"
+      if [[ -n "${SVM_SECRET_ARN}" ]]; then
+        JOIN_SECRET_ARN="${SVM_SECRET_ARN}"
+        log_info "Using the service account in ${SVM_SECRET_ARN}, from ${FS_SSM_BASE}/svm_service_account_secret_arn"
+      fi
 
       if [[ -z "${SVM_NETBIOS}" || "${SVM_NETBIOS}" == "None" ]]; then
         exit_fail "Unable to join SVM ${FSX_SVM_NAME}: ${FS_SSM_BASE}/svm_netbios_name is not set"
       fi
 
-      local DS_ADMIN_SECRET=$(get_secret "${DS_SECRET_ARN}")
+      local DS_ADMIN_SECRET=$(get_secret "${JOIN_SECRET_ARN}")
       local DS_ADMIN_USER=$(echo "${DS_ADMIN_SECRET}" | jq -r ". | fromjson.username // empty")
       local DS_ADMIN_PASSWORD=$(echo "${DS_ADMIN_SECRET}" | jq -r ". | fromjson.password // empty")
       # The secret stores the UPN; FSx wants the bare sAMAccountName.
       DS_ADMIN_USER="${DS_ADMIN_USER%%@*}"
 
       if [[ -z "${DS_ADMIN_USER}" || -z "${DS_ADMIN_PASSWORD}" ]]; then
-        exit_fail "Unable to join SVM ${FSX_SVM_NAME}: no username/password in ${DS_SECRET_ARN}"
+        exit_fail "Unable to join SVM ${FSX_SVM_NAME}: no username/password in ${JOIN_SECRET_ARN}"
       fi
+
+      # Before the group check so its finding is in the log first, and because
+      # it needs none of the parameters the group check reads below.
+      fsx_ontap_assert_svm_netbios_free \
+        "${SVM_NETBIOS}" \
+        "${DS_ADMIN_USER}" \
+        "${DS_ADMIN_PASSWORD}" \
+        "${DS_DOMAIN_NAME}"
+
+      local DS_DOMAIN_BASE=$(aws_cli --quiet-error ssm get-parameter --name "${DS_SSM_BASE}/domain_base" --query "Parameter.Value" --output text 2>/dev/null)
+      [[ "${DS_DOMAIN_BASE}" == "None" ]] && DS_DOMAIN_BASE=""
+      local DS_ENDPOINT=$(aws_cli --quiet-error ssm get-parameter --name "${DS_SSM_BASE}/endpoint" --query "Parameter.Value" --output text 2>/dev/null)
+      [[ "${DS_ENDPOINT}" == "None" ]] && DS_ENDPOINT=""
+      fsx_ontap_assert_admin_group_exists \
+        "${SVM_ADMIN_GROUP}" \
+        "${DS_ADMIN_USER}" \
+        "${DS_ADMIN_PASSWORD}" \
+        "${DS_DOMAIN_NAME}" \
+        "$(echo "${DS_DC_IPS}" | jq -r '.[0] // empty')" \
+        "${DS_DOMAIN_BASE}" \
+        "${DS_ENDPOINT}"
 
       # vserver cifs security modify -vserver <svm> -session-security-for-ad-ldap sign
       log_info "Setting session-security-for-ad-ldap=sign on ${FSX_SVM_NAME} before the domain join"
@@ -170,6 +454,10 @@
            )
          }')
 
+      # The request as sent, password removed: a MISCONFIGURED result reports
+      # nothing about the OU, the group or the domain controllers FSx was given.
+      log_info "SVM ${FSX_SVM_NAME} join request: $(echo "${JOIN_CONFIG}" | jq -c '.SelfManagedActiveDirectoryConfiguration.Password = "<redacted>"')"
+
       # The join is asynchronous and not reliably first-time, so it is retried.
       # A failed join leaves the SVM MISCONFIGURED, but that is recoverable: a
       # later update-storage-virtual-machine with the same configuration joins
@@ -182,6 +470,10 @@
       # Stays UNKNOWN if every update was rejected or no describe returned a
       # lifecycle; checked after the loop to report that case distinctly.
       local SVM_LIFECYCLE="UNKNOWN"
+      # Attempt 1's reason is the diagnostic one: a later attempt reports why
+      # the RETRY failed, which is often the computer object the first attempt
+      # left behind rather than the original cause.
+      local SVM_FIRST_REASON=""
       while [[ ${JOIN_ATTEMPT} -lt ${JOIN_MAX_ATTEMPTS} ]]; do
         JOIN_ATTEMPT=$((JOIN_ATTEMPT + 1))
         log_info "Joining SVM ${FSX_SVM_NAME} (${SVM_NETBIOS}) to ${DS_DOMAIN_NAME}, attempt ${JOIN_ATTEMPT}/${JOIN_MAX_ATTEMPTS}"
@@ -194,16 +486,28 @@
         if [[ -z "${AWS_BIN}" ]]; then
           exit_fail "Unable to join SVM ${FSX_SVM_NAME}: aws CLI is not on PATH"
         fi
-        local JOIN_STDERR="/tmp/.edh_svm_join_err.$$"
+        # edh_temp_file, not mktemp: /tmp is world-writable and this runs as
+        # root. A refused temp base costs the rejection text in the warning
+        # below; the attempt itself still runs and the loop still retries.
+        local JOIN_STDERR
+        if ! JOIN_STDERR=$(edh_temp_file); then
+          log_warning "Could not create a private temporary file; a rejected update-storage-virtual-machine call will not report its reason"
+          JOIN_STDERR=""
+        fi
+        local JOIN_STDERR_SINK="${JOIN_STDERR:-/dev/null}"
         if ! "${AWS_BIN}" --region "{{ context.get("/configuration/Region") }}" fsx update-storage-virtual-machine \
              --storage-virtual-machine-id "${FSX_SVM_ID}" \
-             --active-directory-configuration "${JOIN_CONFIG}" >/dev/null 2>"${JOIN_STDERR}"; then
-          log_warning "update-storage-virtual-machine was rejected for ${FSX_SVM_NAME} on attempt ${JOIN_ATTEMPT}: $(tr -d '\n' < "${JOIN_STDERR}" | cut -c1-300)"
-          rm -f "${JOIN_STDERR}"
+             --active-directory-configuration "${JOIN_CONFIG}" >/dev/null 2>"${JOIN_STDERR_SINK}"; then
+          if [[ -n "${JOIN_STDERR}" ]]; then
+            log_warning "update-storage-virtual-machine was rejected for ${FSX_SVM_NAME} on attempt ${JOIN_ATTEMPT}: $(tr -d '\n' < "${JOIN_STDERR}" | cut -c1-300)"
+          else
+            log_warning "update-storage-virtual-machine was rejected for ${FSX_SVM_NAME} on attempt ${JOIN_ATTEMPT}; its reason was not captured"
+          fi
+          [[ -n "${JOIN_STDERR}" ]] && rm -f "${JOIN_STDERR}"
           sleep 30
           continue
         fi
-        rm -f "${JOIN_STDERR}"
+        [[ -n "${JOIN_STDERR}" ]] && rm -f "${JOIN_STDERR}"
 
         local JOIN_WAITED=0
         SVM_LIFECYCLE="UNKNOWN"
@@ -222,6 +526,7 @@
 
           if [[ "${SVM_LIFECYCLE}" == "MISCONFIGURED" ]]; then
             local SVM_REASON=$(echo "${SVM_STATE}" | jq -r '.StorageVirtualMachines[0].LifecycleTransitionReason.Message // "no reason reported"')
+            [[ -z "${SVM_FIRST_REASON}" ]] && SVM_FIRST_REASON="${SVM_REASON}"
             log_warning "SVM ${FSX_SVM_NAME} (${FSX_SVM_ID}) reached MISCONFIGURED on attempt ${JOIN_ATTEMPT}/${JOIN_MAX_ATTEMPTS}. FSx reported: ${SVM_REASON}"
             break
           fi
@@ -242,7 +547,7 @@
         exit_fail "Unable to join SVM ${FSX_SVM_NAME} (${FSX_SVM_ID}) to ${DS_DOMAIN_NAME}: its lifecycle was never read after ${JOIN_MAX_ATTEMPTS} attempts. Either every update-storage-virtual-machine call was rejected (see the warnings above) or describe-storage-virtual-machines returned nothing; check the controller IAM role for fsx:UpdateStorageVirtualMachine / fsx:DescribeStorageVirtualMachines and that ${FSX_SVM_ID} still exists."
       fi
 
-      exit_fail "Unable to join SVM ${FSX_SVM_NAME} to ${DS_DOMAIN_NAME} after ${JOIN_MAX_ATTEMPTS} attempts (last lifecycle=${SVM_LIFECYCLE}). Re-running the filesystem mount retries the join on the same SVM. ONTAP's own reason is in the SVM event log: GET ${FSX_ENDPOINT}/api/support/ems/events?message.name=secd*"
+      exit_fail "Unable to join SVM ${FSX_SVM_NAME} to ${DS_DOMAIN_NAME} after ${JOIN_MAX_ATTEMPTS} attempts (last lifecycle=${SVM_LIFECYCLE}). First failure reason: ${SVM_FIRST_REASON:-none reported}. Correct whatever that names before re-running: a failed join can leave the SVM computer object in AD, and a retry with that object present fails as a duplicate rather than reporting the original cause. ONTAP's own reason is in the SVM event log: GET ${FSX_ENDPOINT}/api/support/ems/events?message.name=secd*"
     }
 
     # fsx_ontap_validate_directory_attributes lives in

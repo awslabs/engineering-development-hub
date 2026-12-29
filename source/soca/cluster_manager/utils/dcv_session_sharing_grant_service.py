@@ -7,20 +7,46 @@ DcvSessionSharingGrantService -- create, revoke, list session-sharing grants.
 A grant represents: "guest_username has permission_profile access to session_id,
 expiring at expires_at, created by actor (owner or admin)."
 
-On create: writes DDB + calls broker UpdateSessionPermissions + issues guest token.
+On create: writes DDB + calls broker UpdateSessionPermissions.
 On revoke: calls broker UpdateSessionPermissions (remove guest) + updates DDB.
 """
 
+import contextlib
 import logging
+import re
+import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional
 
 import uuid as _uuid_mod
 
+from utils.cast import SocaCastEngine
+from utils.validators import Validators
 from utils.response import SocaResponse
 from utils.error import SocaError
 from utils.datamodels.soca_session_sharing import SocaSessionSharingGrant
+
+# Mirrors web_interface Config.USER_REGEX_PATTERN, which utils/ cannot import.
+_PERM_USERNAME = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}\Z")
+_PERM_FLAG = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\Z")
+
+
+def _perm_token_ok(value, pattern) -> bool:
+    _cast = SocaCastEngine(data=value).cast_as(expected_type=str)
+    return _cast.success and bool(pattern.fullmatch(_cast.message))
+
+
+def _perm_username_ok(value) -> bool:
+    return bool(value) and _perm_token_ok(value=value, pattern=_PERM_USERNAME)
+
+
+def _perm_flags_ok(values) -> bool:
+    if not Validators.is_list_not_empty(value=values):
+        return False
+    return all(
+        _perm_token_ok(value=_f, pattern=_PERM_FLAG) for _f in (values or [])
+    )
 
 
 def _new_id() -> str:
@@ -46,6 +72,144 @@ logger = logging.getLogger("soca_logger")
 # Rate limits (bound .perm file size and blast radius)
 MAX_ACTIVE_GRANTS_PER_SESSION = 10
 MAX_ACTIVE_GRANTS_PER_GUEST = 20
+
+# Lease item in the grants table: the one primitive the controller and the
+# expiry Lambda both reach. Key, condition and attribute names are mirrored in
+# installer/resources/functions/DcvSessionSharingExpiry.
+_PERM_LOCK_PK_PREFIX = "PERMLOCK#"
+_PERM_LOCK_SK = "LOCK"
+_PERM_LOCK_WAIT_SECONDS = 15
+_PERM_LOCK_POLL_SECONDS = 0.05
+_PERM_LEASE_SECONDS = 300
+_PERM_LOCK_RETENTION_SECONDS = 604800
+MAX_TERMINATED_GRANTS_TRACKED = 25
+
+
+def _perm_lock_key(*, session_id: str) -> dict:
+    return {"pk": f"{_PERM_LOCK_PK_PREFIX}{session_id}", "sk": _PERM_LOCK_SK}
+
+
+def _perm_lease_terminated(attributes) -> list:
+    if not Validators.is_dict(value=attributes):
+        return []
+    _ids = attributes.get("terminated_grants")
+    if not Validators.is_list(value=_ids):
+        return []
+    return [str(_g) for _g in _ids]
+
+
+def _acquire_perm_lease(*, grants_table, session_id: str, holder: str) -> tuple:
+    """One attempt at the session lease: (held, terminated grant ids, busy).
+
+    busy is True only when another writer holds the lease, which is the one
+    case worth retrying; any other write failure fails closed at once.
+    """
+    _now = int(time.time())
+    try:
+        _resp = grants_table.update_item(
+            Key=_perm_lock_key(session_id=session_id),
+            UpdateExpression=(
+                "SET lease_holder = :holder, lease_until = :until, ttl_expire = :ttl"
+            ),
+            ConditionExpression=(
+                "attribute_not_exists(lease_until) OR lease_until <= :now "
+                "OR lease_holder = :holder"
+            ),
+            ExpressionAttributeValues={
+                ":holder": holder,
+                ":until": _now + _PERM_LEASE_SECONDS,
+                ":now": _now,
+                ":ttl": _now + _PERM_LOCK_RETENTION_SECONDS,
+            },
+            ReturnValues="ALL_NEW",
+        )
+    except Exception as _err:
+        if "ConditionalCheckFailed" in str(_err):
+            return False, [], True
+        logger.warning(
+            "session permission lease unusable for %s: %s", session_id, _err
+        )
+        return False, [], False
+    return (
+        True,
+        _perm_lease_terminated(
+            attributes=_resp.get("Attributes")
+            if Validators.is_dict(value=_resp)
+            else None
+        ),
+        False,
+    )
+
+
+def _release_perm_lease(*, grants_table, session_id: str, holder: str) -> None:
+    try:
+        grants_table.update_item(
+            Key=_perm_lock_key(session_id=session_id),
+            UpdateExpression="SET lease_until = :zero",
+            ConditionExpression="lease_holder = :holder",
+            ExpressionAttributeValues={":zero": 0, ":holder": holder},
+        )
+    except Exception as _err:
+        logger.warning(
+            "session permission lease release failed for %s: %s", session_id, _err
+        )
+
+
+def _record_terminated_grant(
+    *, grants_table, session_id: str, grant_id: str, terminated: list
+) -> list:
+    """Remember a grant whose status flip may not have reached session-index."""
+    _ids = [_g for _g in terminated if _g != grant_id] + [grant_id]
+    _ids = _ids[-MAX_TERMINATED_GRANTS_TRACKED:]
+    try:
+        grants_table.update_item(
+            Key=_perm_lock_key(session_id=session_id),
+            UpdateExpression="SET terminated_grants = :ids",
+            ExpressionAttributeValues={":ids": _ids},
+        )
+    except Exception as _err:
+        logger.warning(
+            "could not record terminated grant %s for %s: %s",
+            grant_id,
+            session_id,
+            _err,
+        )
+    return _ids
+
+
+class _SessionPermLease:
+    def __init__(self, *, held: bool, terminated: list):
+        self.held = held
+        self.terminated = terminated
+
+
+@contextlib.contextmanager
+def _session_perm_lock(*, grants_table, session_id: str):
+    """Serialize one session's rebuild-and-push of its permission file.
+
+    A lease that cannot be taken yields held=False; the caller refuses rather
+    than pushing a rebuild no other writer is serialized against.
+    """
+    _holder = _new_id()
+    _held = False
+    _terminated = []
+    _deadline = time.monotonic() + _PERM_LOCK_WAIT_SECONDS
+    while True:
+        _held, _terminated, _busy = _acquire_perm_lease(
+            grants_table=grants_table, session_id=session_id, holder=_holder
+        )
+        if _held or not _busy or time.monotonic() >= _deadline:
+            break
+        time.sleep(_PERM_LOCK_POLL_SECONDS)
+    if not _held:
+        logger.warning("session permission lease unavailable for %s", session_id)
+    try:
+        yield _SessionPermLease(held=_held, terminated=_terminated)
+    finally:
+        if _held:
+            _release_perm_lease(
+                grants_table=grants_table, session_id=session_id, holder=_holder
+            )
 
 
 class DcvSessionSharingGrantService:
@@ -81,7 +245,7 @@ class DcvSessionSharingGrantService:
     ) -> SocaResponse:
         """
         Create a sharing grant: validate scope, apply permissions via broker,
-        issue guest token, write DDB.
+        write DDB.
 
         Args:
             session_id: Broker session ID.
@@ -96,10 +260,18 @@ class DcvSessionSharingGrantService:
             owner_projects: Project IDs the owner belongs to.
             guest_projects: Project IDs the guest belongs to.
 
-        Returns: SocaResponse(success=True, message=<grant dict + connection_token>)
+        Returns: SocaResponse(success=True, message=<grant dict>)
                  on success; SocaError on validation/profile/scope failure or a
                  broker failure.
         """
+        if not _perm_username_ok(value=guest_username) or not _perm_username_ok(
+            value=owner_username
+        ):
+            return SocaError.GENERIC_ERROR(
+                helper="guest_username and owner_username must be alphanumeric plus _ . - and 32 chars max",
+                status_code=400,
+            )
+
         # A session cannot be shared with its own owner.
         if guest_username.lower() == owner_username.lower():
             return SocaError.GENERIC_ERROR(
@@ -131,119 +303,145 @@ class DcvSessionSharingGrantService:
             )
             unsupervised = False
 
-        # Rate limits
-        if len(self.list_grants_for_session(session_id)) >= MAX_ACTIVE_GRANTS_PER_SESSION:
-            return SocaError.GENERIC_ERROR(
-                helper=f"Session has reached the maximum of {MAX_ACTIVE_GRANTS_PER_SESSION} active shares",
-                status_code=400,
+        # A concurrent create, revoke or expiry would rebuild this session's
+        # permission file from the same snapshot and the last push would win.
+        with _session_perm_lock(
+            grants_table=self._grants, session_id=session_id
+        ) as _lease:
+            if not _lease.held:
+                return SocaError.GENERIC_ERROR(
+                    helper="This session's permissions are being updated; retry the share",
+                    status_code=503,
+                )
+
+            # session-index and guest-index are eventually consistent, so a grant
+            # revoked under this lease can still read ACTIVE. Drop the lease's
+            # terminated ids here as _rebuild_session_perm already does, or a
+            # legitimate re-share is refused by a stale row.
+            _terminated = set(_lease.terminated or [])
+            _session_grants = [
+                _g
+                for _g in self.list_grants_for_session(session_id=session_id)
+                if _g.get("pk") not in _terminated
+            ]
+            _guest_grants = [
+                _g
+                for _g in self.list_grants_for_guest(guest_username=guest_username)
+                if _g.get("pk") not in _terminated
+            ]
+
+            # Rate limits
+            if Validators.is_list_length_greater_equal_than(
+                value=_session_grants, number=MAX_ACTIVE_GRANTS_PER_SESSION
+            ):
+                return SocaError.GENERIC_ERROR(
+                    helper=f"Session has reached the maximum of {MAX_ACTIVE_GRANTS_PER_SESSION} active shares",
+                    status_code=400,
+                )
+            if Validators.is_list_length_greater_equal_than(
+                value=_guest_grants, number=MAX_ACTIVE_GRANTS_PER_GUEST
+            ):
+                return SocaError.GENERIC_ERROR(
+                    helper=f"{guest_username} has reached the maximum of {MAX_ACTIVE_GRANTS_PER_GUEST} active shares",
+                    status_code=400,
+                )
+
+            # One active grant per (session, guest). A duplicate would emit a second
+            # .perm line for the same guest -- redundant at best, and with mixed
+            # supervision the explicit `deny unsupervised-access` silently wins,
+            # producing confusing DCV behavior and ambiguous revoke semantics.
+            # Reject; the owner/admin must revoke the existing share to change it.
+            if any(
+                g.get("guest_username", "").lower() == guest_username.lower()
+                for g in _session_grants
+            ):
+                return SocaError.GENERIC_ERROR(
+                    helper=f"{guest_username} already has an active share on this session "
+                    "-- revoke it first to change the permissions",
+                    status_code=409,
+                )
+
+            # Resolve profile
+            profile = self._profiles.get_item(
+                Key={"pk": profile_id, "sk": "PROFILE"}
+            ).get("Item")
+            if not profile:
+                return SocaError.GENERIC_ERROR(
+                    helper=f"Profile {profile_id} not found", status_code=404
+                )
+            # A disabled profile must not be usable even if a stale dropdown still
+            # offers it. Profiles created before the `enabled` field default to on.
+            if not profile.get("enabled", True):
+                return SocaError.GENERIC_ERROR(
+                    helper=f"Profile '{profile.get('profile_name', profile_id)}' is disabled",
+                    status_code=400,
+                )
+            if not _perm_flags_ok(values=profile.get("permissions")):
+                return SocaError.GENERIC_ERROR(
+                    helper=f"Profile '{profile.get('profile_name', profile_id)}' has an unusable permission value",
+                    status_code=400,
+                )
+
+            # Build .perm file content: existing active guests + the new guest,
+            # so adding a 2nd+ guest never drops earlier ones.
+            perm_content = self._rebuild_session_perm(
+                session_id=session_id,
+                owner=owner_username,
+                exclude_grant_ids=_lease.terminated,
             )
-        if len(self.list_grants_for_guest(guest_username)) >= MAX_ACTIVE_GRANTS_PER_GUEST:
-            return SocaError.GENERIC_ERROR(
-                helper=f"{guest_username} has reached the maximum of {MAX_ACTIVE_GRANTS_PER_GUEST} active shares",
-                status_code=400,
+            new_flags = " ".join(profile["permissions"])
+            if unsupervised and "unsupervised-access" not in profile["permissions"]:
+                new_flags += " unsupervised-access"
+            perm_content = perm_content.rstrip("\n") + f"\n{guest_username} allow {new_flags}\n"
+            # Arm supervised auto-disconnect for this new guest (see _rebuild_session_perm):
+            # an explicit deny is required; omission does not arm it.
+            if not unsupervised:
+                perm_content += f"{guest_username} deny unsupervised-access\n"
+
+            # Apply permissions via broker (synchronous)
+            result = self._broker.update_session_permissions(
+                session_id=session_id,
+                owner=owner_username,
+                permissions_content=perm_content,
+            )
+            if not result.success:
+                return SocaError.GENERIC_ERROR(
+                    helper=f"Broker permission update failed: {result.message}",
+                    status_code=502,
+                )
+
+            # Write grant to DDB (shape defined by the SocaSessionSharingGrant model)
+            now = datetime.now(timezone.utc).isoformat()
+            grant_id = _new_id()
+            grant = SocaSessionSharingGrant(
+                pk=grant_id,
+                session_id=session_id,
+                owner_username=owner_username,
+                guest_username=guest_username,
+                profile_id=profile_id,
+                profile_name=profile["profile_name"],
+                permissions=profile["permissions"],
+                status="ACTIVE",
+                expires_at=expires_at,
+                created_at=now,
+                created_by=created_by,
+                actor_role=actor_role,
+                unsupervised=unsupervised,
+            )
+            item = grant.model_dump()
+            self._grants.put_item(Item=item)
+
+            logger.info(
+                f"Grant created: {grant_id} guest={guest_username} "
+                f"session={session_id} profile={profile['profile_name']} "
+                f"expires={expires_at} actor={created_by}({actor_role})"
             )
 
-        # One active grant per (session, guest). A duplicate would emit a second
-        # .perm line for the same guest -- redundant at best, and with mixed
-        # supervision the explicit `deny unsupervised-access` silently wins,
-        # producing confusing DCV behavior and ambiguous revoke semantics.
-        # Reject; the owner/admin must revoke the existing share to change it.
-        if any(
-            g.get("guest_username", "").lower() == guest_username.lower()
-            for g in self.list_grants_for_session(session_id)
-        ):
-            return SocaError.GENERIC_ERROR(
-                helper=f"{guest_username} already has an active share on this session "
-                "-- revoke it first to change the permissions",
-                status_code=409,
+            return SocaResponse(
+                success=True,
+                message=item,
+                status_code=201,
             )
-
-        # Resolve profile
-        profile = self._profiles.get_item(
-            Key={"pk": profile_id, "sk": "PROFILE"}
-        ).get("Item")
-        if not profile:
-            return SocaError.GENERIC_ERROR(
-                helper=f"Profile {profile_id} not found", status_code=404
-            )
-        # A disabled profile must not be usable even if a stale dropdown still
-        # offers it. Profiles created before the `enabled` field default to on.
-        if not profile.get("enabled", True):
-            return SocaError.GENERIC_ERROR(
-                helper=f"Profile '{profile.get('profile_name', profile_id)}' is disabled",
-                status_code=400,
-            )
-
-        # Build .perm file content: existing active guests + the new guest,
-        # so adding a 2nd+ guest never drops earlier ones.
-        perm_content = self._rebuild_session_perm(
-            session_id=session_id, owner=owner_username
-        )
-        new_flags = " ".join(profile["permissions"])
-        if unsupervised and "unsupervised-access" not in profile["permissions"]:
-            new_flags += " unsupervised-access"
-        perm_content = perm_content.rstrip("\n") + f"\n{guest_username} allow {new_flags}\n"
-        # Arm supervised auto-disconnect for this new guest (see _rebuild_session_perm):
-        # an explicit deny is required; omission does not arm it.
-        if not unsupervised:
-            perm_content += f"{guest_username} deny unsupervised-access\n"
-
-        # Apply permissions via broker (synchronous)
-        result = self._broker.update_session_permissions(
-            session_id=session_id,
-            owner=owner_username,
-            permissions_content=perm_content,
-        )
-        if not result.success:
-            return SocaError.GENERIC_ERROR(
-                helper=f"Broker permission update failed: {result.message}",
-                status_code=502,
-            )
-
-        # Issue guest auth token
-        token_result = self._broker.get_session_connection_data(
-            session_id=session_id, user=guest_username
-        )
-        if not token_result.success:
-            return SocaError.GENERIC_ERROR(
-                helper=f"Broker token generation failed: {token_result.message}",
-                status_code=502,
-            )
-
-        connection_token = (token_result.message or {}).get("ConnectionToken", "")
-
-        # Write grant to DDB (shape defined by the SocaSessionSharingGrant model)
-        now = datetime.now(timezone.utc).isoformat()
-        grant_id = _new_id()
-        grant = SocaSessionSharingGrant(
-            pk=grant_id,
-            session_id=session_id,
-            owner_username=owner_username,
-            guest_username=guest_username,
-            profile_id=profile_id,
-            profile_name=profile["profile_name"],
-            permissions=profile["permissions"],
-            status="ACTIVE",
-            expires_at=expires_at,
-            created_at=now,
-            created_by=created_by,
-            actor_role=actor_role,
-            unsupervised=unsupervised,
-        )
-        item = grant.model_dump()
-        self._grants.put_item(Item=item)
-
-        logger.info(
-            f"Grant created: {grant_id} guest={guest_username} "
-            f"session={session_id} profile={profile['profile_name']} "
-            f"expires={expires_at} actor={created_by}({actor_role})"
-        )
-
-        return SocaResponse(
-            success=True,
-            message={**item, "connection_token": connection_token},
-            status_code=201,
-        )
 
     def revoke_grant(self, grant_id: str, revoked_by: str) -> SocaResponse:
         """
@@ -260,41 +458,85 @@ class DcvSessionSharingGrantService:
                 helper="Grant not found or already revoked", status_code=404
             )
 
-        # Rebuild .perm from all OTHER active grants on this session
-        perm_content = self._rebuild_session_perm(
-            session_id=grant["session_id"],
-            owner=grant["owner_username"],
-            exclude_grant_id=grant_id,
-        )
-        # Remove the revoked guest's access on the live session. We deliberately
-        # do NOT abort the DDB flip on broker failure: a terminated/gone session
-        # legitimately fails here and revoke must stay idempotent. But a failure
-        # on a LIVE session means the guest still holds access, so surface it
-        # loudly for operators rather than discarding the result silently.
-        _perm_result = self._broker.update_session_permissions(
-            session_id=grant["session_id"],
-            owner=grant["owner_username"],
-            permissions_content=perm_content,
-        )
-        if not (_perm_result and _perm_result.success):
-            logger.warning(
-                f"Broker permission removal failed during revoke of grant "
-                f"{grant_id} (session={grant['session_id']}): "
-                f"{getattr(_perm_result, 'message', 'no response')} -- guest may "
-                f"retain live access if the session is still running"
-            )
-
         now = datetime.now(timezone.utc).isoformat()
-        self._grants.update_item(
-            Key={"pk": grant_id, "sk": "GRANT"},
-            UpdateExpression="SET #s = :revoked, revoked_at = :now, revoked_by = :by",
-            ExpressionAttributeNames={"#s": "status"},
-            ExpressionAttributeValues={
-                ":revoked": "REVOKED",
-                ":now": now,
-                ":by": revoked_by,
-            },
-        )
+        with _session_perm_lock(
+            grants_table=self._grants, session_id=grant["session_id"]
+        ) as _lease:
+            if not _lease.held:
+                return SocaError.GENERIC_ERROR(
+                    helper="This session's permissions are being updated; retry the revoke",
+                    status_code=503,
+                )
+
+            # The push comes first: a grant flipped ahead of a refused push is
+            # recorded as revoked while its guest keeps live access, and nothing
+            # retries it. It stays ACTIVE instead, so a retry still removes it.
+            perm_content = self._rebuild_session_perm(
+                session_id=grant["session_id"],
+                owner=grant["owner_username"],
+                exclude_grant_ids=list(_lease.terminated) + [grant_id],
+            )
+            _perm_result = self._broker.update_session_permissions(
+                session_id=grant["session_id"],
+                owner=grant["owner_username"],
+                permissions_content=perm_content,
+            )
+            if not (_perm_result and _perm_result.success):
+                _perm_reason = getattr(_perm_result, "message", "no response")
+                if self._session_is_live(session_id=grant["session_id"]):
+                    logger.error(
+                        "Broker permission removal failed during revoke of grant "
+                        "%s (session=%s): %s",
+                        grant_id,
+                        grant["session_id"],
+                        _perm_reason,
+                    )
+                    return SocaError.GENERIC_ERROR(
+                        helper=f"Unable to remove {grant.get('guest_username')} from "
+                        f"the live session: {_perm_reason}. The share is still "
+                        f"active, retry the revoke.",
+                        status_code=502,
+                    )
+                # A session the broker no longer lists has no permission file to
+                # update, and revoke must stay idempotent for it.
+                logger.warning(
+                    "Broker permission removal failed during revoke of grant %s "
+                    "and session %s is no longer known to the broker, revoking "
+                    "the record: %s",
+                    grant_id,
+                    grant["session_id"],
+                    _perm_reason,
+                )
+
+            _record_terminated_grant(
+                grants_table=self._grants,
+                session_id=grant["session_id"],
+                grant_id=grant_id,
+                terminated=_lease.terminated,
+            )
+            try:
+                self._grants.update_item(
+                    Key={"pk": grant_id, "sk": "GRANT"},
+                    UpdateExpression="SET #s = :revoked, revoked_at = :now, revoked_by = :by",
+                    ConditionExpression="#s = :active",
+                    ExpressionAttributeNames={"#s": "status"},
+                    ExpressionAttributeValues={
+                        ":revoked": "REVOKED",
+                        ":now": now,
+                        ":by": revoked_by,
+                        ":active": "ACTIVE",
+                    },
+                )
+            except Exception as _err:
+                # The conditional write picks one winner between two revokes.
+                if "ConditionalCheckFailed" in str(_err):
+                    return SocaError.GENERIC_ERROR(
+                        helper="Grant not found or already revoked", status_code=404
+                    )
+                return SocaError.GENERIC_ERROR(
+                    helper=f"Unable to revoke grant {grant_id} because of {_err}",
+                    status_code=500,
+                )
 
         logger.info(f"Grant revoked: {grant_id} by {revoked_by}")
         return SocaResponse(
@@ -302,24 +544,103 @@ class DcvSessionSharingGrantService:
             message={**grant, "status": "REVOKED", "revoked_at": now, "revoked_by": revoked_by},
         )
 
+    def _session_is_live(self, *, session_id: str) -> bool:
+        """Whether the broker still lists this session.
+
+        A broker that cannot answer counts as live: a refused permission push
+        must not be recorded as a completed revoke on a session that may still
+        be running.
+        """
+        _sessions = self._broker.describe_sessions(timeout=10.0, retries=1)
+        if not (_sessions and _sessions.success):
+            logger.warning(
+                "unable to confirm session %s with the broker, treating it as "
+                "live: %s",
+                session_id,
+                getattr(_sessions, "message", "no response"),
+            )
+            return True
+        for _session in (_sessions.message or {}).get("Sessions", []):
+            if session_id in (_session.get("Id"), _session.get("Name")):
+                return True
+        return False
+
+    def rebuild_all_active_session_perms(self, force_supervised: bool = False) -> SocaResponse:
+        """Push a freshly built .perm to every session that has an active grant.
+
+        force_supervised also clears the stored unsupervised flag, so every later
+        rebuild, including the expiry Lambda's, keeps the grant supervised.
+        """
+        _owners = {}
+        _failed = []
+        for _grant in self.list_all_active_grants():
+            if force_supervised and _grant.get("unsupervised"):
+                try:
+                    self._grants.update_item(
+                        Key={"pk": _grant["pk"], "sk": "GRANT"},
+                        UpdateExpression="SET unsupervised = :f",
+                        ExpressionAttributeValues={":f": False},
+                    )
+                except Exception as _err:
+                    _failed.append({"grant_id": _grant.get("pk"), "error": str(_err)})
+            if _grant.get("session_id") and _grant.get("owner_username"):
+                _owners.setdefault(_grant["session_id"], _grant["owner_username"])
+        _rebuilt = 0
+        for _session_id, _owner in sorted(_owners.items()):
+            with _session_perm_lock(grants_table=self._grants, session_id=_session_id) as _lease:
+                if not _lease.held:
+                    _failed.append({"session_id": _session_id, "error": "lease held"})
+                    continue
+                _pushed = self._broker.update_session_permissions(
+                    session_id=_session_id,
+                    owner=_owner,
+                    permissions_content=self._rebuild_session_perm(
+                        session_id=_session_id,
+                        owner=_owner,
+                        exclude_grant_ids=list(_lease.terminated),
+                    ),
+                )
+                if not (_pushed and _pushed.success):
+                    _failed.append(
+                        {"session_id": _session_id, "error": getattr(_pushed, "message", "no response")}
+                    )
+                    continue
+                _rebuilt += 1
+        return SocaResponse(
+            success=not _failed,
+            message={"rebuilt": _rebuilt, "failed": _failed},
+        )
+
     def _rebuild_session_perm(
-        self, *, session_id: str, owner: str, exclude_grant_id: Optional[str] = None
+        self, *, session_id: str, owner: str, exclude_grant_ids: Optional[list] = None
     ) -> str:
         """
         Build a complete .perm file for a session from its currently-active
         grants. Always includes the owner with full control. Each remaining
         active guest is added with their stored permission flags.
 
-        exclude_grant_id lets a revoke/expiry caller drop the grant being
-        terminated before the DDB status flip is visible.
+        exclude_grant_ids drops grants whose terminal status may not have
+        reached session-index yet, which is eventually consistent.
         """
-        active = self.list_grants_for_session(session_id, status="ACTIVE")
+        active = self.list_grants_for_session(session_id=session_id, status="ACTIVE")
+        _excluded = set(exclude_grant_ids or [])
+        _unsupervised_allowed = self._cluster_allows_unsupervised()
         lines = ["[permissions]", "%owner% allow builtin"]
         for g in active:
-            if exclude_grant_id and g["pk"] == exclude_grant_id:
+            if g["pk"] in _excluded:
                 continue
+            if not _perm_username_ok(
+                value=g.get("guest_username")
+            ) or not _perm_flags_ok(values=g.get("permissions")):
+                logger.error(
+                    "Dropping grant %s from the session permissions file: "
+                    "guest name or permission value is not usable",
+                    g.get("pk"),
+                )
+                continue
+            _unsupervised = bool(g.get("unsupervised")) and _unsupervised_allowed
             flags = " ".join(g.get("permissions", []))
-            if g.get("unsupervised") and "unsupervised-access" not in g.get("permissions", []):
+            if _unsupervised and "unsupervised-access" not in g.get("permissions", []):
                 flags += " unsupervised-access"
             if flags:
                 lines.append(f"{g['guest_username']} allow {flags}")
@@ -330,7 +651,7 @@ class DcvSessionSharingGrantService:
             # 'builtin'). This REQUIRES the DCV host to run with
             # [security] supervision-control=enforced; with the default
             # ('disabled') DCV ignores unsupervised-access entirely.
-            if not g.get("unsupervised"):
+            if not _unsupervised:
                 lines.append(f"{g['guest_username']} deny unsupervised-access")
         return "\n".join(lines) + "\n"
 
@@ -363,14 +684,14 @@ class DcvSessionSharingGrantService:
 
     def count_active_grants_for_session(self, session_id: str) -> int:
         """Count active grants on a session (drives the 'Shared (N)' tile badge)."""
-        return len(self.list_grants_for_session(session_id, status="ACTIVE"))
+        return len(self.list_grants_for_session(session_id=session_id, status="ACTIVE"))
 
     def list_all_active_grants(self) -> list[dict]:
         """Scan all ACTIVE grants cluster-wide (admin Active Shares view)."""
         items, kwargs = [], {
-            "FilterExpression": "#s = :active",
-            "ExpressionAttributeNames": {"#s": "status"},
-            "ExpressionAttributeValues": {":active": "ACTIVE"},
+            "FilterExpression": "#s = :active AND #sk = :grant",
+            "ExpressionAttributeNames": {"#s": "status", "#sk": "sk"},
+            "ExpressionAttributeValues": {":active": "ACTIVE", ":grant": "GRANT"},
         }
         while True:
             resp = self._grants.scan(**kwargs)
@@ -386,12 +707,17 @@ class DcvSessionSharingGrantService:
         `status` is given (e.g. REVOKED, EXPIRED, ACTIVE) filter to it;
         otherwise return every grant regardless of status."""
         items = []
-        kwargs = {}
+        # The sk filter keeps the per-session lease rows out of the view.
+        kwargs = {
+            "FilterExpression": "#sk = :grant",
+            "ExpressionAttributeNames": {"#sk": "sk"},
+            "ExpressionAttributeValues": {":grant": "GRANT"},
+        }
         if status:
             kwargs = {
-                "FilterExpression": "#s = :st",
-                "ExpressionAttributeNames": {"#s": "status"},
-                "ExpressionAttributeValues": {":st": status},
+                "FilterExpression": "#s = :st AND #sk = :grant",
+                "ExpressionAttributeNames": {"#s": "status", "#sk": "sk"},
+                "ExpressionAttributeValues": {":st": status, ":grant": "GRANT"},
             }
         while True:
             resp = self._grants.scan(**kwargs)
@@ -429,7 +755,7 @@ class DcvSessionSharingGrantService:
         there is nothing to update. DDB records are flipped to REVOKED for the
         audit trail and to keep 'shared to me' tiles accurate.
         """
-        active = self.list_grants_for_session(session_id, status="ACTIVE")
+        active = self.list_grants_for_session(session_id=session_id, status="ACTIVE")
         now = datetime.now(timezone.utc).isoformat()
         for g in active:
             self._grants.update_item(

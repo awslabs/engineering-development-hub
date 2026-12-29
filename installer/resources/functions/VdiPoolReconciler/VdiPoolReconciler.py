@@ -524,7 +524,20 @@ def _apply_warm_pool(asg_name, hot, warm, pool_state):
                 logger.error(f"delete_warm_pool failed for {asg_name}: {err}")
 
 
-def _ensure_pool_asg(pool_id, d, lt_id, pool_state, exists):
+def _scale_target(d):
+    """(MinSize, DesiredCapacity, MaxSize) for one pool entry.
+
+    Shared with the stuck-pool sweep, which needs the authoritative numbers for
+    a pool whose ensure never reached AWS.
+    """
+    _active = bool(d.get("active", True))
+    _hot = int(d["hot_count"]) if _active else 0
+    _reserved = int(d.get("reserved_count") or 0) if _active else 0
+    _desired = _hot + _reserved
+    return _hot, _desired, (_desired + 2) if _active else 0
+
+
+def _ensure_pool_asg(pool_id, d, lt_id, pool_state, exists, degraded=None):
     """Create/update the single-type ASG for a (stack, instance_type) pool.
 
     MinSize = hot_count; DesiredCapacity = hot_count + outstanding warm-claim
@@ -541,14 +554,12 @@ def _ensure_pool_asg(pool_id, d, lt_id, pool_state, exists):
     # PARKED (configured but not active) -> 0/0/0, no warm pool. ACTIVE ->
     # hot/warm sizes. Either way the ASG is kept so re-activation is instant.
     _active = bool(d.get("active", True))
-    _hot = int(d["hot_count"]) if _active else 0
     _warm = int(d["warm_count"]) if _active else 0
     # A PARKED pool serves nobody, so an in-flight reservation against it is
     # not honoured -- it expires via the reaper and the session falls back to
     # a cold launch.
     _reserved = int(d.get("reserved_count") or 0) if _active else 0
-    _desired = _hot + _reserved
-    _max = (_desired + 2) if _active else 0
+    _hot, _desired, _max = _scale_target(d)
     _status = "ACTIVE" if _active else "PARKED"
     _subnets = (d.get("launch_spec") or {}).get("subnet_ids") or []
     _vpc_zone = ",".join(_subnets)
@@ -556,23 +567,38 @@ def _ensure_pool_asg(pool_id, d, lt_id, pool_state, exists):
     _cr_spec = _capacity_reservation_specification(d)
 
     if exists:
-        _update_kwargs = dict(
+        # Scale goes in its own call, carrying nothing AWS can reject for a
+        # reason unrelated to scale. Combined with the capacity-reservation
+        # target, a malformed reservation id failed the whole call, so a pool
+        # configured down to 0 stayed hot and kept billing.
+        _asg.update_auto_scaling_group(
             AutoScalingGroupName=_name,
             MinSize=_hot,
             MaxSize=_max,
             DesiredCapacity=_desired,
-            MixedInstancesPolicy=_mip,
-            VPCZoneIdentifier=_vpc_zone,
         )
         # CapacityReservationSpecification has no "unset" sentinel on update --
         # pass {"CapacityReservationPreference": "none"} explicitly when a
         # previously-set target is removed, so a stack that drops its CR
         # config reverts the ASG to unreserved On-Demand/Spot instead of
         # silently keeping the last-applied target.
-        _update_kwargs["CapacityReservationSpecification"] = _cr_spec or {
-            "CapacityReservationPreference": "none"
-        }
-        _asg.update_auto_scaling_group(**_update_kwargs)
+        try:
+            _asg.update_auto_scaling_group(
+                AutoScalingGroupName=_name,
+                MixedInstancesPolicy=_mip,
+                VPCZoneIdentifier=_vpc_zone,
+                CapacityReservationSpecification=_cr_spec
+                or {"CapacityReservationPreference": "none"},
+            )
+        except Exception as err:  # noqa: BLE001
+            # Degraded, not failed: the scale above landed, so the pool still
+            # converges to its target.
+            logger.error(
+                "ASG %s config not applied, scale landed (hot=%d desired=%d): %s",
+                _name, _hot, _desired, err,
+            )
+            if degraded is not None:
+                degraded.append(pool_id)
         _asg.create_or_update_tags(
             Tags=[
                 dict(t, ResourceId=_name, ResourceType="auto-scaling-group")
@@ -934,6 +960,13 @@ def _reconcile(stack_id=None):
     # separate because it is a benign retry-next-cycle condition.
     _gated = []
     _failed = []
+    # Scale landed but the capacity-reservation / mixed-instances config did
+    # not. Counted as incomplete so apply_status stays honest, and kept out of
+    # _failed because the pool IS at its target size.
+    _degraded = []
+    # Authoritative scale per pool, recorded before the ensure so the stuck-pool
+    # sweep has a target even for a pool whose ensure never reached AWS.
+    _scale_targets = {}
     # Transient create/update faults that just mean "an old same-named ASG is
     # still deleting" (e.g. a tombstone was reaped moments ago, or a fast
     # remove->re-add). These are NOT errors -- the create succeeds on a later
@@ -959,9 +992,16 @@ def _reconcile(stack_id=None):
             _gated.append(_pid)
             continue
         _pstate = (_d.get("stack_meta") or {}).get("pool_state") or "Stopped"
+        _min, _des, _mx = _scale_target(_d)
+        _scale_targets[_pid] = {"min": _min, "desired": _des, "max": _mx}
         try:
             _asg_results[_pid] = _ensure_pool_asg(
-                _pid, _d, _lt["id"], _pstate, exists=_pid in actual
+                _pid,
+                _d,
+                _lt["id"],
+                _pstate,
+                exists=_pid in actual,
+                degraded=_degraded,
             )
         except _transient as exc:
             # Idempotent: the next reconcile (PUT re-invoke or the periodic
@@ -994,7 +1034,7 @@ def _reconcile(stack_id=None):
     # deferred behind a still-deleting ASG, or failed -- leaves the stack
     # PENDING_APPLY, and is written back even if the stack was previously
     # APPLIED so a later regression is visible rather than sticky.
-    _incomplete = set(_gated) | set(_deferred) | set(_failed)
+    _incomplete = set(_gated) | set(_deferred) | set(_failed) | set(_degraded)
     _pools_by_stack = {}
     for _pid, _d in desired.items():
         _pools_by_stack.setdefault(_d["stack_id"], []).append(_pid)
@@ -1059,6 +1099,8 @@ def _reconcile(stack_id=None):
         "deferred": _deferred,
         "gated": _gated,
         "failed": _failed,
+        "degraded": _degraded,
+        "scale_targets": _scale_targets,
         "apply_status": _apply_status,
         "recycled": _recycled,
         "launch_templates": {
@@ -1241,6 +1283,54 @@ def _reap_tombstoned_asgs(desired_pids=None):
             )
 
 
+def _reap_stuck_pools(scale_targets):
+    """Drive any pool ASG sitting ABOVE its authoritative scale back down.
+
+    Backstop for the reconcile, not a second authority: it acts only when AWS
+    reports a group larger than the target the reconcile computed for it, and
+    it issues a scale-only call, so a rejected config apply cannot keep a pool
+    hot. Scaling UP is never done here -- that is the reconcile's job, and a
+    group below target is either mid-launch or gated on a launch template.
+
+    A pool absent from scale_targets is not touched: it was never reconciled
+    this pass (another stack's apply, or an entry removed), and the tombstone
+    reaper owns a removed one.
+    """
+    _drained = []
+    try:
+        _observed = _discover_actual()
+    except Exception as err:  # noqa: BLE001
+        logger.warning("stuck-pool sweep skipped, discovery failed: %s", err)
+        return _drained
+
+    for _pid, _g in _observed.items():
+        _target = scale_targets.get(_pid)
+        if not _target:
+            continue
+        _name = _g["AutoScalingGroupName"]
+        _min_now = int(_g.get("MinSize") or 0)
+        _des_now = int(_g.get("DesiredCapacity") or 0)
+        if _min_now <= _target["min"] and _des_now <= _target["desired"]:
+            continue
+        try:
+            _asg.update_auto_scaling_group(
+                AutoScalingGroupName=_name,
+                MinSize=_target["min"],
+                MaxSize=_target["max"],
+                DesiredCapacity=_target["desired"],
+            )
+            logger.warning(
+                "stuck-pool sweep drained %s (pool %s) from min=%d desired=%d "
+                "to min=%d desired=%d",
+                _name, _pid, _min_now, _des_now,
+                _target["min"], _target["desired"],
+            )
+            _drained.append(_pid)
+        except Exception as err:  # noqa: BLE001
+            logger.error("stuck-pool sweep failed for %s: %s", _name, err)
+    return _drained
+
+
 def _reserved_counts():
     """Outstanding warm-claim reservations per pool, from the ledger.
 
@@ -1378,7 +1468,10 @@ def _reap_ledger():
         and
       * stale CLAIMED/RESERVED rows older than the abandon window (the member
         left the pool at claim; the detached desktop is a normal VDI reaped by
-        the standard lifecycle).
+        the standard lifecycle), and
+      * QUARANTINED rows, whose member still carries edh:pool_id and could be
+        handed to a second user: the instance is terminated and the row is
+        removed once it is gone.
 
     The abandon window is per-pool: connect_abandon_timeout_seconds from the
     pool config when set, else _REAP_ABANDON_SECONDS. Before this read the
@@ -1417,7 +1510,9 @@ def _reap_ledger():
     # be stopped, so they are pruned only when the instance no longer exists at
     # all -- hence two sets from one describe rather than one.
     _describe_ids = [
-        r["sk"] for r in _rows if r.get("status") in ("AVAILABLE", "WARMED")
+        r["sk"]
+        for r in _rows
+        if r.get("status") in ("AVAILABLE", "WARMED", "QUARANTINED")
     ]
     _running = set()
     _exists = set()
@@ -1455,6 +1550,26 @@ def _reap_ledger():
             # on the first sweep.
             if _describe_ok and _r["sk"] not in _exists:
                 _stale = True
+        elif _st == "QUARANTINED":
+            # A claim whose bind failed could not be terminated at the time. The
+            # row is the only thing keeping the member out of a second user's
+            # hands, so it is removed only once the instance is really gone.
+            if not _describe_ok:
+                continue
+            if _r["sk"] in _exists:
+                try:
+                    _ec2.terminate_instances(InstanceIds=[_r["sk"]])
+                    logger.info(
+                        "ledger reap: terminating quarantined %s", _r["sk"]
+                    )
+                except Exception as err:
+                    logger.warning(
+                        "ledger reap: terminate of quarantined %s failed: %s",
+                        _r["sk"],
+                        err,
+                    )
+                continue
+            _stale = True
         elif _st in ("CLAIMED", "RESERVED"):
             _ts = _parse_ts(
                 _r.get("reserved_at") or _r.get("claimed_at") or _r.get("registered_at")
@@ -1658,4 +1773,7 @@ def lambda_handler(event, context):
             + _result.get("deferred", [])
         )
         _reap_tombstoned_asgs(_desired_pids)
+        _result["stuck_drained"] = _reap_stuck_pools(
+            _result.get("scale_targets") or {}
+        )
     return {"ok": True, **_result}

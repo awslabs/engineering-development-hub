@@ -17,19 +17,20 @@ Design notes
 ------------
 * Auth is transitive: this service does NOT implement authentication itself. It
   propagates the user-supplied X-EDH-USER / X-EDH-TOKEN to the controller's
-  /api/login_nodes/list endpoint (which uses @private_api -> validate_token) and only
-  proceeds if the controller confirms the pair is valid for that user.
+  /api/user/webshell/validate endpoint and only proceeds if the controller
+  confirms the credential may open a shell and names the same user.
 * The process runs as root (required for setuid to the target user) but drops
   privileges immediately after forking the PTY, so the user's shell runs under
   their own uid/gid.
 * tmux session name is `edh_<user>` so re-attach is automatic.
-* The service listens on 127.0.0.1:7681 by default; the ALB health check and
+* The service listens on 0.0.0.0:918 by default, a privileged port so no local
+  user on this multi-tenant node can bind it; the ALB health check and
   ingress rules are configured to route /web_terminal/endpoint/* to this port.
 
 Environment variables
 ---------------------
 EDH_WEBSHELL_LISTEN_HOST          default 0.0.0.0 (ALB target group reaches us directly)
-EDH_WEBSHELL_LISTEN_PORT          default 7681
+EDH_WEBSHELL_LISTEN_PORT          default 918
 EDH_WEBSHELL_CONTROLLER_URL       required, e.g. https://controller.internal:8443
 EDH_WEBSHELL_LOG_LEVEL            default INFO
 EDH_WEBSHELL_IDLE_SECONDS         default 1800  (30m) - close after no I/O for this long
@@ -53,22 +54,46 @@ import struct
 import subprocess
 import sys
 import termios
+import time
 from typing import Optional
 
 try:
     import websockets
-    from websockets.server import WebSocketServerProtocol
 except ImportError:
     # Don't hard-fail at import time - let the module be importable for
     # unit tests that exercise pure logic like _extract_credentials. The
     # real check is in _main() below, which is only reached at service startup.
     websockets = None  # type: ignore[assignment]
-    WebSocketServerProtocol = None  # type: ignore[assignment,misc]
+
+# Connection type handed to _handle_connection by websockets.serve(). Since
+# websockets 14 that is the new asyncio ServerConnection; before it, the
+# legacy WebSocketServerProtocol. Used for annotations only: the runtime
+# differences are confined to _ws_request_path() / _ws_request_headers().
+try:
+    from websockets.asyncio.server import ServerConnection as WebSocketServerProtocol
+except ImportError:
+    try:
+        from websockets.server import WebSocketServerProtocol  # websockets < 14
+    except ImportError:
+        WebSocketServerProtocol = None  # type: ignore[assignment,misc]
 
 try:
     import requests
 except ImportError:
     requests = None  # type: ignore[assignment]
+
+# Both controller callbacks below pass verify=False against the controller's
+# self-signed certificate, and the health endpoint polls on a fixed interval,
+# so the warning repeated ~11.5k times a day per login node. Suppressing it
+# changes no TLS behaviour; it only restates the nosec comments at the call
+# sites. Same posture as utils/dcv_broker_client.py. Verifying for real needs
+# the controller cert distributed to login nodes, which is tracked separately.
+try:
+    import urllib3
+
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+except ImportError:  # pragma: no cover - urllib3 ships with requests
+    pass
 
 # boto3 is used only for CloudWatch metric emission. Import failure is
 # non-fatal: metrics just won't be sent. The service and auth still work.
@@ -92,13 +117,17 @@ except ImportError:
 
 
 LISTEN_HOST = os.environ.get("EDH_WEBSHELL_LISTEN_HOST", "0.0.0.0")
-LISTEN_PORT = int(os.environ.get("EDH_WEBSHELL_LISTEN_PORT", "7681"))
+LISTEN_PORT = int(os.environ.get("EDH_WEBSHELL_LISTEN_PORT", "918"))
 # Health check is served on a separate HTTP-only port so the ALB can reach
 # it with a plain GET /healthz. The main WebSocket port does not speak HTTP
 # (the websockets library answers every non-upgrade request with 426).
 # Set EDH_WEBSHELL_HEALTH_PORT=0 to disable the health port entirely.
-HEALTH_PORT = int(os.environ.get("EDH_WEBSHELL_HEALTH_PORT", "7682"))
+HEALTH_PORT = int(os.environ.get("EDH_WEBSHELL_HEALTH_PORT", "919"))
+# Port the SSH daemon should be listening on, checked by /healthz/sshd.
+SSHD_PORT = int(os.environ.get("EDH_WEBSHELL_SSHD_PORT", "22"))
 CONTROLLER_URL = os.environ.get("EDH_WEBSHELL_CONTROLLER_URL", "").rstrip("/")
+# Controller route that decides whether a credential may open a shell.
+_VALIDATE_PATH = "/api/user/webshell/validate"
 # Idle timeout: close a connection after this many seconds of NO I/O on
 # either pump (ws->pty or pty->ws). Active terminals never trip this.
 # Default: 30 minutes - long enough to step away for coffee, short enough
@@ -167,13 +196,32 @@ _INSTANCE_ID_RE = re.compile(r"^i-[0-9a-f]{8,32}$")
 #
 #   4400  invalid session label            - client bug, do not retry
 #   4401  authentication failed            - re-prime the auth cookie
+#   4403  cross-origin upgrade rejected     - client bug, do not retry
 #   4404  user not found on this host       - do not retry
 #   4408  idle or max-duration timeout      - tmux SURVIVES, resume on demand
 #   4409  wrong login node                  - retry so the ALB picks another
 #   4410  session not on this node          - the session is gone, offer a new one
 #   4500  failed to spawn shell             - node-level fault
+_CLOSE_ORIGIN_REJECTED = 4403
 _CLOSE_WRONG_NODE = 4409
 _CLOSE_SESSION_GONE = 4410
+
+# Used when SC_OPEN_MAX is unavailable or reports no limit.
+_FD_LIMIT_FALLBACK = 65536
+
+# PTY I/O is event-driven on the loop, so a session holds no thread.
+_PTY_READ_BYTES = 4096
+
+# `su` forwards SIGHUP and runs the PAM session close before it exits, so the
+# wait below polls rather than expecting the child to be gone immediately.
+_CHILD_REAP_SECONDS = 5.0
+_CHILD_KILL_SECONDS = 2.0
+_CHILD_REAP_POLL_SECONDS = 0.05
+
+# Children a session's own wait could not collect. Swept on SIGCHLD. Only these
+# pids are ever waited on: the tmux probes go through subprocess, which reaps
+# its own child, and a wait on -1 here would steal it.
+_unreaped_children: set = set()
 
 logging.basicConfig(
     level=LOG_LEVEL,
@@ -353,10 +401,8 @@ def _validate_username(user: str) -> bool:
 
 
 def _authenticate(user: str, token: str) -> None:
-    """Call back to the controller to verify the (user, token) pair. The
-    controller's /api/user/api_key endpoint requires a valid X-EDH-TOKEN that
-    matches the user in the ApiKeys table (see validate_token in
-    web_interface/decorators.py).
+    """Call back to the controller to verify the (user, token) pair against the
+    dedicated webshell validation endpoint.
 
     Any failure here raises AuthError. We never log the token.
     """
@@ -372,34 +418,19 @@ def _authenticate(user: str, token: str) -> None:
         raise AuthError("missing or malformed token")
 
     try:
-        # We delegate credential validation to the controller by calling an
-        # `@private_api`-decorated endpoint - the decorator runs the exact
-        # same `validate_token(user, token)` check that every other SOCA
-        # API call uses. We hit /api/login_nodes/list because:
-        #   1. It's gated on the LOGIN_NODES feature flag, which is also
-        #      what controls the webshell itself - so we fail closed when
-        #      the feature is disabled instead of letting users in anyway.
-        #   2. It has no side effects (GET, enumerates login node IPs).
-        #   3. It's cheap (one DescribeInstances call, cached briefly by
-        #      the controller).
-        # A dedicated /api/user/validate_token endpoint was considered and
-        # rejected: it would duplicate decorator logic with no added
-        # security. /api/user/api_key CAN NOT be used here because its
-        # decorator (@retrieve_api_key) requires X-EDH-PASSWORD, not a
-        # token.
         response = requests.get(
-            f"{CONTROLLER_URL}/api/login_nodes/list",
+            f"{CONTROLLER_URL}{_VALIDATE_PATH}",
             headers={"X-EDH-USER": user, "X-EDH-TOKEN": token},
             timeout=5,
             verify=False,  # nosec - internal VPC traffic, controller uses self-signed cert
         )
     except requests.RequestException as exc:
         logger.error("controller callback failed for user=%s: %s", user, exc)
-        _emit_metric("AuthError")
+        _emit_metric(metric_name="AuthError")
         raise AuthError("controller is unreachable")
 
     if response.status_code != 200:
-        _emit_metric("AuthFailure")
+        _emit_metric(metric_name="AuthFailure")
         raise AuthError(
             f"controller rejected credentials (HTTP {response.status_code})"
         )
@@ -407,7 +438,7 @@ def _authenticate(user: str, token: str) -> None:
     try:
         payload = response.json()
     except ValueError:
-        _emit_metric("AuthError")
+        _emit_metric(metric_name="AuthError")
         raise AuthError("controller returned non-JSON response")
 
     # Strict validation: the payload must be a dict and 'success' must be
@@ -415,15 +446,29 @@ def _authenticate(user: str, token: str) -> None:
     # against a bugged or compromised controller returning a non-boolean
     # truthy value like {"success": "false"} that would otherwise pass.
     if not isinstance(payload, dict):
-        _emit_metric("AuthError")
+        _emit_metric(metric_name="AuthError")
         raise AuthError("controller returned non-object JSON response")
 
     if payload.get("success") is not True:
-        _emit_metric("AuthFailure")
+        _emit_metric(metric_name="AuthFailure")
         raise AuthError("controller denied credentials")
 
-    # If we reach here, the controller said success=True.
-    _emit_metric("AuthSuccess")
+    # The controller must confirm the same user the shell is about to open as.
+    message = payload.get("message")
+    if not isinstance(message, dict):
+        _emit_metric(metric_name="AuthError")
+        raise AuthError("controller returned no canonical user")
+
+    canonical = message.get("user")
+    if not canonical or not isinstance(canonical, str):
+        _emit_metric(metric_name="AuthError")
+        raise AuthError("controller returned no canonical user")
+
+    if canonical.lower() != user.lower():
+        _emit_metric(metric_name="AuthFailure")
+        raise AuthError("controller confirmed a different user")
+
+    _emit_metric(metric_name="AuthSuccess")
 
 
 def _resolve_user(user: str) -> pwd.struct_passwd:
@@ -492,6 +537,22 @@ def _tmux_session_exists(pw_entry: pwd.struct_passwd, session_name: str) -> bool
     return completed.returncode == 0
 
 
+def _close_inherited_fds(keep_below: int = 3) -> None:
+    """Close every descriptor at or above `keep_below` in the calling process.
+
+    Runs in the forked child before exec so no descriptor the root daemon holds
+    (other sessions' PTY masters, listening and accepted sockets, log files)
+    reaches a user's login shell.
+    """
+    try:
+        _limit = os.sysconf("SC_OPEN_MAX")
+    except (AttributeError, ValueError, OSError):
+        _limit = _FD_LIMIT_FALLBACK
+    if not _limit or _limit < keep_below:
+        _limit = _FD_LIMIT_FALLBACK
+    os.closerange(keep_below, _limit)
+
+
 def _spawn_tmux_pty(
     pw_entry: pwd.struct_passwd,
     session_label: str = "main",
@@ -546,6 +607,7 @@ def _spawn_tmux_pty(
 
     pid, master_fd = pty.fork()
     if pid == 0:
+        _close_inherited_fds()
         # Child process: still root. `su -` performs the privilege drop
         # and PAM session setup. Prefix with `env TERM=xterm-256color`
         # because pam_env does not set TERM on a login shell.
@@ -577,7 +639,63 @@ def _spawn_tmux_pty(
             os.write(2, f"webshell child: failed to exec su: {exc}\n".encode())
         os._exit(1)  # unreachable unless exec fails
 
+    # Keep this master out of the fd table of every later spawn.
+    os.set_inheritable(master_fd, False)
+    # Non-blocking so the pumps can run on the event loop instead of parking a
+    # thread of the shared default executor for the life of the session.
+    os.set_blocking(master_fd, False)
     return pid, master_fd
+
+
+def _sweep_unreaped_children() -> None:
+    """Collect children a session's own wait gave up on."""
+    for _pid in sorted(_unreaped_children):
+        try:
+            _reaped, _ = os.waitpid(_pid, os.WNOHANG)
+        except ChildProcessError:
+            _unreaped_children.discard(_pid)
+            continue
+        except OSError:
+            continue
+        if _reaped == _pid:
+            _unreaped_children.discard(_pid)
+
+
+async def _reap_child(pid: int) -> None:
+    """Wait out one session's `su` child so it does not linger as a zombie.
+
+    A single non-blocking wait returns before `su` has forwarded SIGHUP and
+    closed its PAM session, so the child is polled to a deadline, then killed,
+    then polled again. A child still there after that is handed to the SIGCHLD
+    sweep rather than waited on here.
+    """
+    _deadline = time.monotonic() + _CHILD_REAP_SECONDS
+    _killed = False
+    while True:
+        try:
+            _reaped, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return
+        except OSError:
+            return
+        if _reaped == pid:
+            return
+        if time.monotonic() >= _deadline:
+            if _killed:
+                logger.warning("child %d has not exited; left to the sweep", pid)
+                _unreaped_children.add(pid)
+                return
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                _killed = True
+            except OSError:
+                _unreaped_children.add(pid)
+                return
+            else:
+                _killed = True
+            _deadline = time.monotonic() + _CHILD_KILL_SECONDS
+        await asyncio.sleep(_CHILD_REAP_POLL_SECONDS)
 
 
 def _set_pty_size(fd: int, rows: int, cols: int) -> None:
@@ -598,23 +716,70 @@ async def _pump_pty_to_ws(
 
     Bumps `activity.last_ts` on every successful read so the watchdog can
     distinguish active from idle sessions.
+
+    Driven by `loop.add_reader`, not by a blocking read in the default
+    executor: that executor has min(32, cpu_count + 4) workers and also serves
+    the controller auth call for every new connection, so a session parked in a
+    blocking read is a worker no other tenant on this node can use.
     """
     loop = asyncio.get_event_loop()
+    _readable = asyncio.Event()
+    loop.add_reader(master_fd, _readable.set)
     try:
         while True:
-            try:
-                data = await loop.run_in_executor(None, os.read, master_fd, 4096)
-            except OSError:
-                break
-            if not data:
-                break
-            activity.bump()
-            try:
-                await ws.send(data)
-            except websockets.exceptions.ConnectionClosed:
-                break
+            await _readable.wait()
+            _readable.clear()
+            while True:
+                try:
+                    data = os.read(master_fd, _PTY_READ_BYTES)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    # EIO on a master whose child has exited.
+                    return
+                if not data:
+                    return
+                activity.bump()
+                try:
+                    await ws.send(data)
+                except websockets.exceptions.ConnectionClosed:
+                    return
     finally:
-        pass
+        try:
+            loop.remove_reader(master_fd)
+        except (OSError, ValueError):
+            pass
+
+
+async def _write_pty(loop, master_fd: int, payload: bytes) -> bool:
+    """Write every byte to the PTY master. False once the master is unusable.
+
+    The master is non-blocking, so a full secondary-side buffer returns
+    BlockingIOError here instead of parking a thread; the loop reports
+    writability and the remainder goes out then.
+    """
+    _pending = memoryview(payload)
+    while _pending:
+        try:
+            _written = os.write(master_fd, _pending)
+        except BlockingIOError:
+            _writable = asyncio.Event()
+            try:
+                loop.add_writer(master_fd, _writable.set)
+            except (OSError, ValueError):
+                return False
+            try:
+                await _writable.wait()
+            finally:
+                try:
+                    loop.remove_writer(master_fd)
+                except (OSError, ValueError):
+                    pass
+            continue
+        except OSError:
+            return False
+        _pending = _pending[_written:]
+    return True
 
 
 async def _pump_ws_to_pty(
@@ -625,18 +790,15 @@ async def _pump_ws_to_pty(
     """Read messages from the browser. Binary payloads are forwarded verbatim as
     keystrokes. JSON text messages are treated as control messages (resize).
 
-    `os.write(master_fd, ...)` is blocking on Linux PTYs (the secondary side
-    might be a tmux pipe with a full buffer), so it runs in the default
-    executor to keep the asyncio loop responsive for OTHER concurrent
-    sessions on this sidecar. Without this, a single user with a stalled
-    PTY could starve every other connected webshell session.
+    Keystrokes go out through _write_pty, which waits on loop writability
+    rather than on a worker of the shared default executor.
     """
     loop = asyncio.get_event_loop()
     async for message in ws:
         if isinstance(message, bytes):
-            try:
-                await loop.run_in_executor(None, os.write, master_fd, message)
-            except OSError:
+            if not await _write_pty(
+                loop=loop, master_fd=master_fd, payload=message
+            ):
                 break
             activity.bump()
             continue
@@ -681,6 +843,65 @@ async def _pump_ws_to_pty(
             logger.debug("unknown control message type: %r", msg_type)
 
 
+def _normalize_origin_host(value: str, scheme: str) -> str:
+    """Lower-case host[:port] with the scheme's default port removed."""
+    host = value.strip().lower()
+    default_port = ":443" if scheme == "https" else ":80"
+    if host.endswith(default_port):
+        host = host[: -len(default_port)]
+    return host
+
+
+def _single_header(headers: "CollectionLike", name: str) -> Optional[str]:
+    """One header value, "" when absent, None when the header is repeated.
+
+    websockets raises MultipleValuesError from .get() on a repeated header, so
+    reading it directly kills the handler with close code 1011 before the
+    origin check can refuse the request.
+    """
+    get_all = getattr(headers, "get_all", None)
+    if get_all is not None:
+        try:
+            values = list(get_all(name))
+        except Exception:
+            return None
+        if len(values) > 1:
+            return None
+        return values[0] if values else ""
+    try:
+        return headers.get(name, "") or ""
+    except Exception:
+        return None
+
+
+def _origin_allowed(headers: "CollectionLike") -> bool:
+    """Same-origin check: the Origin host must equal Host. An absent Origin is
+    allowed; a repeated Origin or Host is not, the pair being ambiguous."""
+    origin = _single_header(headers=headers, name="Origin")
+    if origin is None:
+        return False
+    if not origin:
+        return True
+
+    host_header = _single_header(headers=headers, name="Host")
+    if not host_header:
+        return False
+
+    from urllib.parse import urlparse
+
+    try:
+        parsed = urlparse(origin)
+    except ValueError:
+        return False
+
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+
+    return _normalize_origin_host(
+        value=parsed.netloc, scheme=parsed.scheme
+    ) == _normalize_origin_host(value=host_header, scheme=parsed.scheme)
+
+
 def _extract_credentials(
     headers: "CollectionLike", ws_path: str
 ) -> tuple[str, str, str]:
@@ -707,7 +928,7 @@ def _extract_credentials(
 
     Arguments
     ---------
-    headers   : dict-like with .get(name, default) - typically ws.request_headers
+    headers   : dict-like with .get(name, default) - see _ws_request_headers()
     ws_path   : str - the path portion of the upgrade request, e.g.
                 "/web_terminal/endpoint?user=foo&token=bar"
 
@@ -924,10 +1145,10 @@ def _check_service_health() -> tuple[int, bytes]:
 # HTTP health server (secondary port, HTTP-only)
 # ---------------------------------------------------------------------------
 #
-# The main WebSocket port (7681) cannot serve plain HTTP - the websockets
+# The main WebSocket port (918) cannot serve plain HTTP - the websockets
 # library answers every non-upgrade request with 426 Upgrade Required,
 # which the ALB target group misreads as unhealthy. We run a tiny stdlib
-# http.server in a daemon thread on a separate port (7682 default) that
+# http.server in a daemon thread on a separate port (919 default) that
 # answers GET /healthz with the same _check_service_health() result used
 # elsewhere. State (tmux cache, health cache) is shared in-process.
 #
@@ -951,14 +1172,78 @@ import time as _time
 # -----------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# sshd liveness, for an SSH target group pointed at this port
+# ---------------------------------------------------------------------------
+#
+# Do not replace this with a TCP connect to the SSH port. Any connect that
+# closes without negotiating makes sshd log two records, which is what this
+# endpoint exists to avoid -- roughly 51.8k records per login node per day.
+# Connecting from localhost logs the same pair with 127.0.0.1 as the source.
+#
+# The socket-table read proves less than a connect: a bound LISTEN socket, not
+# a working accept path. Accepted, since a TCP connect to port 22 proves only
+# that something accepts there either way.
+
+_PROC_TCP_PATHS = ("/proc/net/tcp", "/proc/net/tcp6")
+# TCP_LISTEN in the /proc/net/tcp* "st" column, hex and fixed-width.
+_TCP_LISTEN_STATE = "0A"
+
+
+def _sshd_listener_state(
+    port: int = SSHD_PORT, paths: tuple = _PROC_TCP_PATHS
+) -> tuple[bool, str]:
+    """Return (listening, detail) for a LISTEN socket bound to `port`.
+
+    A listener in either the IPv4 or IPv6 table is enough. `detail`
+    distinguishes "nothing is listening" from "could not tell", since an
+    unreadable /proc is an environment fault, not a dead sshd.
+    """
+    want = f"{port:04X}"
+    unreadable = []
+    for path in paths:
+        try:
+            with open(path, "r", encoding="ascii") as handle:
+                # First line is the column header.
+                next(handle, None)
+                for line in handle:
+                    fields = line.split()
+                    # fields[1] = <hex addr>:<hex port>, fields[3] = state
+                    if len(fields) < 4 or fields[3] != _TCP_LISTEN_STATE:
+                        continue
+                    _, _, local_port = fields[1].rpartition(":")
+                    if local_port.upper() == want:
+                        return True, f"sshd listening on {port} ({path})"
+        except OSError as exc:
+            unreadable.append(f"{path}: {exc.__class__.__name__}")
+
+    if len(unreadable) == len(paths):
+        return False, "cannot determine sshd state: " + ", ".join(unreadable)
+    return False, f"no LISTEN socket bound to port {port}"
+
+
+def _check_sshd_health() -> tuple[int, bytes]:
+    """Return (http_status, body) for the /healthz/sshd endpoint.
+
+    Checks ONE thing, and must stay that way. Folding it into
+    _check_service_health would let a controller outage pull the node out of
+    SSH rotation, and an sshd failure pull the web terminal out of rotation
+    even though the web terminal never speaks SSH.
+    """
+    listening, detail = _sshd_listener_state()
+    if listening:
+        return 200, b"ok"
+    return 503, detail.encode("utf-8")
+
+
 class _HealthHandler(BaseHTTPRequestHandler):
-    """Serve only /healthz. Everything else returns 404.
+    """Serve /healthz and /healthz/sshd. Everything else returns 404.
 
     Historical note: this handler used to also serve /sessions and /kill
     (control-plane operations) gated by a shared HMAC secret read from an
     env file. That design was removed because the login node is multi-
     tenant ground -- any user with shell access could read the env file
-    or the SSM secret it was sourced from, then call localhost:7682 with
+    or the SSM secret it was sourced from, then call the health port with
     the right header to enumerate or kill any other user's tmux sessions.
     The control plane now lives on the controller and reaches login nodes
     via SSM Run Command (see views/ssh.py and helpers/webshell.py).
@@ -969,8 +1254,12 @@ class _HealthHandler(BaseHTTPRequestHandler):
         logger.debug("healthz %s", format % args)
 
     def do_GET(self):
-        if self.path == "/healthz":
+        path = self.path.split("?", 1)[0]
+        if path == "/healthz":
             self._serve_health()
+            return
+        if path == "/healthz/sshd":
+            self._serve_sshd_health()
             return
         self._not_found()
 
@@ -995,6 +1284,17 @@ class _HealthHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
         body = _health_cache["body"]
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.wfile.write(body + b"\n")
+
+    def _serve_sshd_health(self):
+        # No TTL cache: the cache on _serve_health avoids a subprocess exec
+        # and a network round trip, and neither applies to two /proc reads.
+        status, body = _check_sshd_health()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
         if isinstance(body, str):
             body = body.encode("utf-8")
         self.wfile.write(body + b"\n")
@@ -1034,11 +1334,45 @@ def _start_health_server() -> None:
     logger.info("health server listening on %s:%d/healthz", LISTEN_HOST, HEALTH_PORT)
 
 
+def _ws_request_path(ws: WebSocketServerProtocol) -> str:
+    """Path + query string of the upgrade request.
+
+    websockets >= 14 (the asyncio ServerConnection that websockets.serve()
+    now returns) exposes it as ws.request.path; the legacy protocol, as
+    ws.path. Reading ws.path on the new connection raised AttributeError on
+    every connection once the pin moved past 13.x, so the handler died
+    before auth and the browser saw close code 1011 in a reconnect loop.
+    """
+    request = getattr(ws, "request", None)
+    if request is not None:
+        return request.path
+    return ws.path
+
+
+def _ws_request_headers(ws: WebSocketServerProtocol):
+    """Headers of the upgrade request: ws.request.headers on websockets >= 14,
+    ws.request_headers on the legacy protocol. Both are case-insensitive
+    mappings with .get(), which is all _extract_credentials needs."""
+    request = getattr(ws, "request", None)
+    if request is not None:
+        return request.headers
+    return ws.request_headers
+
+
 async def _handle_connection(ws: WebSocketServerProtocol) -> None:
     peer = ws.remote_address
-    logger.info("new connection from %s (path=%s)", peer, ws.path)
+    ws_path = _ws_request_path(ws)
+    logger.info("new connection from %s (path=%s)", peer, ws_path)
 
-    user, token, auth_source = _extract_credentials(ws.request_headers, ws.path)
+    headers = _ws_request_headers(ws=ws)
+
+    # Same-origin rather than origins=: this node cannot know the portal hostname.
+    if not _origin_allowed(headers=headers):
+        logger.warning("rejected cross-origin upgrade from %s", peer)
+        await ws.close(code=_CLOSE_ORIGIN_REJECTED, reason="origin not allowed")
+        return
+
+    user, token, auth_source = _extract_credentials(headers=headers, ws_path=ws_path)
 
     if auth_source == "query":
         logger.warning(
@@ -1073,7 +1407,7 @@ async def _handle_connection(ws: WebSocketServerProtocol) -> None:
     # whole login node ASG with no stickiness, so a resume is not guaranteed
     # to reach the node holding the tmux session.
     try:
-        session_label, attach_only, want_instance = _parse_connection_params(ws.path)
+        session_label, attach_only, want_instance = _parse_connection_params(ws_path)
     except InvalidSessionLabel as exc:
         logger.warning("rejected invalid session label %r from %s", str(exc), peer)
         await ws.close(code=4400, reason="invalid session label")
@@ -1173,6 +1507,14 @@ async def _handle_connection(ws: WebSocketServerProtocol) -> None:
     finally:
         for _t in (ws_to_pty, pty_to_ws, watchdog):
             _t.cancel()
+        # Cancellation is cooperative, so the pumps' finally blocks -- which
+        # hold remove_reader/remove_writer -- only run once control returns to
+        # the loop. Awaiting them first keeps the selector from watching a
+        # closed descriptor, and a later session from inheriting that fd
+        # number with a stale callback still armed.
+        await asyncio.gather(
+            ws_to_pty, pty_to_ws, watchdog, return_exceptions=True
+        )
         try:
             os.close(master_fd)
         except OSError:
@@ -1183,10 +1525,7 @@ async def _handle_connection(ws: WebSocketServerProtocol) -> None:
             os.kill(pid, signal.SIGHUP)
         except ProcessLookupError:
             pass
-        try:
-            os.waitpid(pid, os.WNOHANG)
-        except ChildProcessError:
-            pass
+        await _reap_child(pid=pid)
         # Drop the utmp/wtmp entry for this pts. We do this AFTER reaping
         # the child so `who` and `w` don't briefly show the session as
         # already-dead while the tmux client is still tearing down.
@@ -1233,6 +1572,16 @@ async def _main() -> None:
         IDLE_SECONDS,
         MAX_SESSION_SECONDS,
     )
+
+    # Backstop for a child the per-session wait gave up on. It waits only on
+    # pids that wait recorded, so it cannot steal a session's own wait or the
+    # child of a subprocess call.
+    try:
+        asyncio.get_event_loop().add_signal_handler(
+            signal.SIGCHLD, _sweep_unreaped_children
+        )
+    except (NotImplementedError, RuntimeError, ValueError) as exc:
+        logger.warning("SIGCHLD sweep unavailable: %s", exc)
 
     # Start the HTTP health server BEFORE the WS server so the ALB target
     # can go healthy as soon as the WS port is accepting connections.

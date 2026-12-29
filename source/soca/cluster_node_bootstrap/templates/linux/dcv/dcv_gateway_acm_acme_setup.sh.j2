@@ -1,0 +1,8 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# ACM ACME control plane for the DCV gateway certificate: the endpoint, its
+# domain validation and the EAB credentials. Idempotent, so a re-run repairs an
+# endpoint or a validation deleted out of band. It logs the CNAME the operator
+# must create; the renewer issues as soon as ACM reports the validation VALID.
+/opt/edh/{{ context.get("/configuration/ClusterId") }}/cluster_manager/edhctl cert acm-setup --target dcv-gateway >> /var/log/edh-acm-acme-setup.log 2>&1 || true

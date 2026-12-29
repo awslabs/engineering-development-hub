@@ -230,6 +230,14 @@ class Config(object):
     DEBUG = False
     USE_PERMANENT_SESSION = True
     PERMANENT_SESSION_LIFETIME = timedelta(days=1)
+    # Session cookie hardening.
+    # SameSite=Lax: the browser does not send the session cookie on cross-site POST/PUT/DELETE
+    # (CSRF), but still sends it on top-level navigations such as the SSO /oauth callback or a
+    # link opened from an email. Strict would log users out on both.
+    # Secure: the web UI is only served over HTTPS (uwsgi --https).
+    SESSION_COOKIE_SAMESITE = "Lax"
+    SESSION_COOKIE_SECURE = True
+    SESSION_COOKIE_HTTPONLY = True
     SQLALCHEMY_DATABASE_URI = _resolve_sqlalchemy_uri()
     # Connection pool tuning. Two concerns:
     #   1. uwsgi forks workers; pool_pre_ping detects connections that
@@ -392,20 +400,38 @@ class Config(object):
     USER_REGEX_PATTERN = (
         r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}$"  # Username must be alphanumeric and - _ .
     )
+    # What a user may TYPE at the login prompt, as opposed to what EDH may
+    # CREATE. Deliberately wider than USER_REGEX_PATTERN by one character, "@",
+    # so a full userPrincipalName is accepted when login_attributes allows it.
+    # A created username still has to satisfy USER_REGEX_PATTERN, because that
+    # one becomes a POSIX user name and a directory path component.
+    # Length allows 31 for the local part plus a 64-char realm, AD's limit.
+    LOGIN_REGEX_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}(@[a-zA-Z0-9][a-zA-Z0-9.-]{0,63})?$"
     # givenName / sn. Permissive about letters (accents, non-Latin scripts),
     # excluding what is unsafe in an LDAP DN or filter. 64 chars matches AD's
     # single-valued name attribute limit.
     DIRECTORY_PERSON_NAME_REGEX = r"^[^,+\"\\<>;=*()\x00\r\n]{1,64}$"
     # WEB
     APPS_LOCATION = "/apps/"
-    USER_HOME = "/data/home"
+    # Default covers a cluster installed before the key existed.
+    _unix_home_root = SocaConfig(
+        key="/configuration/UserDirectory/unix_home_root"
+    ).get_value(allow_unknown_key=True)
+    _unix_home_root_cast = SocaCastEngine(
+        data=(_unix_home_root.message or "") if _unix_home_root.success else ""
+    ).cast_as(expected_type=str)
+    USER_HOME = (
+        _unix_home_root_cast.message.rstrip("/") if _unix_home_root_cast.success else ""
+    ) or "/data/home"
     CHROOT_USER = False  # if True, user can only access their $HOME directory (aka: USER_HOME/<user>)
+    # System directories, not home trees. A home is reachable only through the
+    # filesystem permission check, which is what protects every home under
+    # USER_HOME; /home is governed the same way rather than by this list.
     PATH_TO_RESTRICT = [
         "/bin",
         "/boot",
         "/dev",
         "/etc",
-        "/home",
         "/lib",
         "/lib64",
         "/local",
@@ -437,17 +463,6 @@ class Config(object):
     FLASK_PROTOCOL = "https://"
     FLASK_PORT = "8443"
     FLASK_ENDPOINT = f"{FLASK_PROTOCOL}{FLASK_HOST}:{FLASK_PORT}"
-
-    # COGNITO
-    ENABLE_SSO = False
-    COGNITO_OAUTH_AUTHORIZE_ENDPOINT = "https://<YOUR_COGNITO_DOMAIN_NAME>.auth.<YOUR_REGION>.amazoncognito.com/oauth2/authorize"
-    COGNITO_OAUTH_TOKEN_ENDPOINT = "https://<YOUR_COGNITO_DOMAIN_NAME>.auth.<YOUR_REGION>.amazoncognito.com/oauth2/token"
-    COGNITO_JWS_KEYS_ENDPOINT = "https://cognito-idp.<YOUR_REGION>.amazonaws.com/<YOUR_REGION>_<YOUR_ID>/.well-known/jwks.json"
-    COGNITO_APP_SECRET = "<YOUR_APP_SECRET>"
-    COGNITO_APP_ID = "<YOUR_APP_ID>"
-    COGNITO_ROOT_URL = "<YOUR_WEB_URL>"
-    COGNITO_CALLBACK_URL = "<YOUR_CALLBACK_URL>"
-    COGNITO_USER_CLAIM = "email"  # Claim containing the SOCA username. If set to email, SOCA will split("@") and consider the first part is the SOCA user. Replace as needed with another claim.
 
     # DCV Linux
     DCV_LINUX_SESSION_COUNT = 4
@@ -573,6 +588,11 @@ class Config(object):
     }
 
     DCV_BASE_OS = {
+        "ubuntu2604": {
+            "family": "linux",
+            "friendly_name": "Ubuntu 26.04",
+            "visible": True,
+        },
         "ubuntu2404": {
             "family": "linux",
             "friendly_name": "Ubuntu 24.04",
@@ -602,6 +622,11 @@ class Config(object):
             "friendly_name": "Amazon Linux 2027 (preview)",
             "visible": False,
         },
+        "rocky10": {
+            "family": "linux",
+            "friendly_name": "Rocky Linux 10",
+            "visible": True,
+        },
         "rocky9": {
             "family": "linux",
             "friendly_name": "Rocky Linux 9",
@@ -610,6 +635,11 @@ class Config(object):
         "rocky8": {
             "family": "linux",
             "friendly_name": "Rocky Linux 8",
+            "visible": True,
+        },
+        "rhel10": {
+            "family": "linux",
+            "friendly_name": "Red Hat Enterprise Linux 10",
             "visible": True,
         },
         "rhel9": {
@@ -641,6 +671,17 @@ class Config(object):
         "windows2025": {
             "family": "windows",
             "friendly_name": "Windows Server 2025",
+            "visible": True,
+        },
+        # No public AMI to generate a default sample stack from.
+        "windows2028": {
+            "family": "windows",
+            "friendly_name": "Windows Server 2028 (preview)",
+            "visible": False,
+        },
+        "windows11": {
+            "family": "windows",
+            "friendly_name": "Windows 11",
             "visible": True,
         },
     }
@@ -737,6 +778,24 @@ class Config(object):
         .get_value(default=[], return_as=list, allow_unknown_key=True)
         .get("message")
     ) or []
+    # Directory attributes a user may type at the login prompt. Whatever the
+    # user types is resolved through these to the directory's own canonical
+    # name, which is then the ONLY name EDH uses downstream (LDAP filters, the
+    # object DN, the POSIX user, the home directory, the database key).
+    #
+    # Default keeps today's behavior exactly: sAMAccountName only, which is
+    # also the name SSSD resolves (ldap_schema = ad), so it is the only safe
+    # canonical form. Add userPrincipalName for a directory where the UPN
+    # prefix differs from the sAMAccountName -- the user may then log in with
+    # either, and still lands on the sAMAccountName everywhere after that.
+    # openldap providers resolve on uid instead; see resolve_login_name().
+    DIRECTORY_LOGIN_ATTRIBUTES = (
+        SocaConfig(key="/configuration/UserDirectory/login_attributes")
+        .get_value(
+            default=["sAMAccountName"], return_as=list, allow_unknown_key=True
+        )
+        .get("message")
+    ) or ["sAMAccountName"]
     DIRECTORY_ADMIN_SEARCH_BASE = (
         SocaConfig(key="/configuration/UserDirectory/admins_search_base")
         .get_value()

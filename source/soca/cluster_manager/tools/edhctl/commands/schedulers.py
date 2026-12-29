@@ -8,6 +8,13 @@ from commands.config import set as config_set
 from commands.config import get as config_get
 from commands.config import key_exists as config_key_exists
 from utils.validators import Validators
+from utils.datamodels.hpc.scheduler import SocaHpcScheduler
+from utils.hpc.node_characteristics import (
+    NODE_CHARACTERISTIC_RESOURCES,
+    NODE_MANAGEMENT_RESOURCES,
+)
+from utils.hpc.scheduler_command_builder import SocaHpcPBSJobCommandBuilder
+from utils.subprocess_client import SocaSubprocessClient
 
 
 @click.group()
@@ -397,3 +404,138 @@ def update(ctx, scheduler_identifier, key, value):
             message=f"{_existing_config} does not seems to be a valid dictionary",
             error=True,
         )
+
+
+@schedulers.command()
+@click.option(
+    "-n",
+    "--scheduler-identifier",
+    type=str,
+    required=True,
+    help="Specify scheduler identifier",
+)
+@click.option(
+    "--apply",
+    is_flag=True,
+    default=False,
+    help="Create the missing resources. Requires a pbs_server restart afterwards",
+)
+@click.option(
+    "--output",
+    default="text",
+    type=click.Choice(["text", "json", "yaml"]),
+    help="Output result as: text, json, yaml",
+)
+@click.pass_context
+def resources(ctx, scheduler_identifier, apply, output):
+    """Report node-characteristic resources, and create the missing ones.
+
+    A cluster built before these resources existed has none of them: they are
+    written to resourcedef before pbs_server starts, and EDH does not perform
+    CloudFormation stack updates, so there is no path that re-runs that.
+
+    --apply creates them on the running server. Doing so restarts the server's
+    embedded Python interpreter, which fails every qsub with error 15011 until
+    pbs_server is restarted, so schedule it.
+    """
+    if not is_controller_instance():
+        print_output(
+            "This command can only be executed from the SOCA controller host",
+            error=True,
+        )
+
+    _existing_config = ctx.invoke(
+        get,
+        scheduler_identifier=f"{scheduler_identifier}",
+        output="json",
+        return_output=True,
+    )
+    if not Validators.is_dict(value=_existing_config):
+        print_output(
+            message=f"{_existing_config} does not seems to be a valid dictionary",
+            error=True,
+        )
+
+    try:
+        _scheduler_info = SocaHpcScheduler(**_existing_config)
+    except Exception as err:
+        print_output(
+            message=f"Unable to read scheduler {scheduler_identifier} due to {err}",
+            error=True,
+        )
+
+    if _scheduler_info.provider not in ("openpbs", "pbspro"):
+        print_output(
+            message=f"Node characteristics are a PBS feature, {scheduler_identifier} is {_scheduler_info.provider}",
+            error=True,
+        )
+
+    _builder = SocaHpcPBSJobCommandBuilder(scheduler_info=_scheduler_info)
+    _declared = SocaSubprocessClient(
+        run_command=_builder.qmgr(args="-c 'list resource'")
+    ).run()
+    if _declared.get("success") is False:
+        print_output(
+            message=f"Unable to list scheduler resources due to {_declared.get('message')}",
+            error=True,
+        )
+
+    _declared_text = _declared.get("message").get("stdout", "")
+    _missing = {
+        _name: _definition
+        for _name, _definition in {
+            **NODE_CHARACTERISTIC_RESOURCES,
+            **NODE_MANAGEMENT_RESOURCES,
+        }.items()
+        if f"Resource {_name}" not in _declared_text
+    }
+
+    if not _missing:
+        print_output(
+            message={"missing": [], "created": []},
+            output=output,
+        )
+        return
+
+    if not apply:
+        print_output(
+            message={"missing": sorted(_missing), "created": []},
+            output=output,
+        )
+        return
+
+    if not confirm(
+        prompt=f"Create {sorted(_missing)} on {scheduler_identifier}? Every qsub "
+        f"fails with error 15011 until pbs_server is restarted"
+    ):
+        return
+
+    _created = []
+    for _name, _definition in sorted(_missing.items()):
+        # qmgr separates type and flag with a comma; resourcedef uses a space
+        _qmgr_definition = _definition.replace(" flag=", ", flag=")
+        _create = SocaSubprocessClient(
+            run_command=_builder.qmgr(
+                args=f"-c 'create resource {_name} {_qmgr_definition}'"
+            )
+        ).run()
+        if _create.get("success") is False:
+            print_output(
+                message=f"Unable to create resource {_name} due to {_create.get('message')}",
+                error=True,
+            )
+        _created.append(_name)
+
+    print_output(
+        message={
+            "missing": sorted(_missing),
+            "created": _created,
+            "next": "Restart pbs_server before submitting any job",
+        },
+        output=output,
+    )
+
+
+from commands.scheduler_datastore import datastore  # noqa: E402
+
+schedulers.add_command(datastore)

@@ -35,6 +35,7 @@ from helpers import vdi_pool_store
 logger = logging.getLogger("soca_logger")
 
 _METRIC_NS = "EDH/DCVHighScale"
+_BIND_RETRY_DELAY_SECONDS = 1.0
 
 
 def _cluster_id():
@@ -206,7 +207,7 @@ def try_claim_hot(stack_id, instance_type, owner, base_os, session_uuid, session
         return None
 
     _pid = _pool_id(stack_id, instance_type)
-    _emit("ClaimAttempts", 1, _pid)
+    _emit(metric="ClaimAttempts", value=1, pool_id=_pid)
 
     from boto3.dynamodb.conditions import Attr, Key
 
@@ -220,6 +221,15 @@ def try_claim_hot(stack_id, instance_type, owner, base_os, session_uuid, session
         ).get("Items", [])
     except Exception as err:
         logger.warning("pool ledger query failed for %s: %s", _pid, err)
+        return None
+
+    # Nothing AVAILABLE: return before the broker round trip below. The broker
+    # answer can only ever REMOVE rows from an empty list, so asking costs a
+    # live describe_servers (5s timeout) on a user-facing request and cannot
+    # change the outcome. This matters more now that a capacity group sweeps
+    # the pool once per priority: without it, three unpooled-but-configured
+    # priorities meant three pointless broker calls before the cold path.
+    if not _avail:
         return None
 
     # Attempt only members the broker can actually serve. A stale AVAILABLE row
@@ -245,7 +255,7 @@ def try_claim_hot(stack_id, instance_type, owner, base_os, session_uuid, session
                 _pid,
                 _skipped,
             )
-            _emit("ClaimStaleRowsSkipped", _skipped, _pid)
+            _emit(metric="ClaimStaleRowsSkipped", value=_skipped, pool_id=_pid)
         _avail = _serveable
 
     _now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -270,14 +280,14 @@ def try_claim_hot(stack_id, instance_type, owner, base_os, session_uuid, session
             )
         except _ddb.meta.client.exceptions.ConditionalCheckFailedException:
             _retries += 1
-            _emit("ClaimCollisions", 1, _pid)
+            _emit(metric="ClaimCollisions", value=1, pool_id=_pid)
             continue
         except Exception as err:
             logger.warning("pool claim update failed %s/%s: %s", _pid, _iid, err)
             continue
 
         if _retries:
-            _emit("ClaimRetries", _retries, _pid)
+            _emit(metric="ClaimRetries", value=_retries, pool_id=_pid)
 
         # Register the broker session SYNCHRONOUSLY in the web tier. The member
         # is already running + DCV-registered, so this is fast -- we do NOT
@@ -300,7 +310,7 @@ def try_claim_hot(stack_id, instance_type, owner, base_os, session_uuid, session
                 )
             except Exception:
                 pass
-            _emit("ClaimBrokerNotReady", 1, _pid)
+            _emit(metric="ClaimBrokerNotReady", value=1, pool_id=_pid)
             logger.info(
                 "pool claim: %s not broker-ready yet; trying next available member",
                 _iid,
@@ -316,18 +326,39 @@ def try_claim_hot(stack_id, instance_type, owner, base_os, session_uuid, session
         # "Backfill on claim (keep pool at depth)" setting: backfill on means
         # leave desired alone so the ASG replaces this member from the warm
         # pool, which is what drains warm for a hot pool.
-        _bind_claimed_instance(
-            _iid,
-            _asg_name,
-            session_uuid,
-            owner,
-            base_os,
-            session_name,
-            _pid,
-            not backfill_on_claim(stack_id),
-        )
+        _bind_kwargs = {
+            "instance_id": _iid,
+            "asg_name": _asg_name,
+            "session_uuid": session_uuid,
+            "owner": owner,
+            "base_os": base_os,
+            "session_name": session_name,
+            "pool_id": _pid,
+            "decrement_desired": not backfill_on_claim(stack_id=stack_id),
+        }
+        _bound = _bind_claimed_instance(**_bind_kwargs)
+        if _bound is not True:
+            # The tag write fails almost only on throttling, so retry once.
+            time.sleep(_BIND_RETRY_DELAY_SECONDS)
+            _bound = _bind_claimed_instance(**_bind_kwargs)
+        if _bound is not True:
+            _abandon_failed_claim(
+                table=_table,
+                pool_id=_pid,
+                instance_id=_iid,
+                broker_session_id=_broker_session_id,
+                owner=owner,
+            )
+            _emit(metric="ClaimBindFailed", value=1, pool_id=_pid)
+            logger.warning(
+                "pool hot-claim abandoned: pool=%s instance=%s could not retire "
+                "its pool identity; falling through to the cold path",
+                _pid,
+                _iid,
+            )
+            return None
 
-        _emit("TierServedHot", 1, _pid)
+        _emit(metric="TierServedHot", value=1, pool_id=_pid)
         logger.info(
             "pool hot-claim served: pool=%s instance=%s ready=%s",
             _pid,
@@ -439,7 +470,7 @@ def try_claim_warm(stack_id, instance_type, owner, session_uuid, session_name=No
         return None
 
     _pid = _pool_id(stack_id, instance_type)
-    _emit("WarmClaimAttempts", 1, _pid)
+    _emit(metric="WarmClaimAttempts", value=1, pool_id=_pid)
 
     _promotable, _measured = warm_promotable(stack_id, instance_type)
     if not _measured:
@@ -448,7 +479,7 @@ def try_claim_warm(stack_id, instance_type, owner, session_uuid, session_name=No
             "falling through to cold",
             _pid,
         )
-        _emit("WarmClaimUnmeasured", 1, _pid)
+        _emit(metric="WarmClaimUnmeasured", value=1, pool_id=_pid)
         return None
     if _promotable < 1:
         logger.info(
@@ -456,7 +487,7 @@ def try_claim_warm(stack_id, instance_type, owner, session_uuid, session_name=No
             "minus in-flight reservations); falling through to cold",
             _pid,
         )
-        _emit("WarmClaimNoCapacity", 1, _pid)
+        _emit(metric="WarmClaimNoCapacity", value=1, pool_id=_pid)
         return None
 
     # Reserve BEFORE kicking. The reservation is what stops a second request
@@ -498,11 +529,15 @@ def try_claim_warm(stack_id, instance_type, owner, session_uuid, session_name=No
             _pid,
             _kick.get("reason"),
         )
-        release_reservation(stack_id, instance_type, session_uuid)
-        _emit("WarmClaimKickRefused", 1, _pid)
+        release_reservation(
+            stack_id=stack_id,
+            instance_type=instance_type,
+            session_uuid=session_uuid,
+        )
+        _emit(metric="WarmClaimKickRefused", value=1, pool_id=_pid)
         return None
 
-    _emit("TierServedWarm", 1, _pid)
+    _emit(metric="TierServedWarm", value=1, pool_id=_pid)
     logger.info(
         "pool warm-claim %s: reserved for %s and promoting on %s (desired %s -> %s)",
         _pid,
@@ -593,8 +628,9 @@ def release_reservation(stack_id, instance_type, session_uuid):
 def _create_broker_session(instance_id, session_uuid, owner, session_type, base_os=None):
     """Register the session with the broker synchronously and briefly confirm
     READY (a hot member places in ~1-3s). Returns (broker_session_id, ready).
-    The session_state_watcher remains an idempotent backstop via
-    find_session_by_name, so a missed READY confirm still converges."""
+    The READY poll reads back the Id createSessions returned, so it cannot
+    confirm a session another host published under this uuid. The
+    session_state_watcher remains an idempotent backstop."""
     try:
         from utils.dcv_broker_client import DcvBrokerClient
         from utils.config import SocaConfig
@@ -635,9 +671,18 @@ def _create_broker_session(instance_id, session_uuid, owner, session_type, base_
         _sid = (_resp.message or {}).get("Id")
         if not _sid:
             return None, False
+        # Resolved once: find_session_for_desktop falls back to a describeServers
+        # round-trip per call when the server is unknown, and this loop runs up
+        # to 16 times on a synchronous, user-facing claim.
+        _server_id = _b.find_server_id_by_instance(instance_id=instance_id)
         _ready = False
         for _ in range(16):  # ~16s budget; hot members place quickly
-            _s = _b.find_session_by_name(session_uuid)
+            _s = _b.find_session_for_desktop(
+                name=_sid,
+                owner=owner,
+                instance_id=instance_id,
+                server_id=_server_id,
+            )
             if _s and str(_s.get("State", "")).upper() == "READY":
                 _ready = True
                 break
@@ -648,6 +693,76 @@ def _create_broker_session(instance_id, session_uuid, owner, session_type, base_
             "pool broker registration error for %s: %s", session_uuid, err
         )
         return None, False
+
+
+def _delete_broker_session(broker_session_id, owner):
+    """Drop the broker session registered for a claim that is being abandoned."""
+    if not broker_session_id:
+        return
+    try:
+        from utils.dcv_broker_client import DcvBrokerClient
+
+        DcvBrokerClient().delete_session(
+            session_id=broker_session_id, owner=owner
+        )
+    except Exception as err:
+        logger.warning(
+            "pool: broker delete_session %s on abandoned claim failed: %s",
+            broker_session_id,
+            err,
+        )
+
+
+def _abandon_failed_claim(table, pool_id, instance_id, broker_session_id, owner):
+    """Undo a claim whose bind failed.
+
+    The member still carries edh:pool_id and is still an ASG member, so it must
+    never reach a user or re-announce itself AVAILABLE. Terminating it is the
+    only state that guarantees both, and the ASG replaces it. If the terminate
+    fails the row becomes QUARANTINED, a status DcvEventRelay's
+    AVAILABLE/WARMED condition rejects and the reconciler's reaper (which prunes
+    only AVAILABLE, WARMED, CLAIMED and RESERVED) leaves in place, so no later
+    claim can reach the instance.
+    """
+    _delete_broker_session(broker_session_id=broker_session_id, owner=owner)
+    _terminated = False
+    try:
+        utils_boto3.get_boto(service_name="ec2").message.terminate_instances(
+            InstanceIds=[instance_id]
+        )
+        _terminated = True
+    except Exception as err:
+        logger.warning(
+            "pool: terminate of abandoned claim %s failed: %s", instance_id, err
+        )
+    try:
+        if _terminated:
+            table.delete_item(Key={"pk": pool_id, "sk": instance_id})
+            return
+        from boto3.dynamodb.conditions import Attr
+
+        table.update_item(
+            Key={"pk": pool_id, "sk": instance_id},
+            UpdateExpression="SET #s = :q, quarantined_at = :t",
+            ConditionExpression=Attr("status").eq("CLAIMED"),
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={
+                ":q": "QUARANTINED",
+                ":t": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+        )
+        logger.error(
+            "pool: %s / %s quarantined in the ledger and still running; it needs "
+            "manual termination",
+            pool_id,
+            instance_id,
+        )
+    except Exception as err:
+        logger.warning(
+            "pool: ledger cleanup for abandoned claim %s failed: %s",
+            instance_id,
+            err,
+        )
 
 
 def _ring_claim_personalize_doorbell(instance_id, base_os):
@@ -715,9 +830,9 @@ def _bind_claimed_instance(instance_id, asg_name, session_uuid, owner, base_os, 
         specifically to promote this member, and binding consumes it. Leaving
         desired elevated makes the ASG launch a replacement that the next
         reconcile immediately terminates once the reservation clears -- one
-        wasted instance launch per warm claim. Observed live on edh-stor2:
-        claim at 18:35:43 bound i-0ffc36cd02009f83c at 18:37:20, and
-        i-04509c993a20a0db1 was launched purely to be killed.
+        wasted instance launch per warm claim. Measured live: the claim bound
+        its member about 90s later, and a second instance was launched purely
+        to be killed.
     """
     _ec2 = utils_boto3.get_boto(service_name="ec2").message
     _asg = utils_boto3.get_boto(service_name="autoscaling").message
@@ -726,6 +841,13 @@ def _bind_claimed_instance(instance_id, asg_name, session_uuid, owner, base_os, 
         {"Key": "edh:ClusterId", "Value": _cluster_id()},
         {"Key": "edh:DCVSystem", "Value": base_os or ""},
         {"Key": "edh:JobOwner", "Value": owner},
+        # A pool desktop reaches a user without passing through any of the
+        # paths that set this (dcv_cloudformation_builder,
+        # create_virtual_desktop, resume_saved_desktop), so it arrived
+        # untagged. ADComputerCleaner gates its AD delete on this tag and
+        # skipped every pool desktop as a result, leaving the machine account
+        # in the directory after termination.
+        {"Key": "edh:NodeType", "Value": "dcv_node"},
         # Retire the pool identity. edh:pool_id is propagated at launch and is
         # the key DcvEventRelay._handle_pool_ready gates on, so a claimed
         # desktop that keeps it can re-announce itself AVAILABLE and be handed

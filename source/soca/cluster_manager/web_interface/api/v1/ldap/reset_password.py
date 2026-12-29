@@ -22,7 +22,7 @@ from flask_restful import Resource, reqparse
 from requests import get
 import json
 import logging
-from decorators import private_api, admin_api, feature_flag
+from decorators import private_api, admin_api, feature_flag, directory_writable
 from flask import session
 from flask_babel import gettext as _
 import ldap.modlist as modlist
@@ -40,6 +40,7 @@ logger = logging.getLogger("soca_logger")
 class Reset(Resource):
     @admin_api
     @feature_flag(flag_name="MY_ACCOUNT_MANAGEMENT", mode="api")
+    @directory_writable(mode="api")
     def post(self):
         """
         Reset user password
@@ -121,12 +122,12 @@ class Reset(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA username for authentication
+              description: EDH username for authentication
             socaToken:
               type: apiKey
               in: header
               name: X-EDH-TOKEN
-              description: SOCA authentication token
+              description: EDH authentication token
         """
         parser = reqparse.RequestParser()
         parser.add_argument("user", type=str, location="form")

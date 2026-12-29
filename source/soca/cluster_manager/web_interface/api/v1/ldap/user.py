@@ -28,19 +28,24 @@ from decorators import private_api, admin_api, feature_flag, directory_writable
 import sys
 import shutil
 from datetime import datetime, timezone
-from utils.identity_provider_client import SocaIdentityProviderClient
+from utils.identity_provider_client import (
+    SocaIdentityProviderClient,
+    authentication_group_filter,
+    resolve_user_dn,
+)
+from api.v1.ldap.sudo import admin_group_dns
 import struct
+from utils.reserved_usernames import check_username_not_reserved
 from utils.subprocess_client import SocaSubprocessClient, subprocess_message_as_dict
 from utils.http_client import SocaHttpClient
 from utils.error import SocaError
 from utils.response import SocaResponse
 from utils.validators import Validators
+from utils.cast import SocaCastEngine
+from utils.ssh_public_keys import read_user_public_keys
 from utils.token_service import revoke_all_user_tokens
 from models import db, ApiKeys
 import grp
-import ldap
-from ldap.filter import escape_filter_chars
-from ldap.dn import escape_dn_chars
 
 logger = logging.getLogger("soca_logger")
 import time
@@ -194,21 +199,17 @@ def populate_ssh_keys(username: str, user_path: str) -> bool:
     return True
 
 
-def _chown_with_lookup_retry(
-    path: str,
+def _resolve_owner_ids_with_lookup_retry(
     user: str,
     group=None,
     max_attempts: int = 3,
     delay: float = 2.0,
     telemetry=None,
-) -> bool:
+) -> tuple:
     """
-    shutil.chown wrapper that retries on LookupError (raised when sssd
-    hasn't yet caught up to the AD add and pwd.getpwnam fails).
+    Resolve (uid, gid) for `user`, retrying on LookupError while sssd catches up.
 
-    Bounded by `max_attempts * delay` -- default 6s -- so a slow sssd
-    refresh recovers without permanently blocking the request.
-    Returns True on success, False if all attempts exhausted.
+    Bounded by `max_attempts * delay`, default 6s. Returns (None, None) once exhausted.
 
     `telemetry`: optional _CreateUserTelemetry for retry-count tracking.
     """
@@ -216,28 +217,36 @@ def _chown_with_lookup_retry(
 
     for _attempt in range(max_attempts):
         try:
-            if group is None:
-                shutil.chown(path=path, user=user)
+            _passwd = pwd.getpwnam(user)
+            _gid = -1
+            if group is not None:
+                try:
+                    _gid = grp.getgrnam(group).gr_gid
+                except (KeyError, TypeError):
+                    _cast_gid = SocaCastEngine(data=group).cast_as(expected_type=int)
+                    _gid = (
+                        _cast_gid.get("message")
+                        if _cast_gid.get("success") is True
+                        else _passwd.pw_gid
+                    )
             else:
-                shutil.chown(path=path, user=user, group=group)
-            return True
+                _gid = _passwd.pw_gid
+            return _passwd.pw_uid, _gid
         except LookupError as _err:
             if telemetry is not None:
                 telemetry.incr("chown_retries")
             if _attempt == max_attempts - 1:
                 logger.error(
-                    "chown %s -> %s:%s still failing after %d attempts: %s",
-                    path,
+                    "id lookup for %s:%s still failing after %d attempts: %s",
                     user,
                     group,
                     max_attempts,
                     _err,
                 )
-                return False
+                return None, None
             logger.warning(
-                "chown %s -> %s:%s LookupError attempt %d/%d (sssd lag): %s; "
+                "id lookup for %s:%s LookupError attempt %d/%d (sssd lag): %s; "
                 "retrying in %.1fs",
-                path,
                 user,
                 group,
                 _attempt + 1,
@@ -246,7 +255,7 @@ def _chown_with_lookup_retry(
                 delay,
             )
             _time.sleep(delay)
-    return False
+    return None, None
 
 
 # ---------------------------------------------------------------------------
@@ -311,142 +320,188 @@ class _CreateUserTelemetry:
             logger.info(f"[user-create-telemetry] {payload}")
 
 
-def create_home(username: str, group: str, telemetry=None):
+_HOME_DIR_MODE = (
+    stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP
+)
+_SSH_DIR_MODE = stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR
+_USER_FILE_MODE = stat.S_IRUSR | stat.S_IWUSR
+_DEFAULT_SKEL = [
+    "/etc/skel/.bashrc",
+    "/etc/skel/.bash_profile",
+    "/etc/skel/.bash_logout",
+]
+
+
+def _create_user_file(name: str, dir_fd: int, uid: int, gid: int, content: bytes) -> bool:
+    """Create `name` in dir_fd with O_EXCL | O_NOFOLLOW and give it to uid:gid."""
+    try:
+        _fd = os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            _USER_FILE_MODE,
+            dir_fd=dir_fd,
+        )
+    except OSError as _err:
+        logger.warning("Unable to create %s: %s", name, _err)
+        return False
+    try:
+        _written = 0
+        while _written < len(content):
+            _written += os.write(_fd, content[_written:])
+        os.fchown(_fd, uid, gid)
+        os.fchmod(_fd, _USER_FILE_MODE)
+    except OSError as _err:
+        logger.error("Unable to write %s: %s", name, _err)
+        return False
+    finally:
+        os.close(_fd)
+    return True
+
+
+def create_home(username: str, group: str, telemetry=None) -> SocaResponse:
+    _home_fd = None
+    _ssh_fd = None
     try:
         user_home = config.Config.USER_HOME
         logger.info(
-            f"Creating new HOME for {username=}, {group=}, {user_home=}/{username}"
+            "Creating new HOME for %s, %s, %s/%s", username, group, user_home, username
         )
 
         # Create user directory structure
         user_path = f"{user_home}/{username}"
 
-        for _create_dir in [user_path, f"{user_path}/.ssh"]:
-            logger.info(f"Creating {_create_dir}")
+        # Symlink-safe create: refuse a pre-planted symlink at the home path (loose-perm shared mounts).
+        logger.info("Creating %s", user_path)
+        try:
+            os.mkdir(user_path, mode=_HOME_DIR_MODE)
+        except FileExistsError:
+            if stat.S_ISLNK(os.lstat(user_path).st_mode):
+                logger.error("Refusing to provision: %s is a symlink", user_path)
+                return SocaError.GENERIC_ERROR(helper=f"{user_path} is a symlink")
+        _home_fd = os.open(user_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+        os.fchmod(_home_fd, _HOME_DIR_MODE)
 
-            if ".ssh" in _create_dir:
-                # Keep the SSH directory protected - only accessible by the user
-                _permissions = stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR
-            else:
-                # Home dir by default allows the user group to have access
-                _permissions = (
-                    stat.S_IRUSR
-                    | stat.S_IWUSR
-                    | stat.S_IXUSR
-                    | stat.S_IRGRP
-                    | stat.S_IXGRP
-                )
-
-            # Symlink-safe create: refuse a pre-planted symlink at the home path (loose-perm shared mounts).
-            try:
-                os.mkdir(_create_dir, mode=_permissions)
-            except FileExistsError:
-                if stat.S_ISLNK(os.lstat(_create_dir).st_mode):
-                    logger.error(f"Refusing to provision: {_create_dir} is a symlink")
-                    return False
-            _dfd = os.open(_create_dir, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
-            try:
-                os.fchmod(_dfd, _permissions)
-            finally:
-                os.close(_dfd)
-
-        # Copy default .bash profile
-        _default_skel = [
-            "/etc/skel/.bashrc",
-            "/etc/skel/.bash_profile",
-            "/etc/skel/.bash_logout",
-        ]
-        for _skel in _default_skel:
-            if os.path.exists(_skel):
-                shutil.copy(src=_skel, dst=user_path)
-            else:
-                logger.warning(
-                    f"Unable to copy {_skel}, file does not exist, ignoring ... "
-                )
+        # Held open for the whole call: the user can swap the .ssh name for a symlink.
+        logger.info("Creating %s/.ssh", user_path)
+        try:
+            os.mkdir(".ssh", _SSH_DIR_MODE, dir_fd=_home_fd)
+        except FileExistsError:
+            pass
+        _ssh_fd = os.open(
+            ".ssh", os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=_home_fd
+        )
+        os.fchmod(_ssh_fd, _SSH_DIR_MODE)
 
         # Adjust file/folder ownership
         try:
             group = grp.getgrnam(group).gr_name
         except KeyError:
             logger.warning(
-                f"Unable to determine gr_name for {group}, trying to get primary group id for {username}"
+                "Unable to determine gr_name for %s, trying to get primary group id for %s",
+                group,
+                username,
             )
             try:
                 group = pwd.getpwnam(username).pw_gid
             except Exception as err:
                 logger.warning(
-                    f"Unable to get default group id for {username} due to {err}"
+                    "Unable to get default group id for %s due to %s", username, err
                 )
                 # Handle case where group does not exist (e.g when using an external directory) or if SOCA can't determine it
                 group = None
 
-        for _path in [
-            f"{user_path}",
-            f"{user_path}/.ssh",
-            f"{user_path}/.bashrc",
-            f"{user_path}/.bash_profile",
-            f"{user_path}/.bash_logout",
-        ]:
-            logger.info(
-                f"About to chown {_path=} hierarchy with {username=} and {group=}"
+        if group is None:
+            logger.warning(
+                "Unable to detect group name for %s, group membership won't be set. Change it afterwards if needed.",
+                username,
             )
-            if os.path.exists(_path):
-                if group is None:
-                    logger.warning(
-                        f"Unable to detect group name for {username} ,group membership won't be set. Change it afterwards if needed."
-                    )
-                    if not _chown_with_lookup_retry(
-                        _path, username, telemetry=telemetry
-                    ):
-                        return False
-                else:
-                    if not _chown_with_lookup_retry(
-                        _path, username, group, telemetry=telemetry
-                    ):
-                        return False
-            else:
-                logger.warning(f"Unable to chown {_path}, path does not exist")
+        _uid, _gid = _resolve_owner_ids_with_lookup_retry(
+            user=username, group=group, telemetry=telemetry
+        )
+        if _uid is None:
+            return SocaError.GENERIC_ERROR(helper=f"Unable to resolve the owner of {user_path}")
 
-        logger.info(f"Create SSH keypairs for {username}")
+        os.fchown(_home_fd, _uid, _gid)
+        os.fchown(_ssh_fd, _uid, _gid)
+
+        # Copy default .bash profile
+        for _skel in _DEFAULT_SKEL:
+            if not os.path.exists(_skel):
+                logger.warning(
+                    "Unable to copy %s, file does not exist, ignoring ... ", _skel
+                )
+                continue
+            try:
+                with open(_skel, "rb") as _skel_file:
+                    _skel_content = _skel_file.read()
+            except OSError as err:
+                logger.warning("Unable to read %s due to %s, ignoring ... ", _skel, err)
+                continue
+            _create_user_file(
+                name=os.path.basename(_skel),
+                dir_fd=_home_fd,
+                uid=_uid,
+                gid=_gid,
+                content=_skel_content,
+            )
+
+        logger.info("Create SSH keypairs for %s", username)
         if not populate_ssh_keys(username=username, user_path=user_path):
-            logger.error(f"Unable to generate SSH keypairs for user {username}")
-            return False
+            logger.error("Unable to generate SSH keypairs for user %s", username)
+            return SocaError.GENERIC_ERROR(helper=f"Unable to generate SSH keypairs for {username}")
 
         logger.info("Configuring authorized_keys based on ssh keypairs created")
-        _authorized_keys_file = f"{user_path}/.ssh/authorized_keys"
-        os.makedirs(os.path.dirname(_authorized_keys_file), exist_ok=True)
-        # O_NOFOLLOW: never append through a symlink planted at authorized_keys.
+        # O_NOFOLLOW and the .ssh descriptor: never append through a symlink planted at
+        # authorized_keys, and never through a .ssh swapped for a symlink after it was created.
         _ak_fd = os.open(
-            _authorized_keys_file,
+            "authorized_keys",
             os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
             0o600,
+            dir_fd=_ssh_fd,
         )
+        # Keys are read safely (the user's own regular files, never through a symlink) and
+        # validated, so a planted ~/.ssh/*.pub symlink cannot copy another file into a file
+        # the user can read.
+        _public_keys = read_user_public_keys(username=username, home_root=user_home)
+        if _public_keys.get("success") is False:
+            os.close(_ak_fd)
+            logger.error(
+                "Unable to read SSH public keys for %s: %s", username, _public_keys.get("message")
+            )
+            return SocaError.GENERIC_ERROR(helper=f"Unable to read SSH public keys for {username}")
         with os.fdopen(_ak_fd, "a") as authorized_keys_file:
-            for filename in os.listdir(f"{user_path}/.ssh"):
-                if filename.endswith(".pub"):
-                    pub_key_path = os.path.join(f"{user_path}/.ssh", filename)
-                    with open(pub_key_path, "r") as pub_key_file:
-                        pub_key_content = pub_key_file.read()
-                        authorized_keys_file.write(pub_key_content + "\n")
+            for _public_key in _public_keys.get("message"):
+                authorized_keys_file.write(_public_key + "\n")
 
         logger.info(
             "Enforcing right permissions for all files within .ssh folder post keypair creation"
         )
-        for root, dirs, files in os.walk(f"{user_path}/.ssh"):
-            for _file in files:
-                _file_path = os.path.join(root, _file)
-                logger.info(f"Changing permissions for {_file_path}")
-                os.chmod(_file_path, stat.S_IRUSR | stat.S_IWUSR)
-                # By the time we get here, the first chown loop has
-                # already resolved sssd to a user. A LookupError here
-                # would be unexpected, but the helper still costs nothing
-                # for the success case.
-                if not _chown_with_lookup_retry(
-                    _file_path, username, group, telemetry=telemetry
-                ):
-                    return False
+        # Entries are user-controlled after ssh-keygen; a planted symlink is skipped.
+        for _name in sorted(os.listdir(_ssh_fd)):
+            if not Validators.is_path_component(value=_name):
+                continue
+            try:
+                _entry_fd = os.open(
+                    _name,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=_ssh_fd,
+                )
+            except OSError as err:
+                logger.warning("Skipping .ssh/%s for %s: %s", _name, username, err)
+                continue
+            try:
+                if not stat.S_ISREG(os.fstat(_entry_fd).st_mode):
+                    logger.warning(
+                        "Skipping .ssh/%s for %s: not a regular file", _name, username
+                    )
+                    continue
+                logger.info("Changing permissions for .ssh/%s", _name)
+                os.fchmod(_entry_fd, _USER_FILE_MODE)
+                os.fchown(_entry_fd, _uid, _gid)
+            finally:
+                os.close(_entry_fd)
 
-        return True
+        return SocaResponse(success=True, message="created")
 
     except Exception as e:
         exc_type, exc_obj, exc_tb = sys.exc_info()
@@ -454,7 +509,89 @@ def create_home(username: str, group: str, telemetry=None):
         logger.error(
             f"Error while trying to create home directory for  {username}, {exc_type} {fname}, {exc_tb.tb_lineno}"
         )
-        return False
+        return SocaError.GENERIC_ERROR(helper=f"Unable to create the home directory for {username}")
+
+    finally:
+        for _fd in (_ssh_fd, _home_fd):
+            if _fd is not None:
+                try:
+                    os.close(_fd)
+                except OSError:
+                    pass
+
+
+def adopt_home(username: str, group: str) -> SocaResponse:
+    """
+    Take ownership of an existing home directory that belongs to root.
+
+    A node-side mkdir can win the race against the first login and leave the
+    home owned by root, which the user cannot write to. Refuses anything at
+    the path that is not a real directory, and operates on a descriptor opened
+    O_NOFOLLOW so the mode and owner cannot be redirected after the check.
+    """
+    _user_home = f"{config.Config.USER_HOME}/{username}"
+    try:
+        _lstat = os.lstat(_user_home)
+    except FileNotFoundError:
+        return SocaResponse(success=True, message="absent")
+    except OSError as _err:
+        return SocaError.GENERIC_ERROR(
+            helper=f"Unable to stat {_user_home} for {username} due to {_err}"
+        )
+
+    if stat.S_ISLNK(_lstat.st_mode):
+        return SocaError.GENERIC_ERROR(
+            helper=f"Refusing to adopt {_user_home} for {username}: it is a symlink"
+        )
+    if not stat.S_ISDIR(_lstat.st_mode):
+        return SocaError.GENERIC_ERROR(
+            helper=f"Refusing to adopt {_user_home} for {username}: it is not a directory"
+        )
+
+    try:
+        _passwd = pwd.getpwnam(username)
+    except KeyError as _err:
+        return SocaError.GENERIC_ERROR(
+            helper=f"Unable to resolve uid for {username} due to {_err}. Verify sssd."
+        )
+
+    try:
+        _group_gid = grp.getgrnam(group).gr_gid
+    except KeyError:
+        _group_gid = _passwd.pw_gid
+
+    try:
+        _dir_fd = os.open(_user_home, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+    except OSError as _err:
+        return SocaError.GENERIC_ERROR(
+            helper=f"Unable to open {_user_home} for {username} due to {_err}"
+        )
+    try:
+        _current = os.fstat(_dir_fd)
+        if _current.st_uid == _passwd.pw_uid and _current.st_gid == _group_gid:
+            return SocaResponse(success=True, message="owned")
+        logger.warning(
+            "Home %s is owned by %s:%s, expected %s:%s; adopting it for %s",
+            _user_home,
+            _current.st_uid,
+            _current.st_gid,
+            _passwd.pw_uid,
+            _group_gid,
+            username,
+        )
+        os.fchown(_dir_fd, _passwd.pw_uid, _group_gid)
+        os.fchmod(
+            _dir_fd,
+            stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP,
+        )
+    except OSError as _err:
+        return SocaError.GENERIC_ERROR(
+            helper=f"Unable to adopt {_user_home} for {username} due to {_err}"
+        )
+    finally:
+        os.close(_dir_fd)
+
+    return SocaResponse(success=True, message="adopted")
 
 
 def check_ad_authentication_groups(username: str) -> SocaResponse:
@@ -475,20 +612,48 @@ def check_ad_authentication_groups(username: str) -> SocaResponse:
     if not _auth_groups:
         return SocaResponse(success=True, message="No authentication group restriction")
 
-    logger.debug(f"Checking if {username=} is a member of any of {_auth_groups=}")
-
-    _groups_filter = "".join(
-        f"(memberOf:1.2.840.113556.1.4.1941:={escape_filter_chars(_group)})"
-        for _group in _auth_groups
-    )
-    _filter = f"(&(objectClass=user)(sAMAccountName={escape_filter_chars(username)})(|{_groups_filter}))"
+    _permitted = [_g for _g in _auth_groups if Validators.is_string_not_empty(value=_g)]
 
     _soca_identity_client = SocaIdentityProviderClient()
     _soca_identity_client.initialize()
     _soca_identity_client.bind_as_service_account()
+
+    # The admin group is always permitted, so a restriction that omits it
+    # cannot lock the administrators out of their own cluster. admins_search_base
+    # may be the group itself or a container holding it, and the filter below
+    # matches on memberOf, which never names a container, so it is resolved to
+    # group DNs first. When it cannot be resolved the configured list still
+    # governs on its own; nobody is admitted who was not already permitted.
+    _admin_groups = admin_group_dns(identity_client=_soca_identity_client)
+    if _admin_groups.success:
+        _known = [_g.lower() for _g in _permitted]
+        _permitted += [_g for _g in _admin_groups.message if _g.lower() not in _known]
+    else:
+        logger.warning(
+            "Admin groups not resolved from %s, authorizing on ad_authentication_groups alone: %s",
+            config.Config.DIRECTORY_ADMIN_SEARCH_BASE,
+            _admin_groups.message,
+        )
+
+    # Judged after the union so a degenerate list still admits an administrator.
+    if not _permitted:
+        return SocaResponse(
+            success=False,
+            message=f"{username} is refused because ad_authentication_groups is set but contains no usable group",
+        )
+
+    logger.debug("Checking if %s is a member of any of %s", username, _permitted)
+
+    _filter = authentication_group_filter(groups=_permitted, username=username)
+    if not _filter.success:
+        return SocaResponse(
+            success=False,
+            message=f"{username} is refused because the authentication group filter could not be built: {_filter.message}",
+        )
+
     _search_user = _soca_identity_client.search(
         base=config.Config.DIRECTORY_PEOPLE_SEARCH_BASE,
-        filter=_filter,
+        filter=_filter.message,
         attr_list=["sAMAccountName"],
     )
 
@@ -501,12 +666,65 @@ def check_ad_authentication_groups(username: str) -> SocaResponse:
     if not _search_user.message:
         return SocaResponse(
             success=False,
-            message=f"{username} is not a member of any authentication group ({_auth_groups})",
+            message=f"{username} is not a member of any authentication group ({_permitted})",
         )
 
     return SocaResponse(
         success=True, message=f"{username} belongs to an authentication group"
     )
+
+
+def _detach_user_from_groups(
+    identity_client: SocaIdentityProviderClient, user: str
+) -> SocaResponse:
+    """Remove a user name from every posixGroup and sudoRole that lists it.
+
+    openldap stores membership as the plain name in memberUid and sudoUser, so
+    deleting the account leaves those values behind for the next account of the
+    same name to inherit. Active Directory keeps member DNs, which the
+    directory itself drops when the object goes.
+    """
+    _escaped = SocaIdentityProviderClient.escape_filter_value(value=user)
+    for _base, _object_class, _attribute in (
+        (config.Config.DIRECTORY_GROUP_SEARCH_BASE, "posixGroup", "memberUid"),
+        (config.Config.DIRECTORY_ADMIN_SEARCH_BASE, "sudoRole", "sudoUser"),
+    ):
+        if not Validators.is_string_not_empty(value=_base):
+            continue
+        _listed = identity_client.search(
+            base=_base,
+            filter=f"(&(objectClass={_object_class})({_attribute}={_escaped}))",
+            attr_list=[_attribute],
+        )
+        if not _listed.success:
+            return SocaError.IDENTITY_PROVIDER_ERROR(
+                helper=f"unable to search {_attribute}={user} under {_base} because of {_listed.message}"
+            )
+        for _dn, _attrs in _listed.message:
+            _values = [
+                _value
+                for _value in (_attrs.get(_attribute) or [])
+                if Validators.is_string(value=_value)
+                and _value.lower() == user.lower()
+            ]
+            if not _values:
+                continue
+            _modify = identity_client.modify(
+                dn=_dn,
+                mod_list=[
+                    (
+                        SocaIdentityProviderClient.MOD_DELETE,
+                        _attribute,
+                        [_value.encode("utf-8") for _value in _values],
+                    )
+                ],
+            )
+            if not _modify.success:
+                return SocaError.IDENTITY_PROVIDER_ERROR(
+                    helper=f"unable to remove {_attribute}={user} from {_dn} because of {_modify.message}"
+                )
+            logger.info("Removed %s=%s from %s", _attribute, user, _dn)
+    return SocaResponse(success=True, message=f"{user} detached from all groups")
 
 
 class User(Resource):
@@ -595,12 +813,12 @@ class User(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA username for authentication
+              description: EDH username for authentication
             socaToken:
               type: apiKey
               in: header
               name: X-EDH-TOKEN
-              description: SOCA authentication token
+              description: EDH authentication token
         """
         parser = reqparse.RequestParser()
         parser.add_argument("user", type=str, location="args")
@@ -615,15 +833,18 @@ class User(Resource):
                 "openldap",
                 "existing_openldap",
             ]:
-                _filter = f"(&(objectClass=person)(uid={escape_filter_chars(user)}))"
+                _filter = f"(&(objectClass=person)(uid={SocaIdentityProviderClient.escape_filter_value(value=user)}))"
                 _attrs = ["uid"]
             else:
                 if config.Config.DIRECTORY_PEOPLE_SEARCH_BASE.lower() in user.lower():
-                    _filter = f"(&(objectClass=user)(distinguishedName={escape_filter_chars(user)}))"
+                    _filter = f"(&(objectCategory=person)(objectClass=user)(distinguishedName={SocaIdentityProviderClient.escape_filter_value(value=user)}))"
                 else:
-                    _filter = f"(&(objectClass=user)(sAMAccountName={escape_filter_chars(user)}))"
-                # Attrs is important otherwise response will contains non-utf8 char (sID etc)
-                _attrs = ["sAMAccountName"]
+                    _filter = f"(&(objectCategory=person)(objectClass=user)(sAMAccountName={SocaIdentityProviderClient.escape_filter_value(value=user)}))"
+                # memberOf is requested because callers read group membership off
+                # this reply (api/v1/user/resources_permissions.py). Without it
+                # the key is simply absent and every group-scoped project check
+                # silently saw an empty membership list.
+                _attrs = ["sAMAccountName", "memberOf"]
 
             _soca_identity_client = SocaIdentityProviderClient()
             _soca_identity_client.initialize()
@@ -802,6 +1023,10 @@ class User(Resource):
                 helper=f"User {args['user']} is not valid, must match {config.Config.USER_REGEX_PATTERN} (contains -and start with- only alpha-numerical characters plus _ . - and must be 31 chars max"
             ).as_flask()
 
+        _reserved_check = check_username_not_reserved(username=user)
+        if _reserved_check.success is False:
+            return _reserved_check.as_flask()
+
         # Telemetry: tracks loops/retries/timings for scale validation.
         # Cluster id is read here once so the telemetry's CW emission
         # carries the right dimension. Best-effort lookup; if SocaConfig
@@ -930,7 +1155,7 @@ class User(Resource):
                 "openldap",
                 "existing_openldap",
             ]:
-                _dn_user = f"uid={escape_dn_chars(user)},{people_search_base}"
+                _dn_user = f"uid={SocaIdentityProviderClient.escape_dn_value(value=user)},{people_search_base}"
                 enc_passwd = bytes(password, "utf-8")
                 salt = os.urandom(16)
                 sha = hashlib.sha1(enc_passwd)  # nosec
@@ -973,7 +1198,7 @@ class User(Resource):
 
             else:
                 # note: for MAD/SAD, password management is done via LambDa
-                _dn_user = f"cn={escape_dn_chars(user)},{config.Config.DIRECTORY_PEOPLE_SEARCH_BASE}"
+                _dn_user = f"cn={SocaIdentityProviderClient.escape_dn_value(value=user)},{config.Config.DIRECTORY_PEOPLE_SEARCH_BASE}"
                 _attrs = [
                     (
                         "objectClass",
@@ -1120,7 +1345,7 @@ class User(Resource):
                             f"Failed to rollback user {_dn_user}: {_del_result.get('message')}"
                         )
                     _group_dn = (
-                        f"cn={escape_dn_chars(group)},{config.Config.DIRECTORY_GROUP_SEARCH_BASE}"
+                        f"cn={SocaIdentityProviderClient.escape_dn_value(value=group)},{config.Config.DIRECTORY_GROUP_SEARCH_BASE}"
                     )
                     _del_grp_result = _soca_identity_client.delete(dn=_group_dn)
                     if _del_grp_result.get("success"):
@@ -1179,7 +1404,7 @@ class User(Resource):
                 )
 
             logger.info("Creating Home Directory for user")
-            if not create_home(user, group, telemetry=_telemetry):
+            if not create_home(username=user, group=group, telemetry=_telemetry).success:
                 _telemetry.set("home_dir_status", "fail")
                 _telemetry.mark("home_dir_ms")
                 _telemetry.emit(cluster_id=_cluster_id, outcome="soft")
@@ -1226,7 +1451,7 @@ class User(Resource):
                     # Any file created by the user will be owned by <user> : <user_group>
                     _find_group_sid = _soca_identity_client.search(
                         base=config.Config.DIRECTORY_GROUP_SEARCH_BASE,
-                        filter=f"(&(objectClass=group)(cn={escape_filter_chars(group)}))",
+                        filter=f"(&(objectClass=group)(cn={SocaIdentityProviderClient.escape_filter_value(value=group)}))",
                         attr_list=["objectSid"],
                     )
                     if _find_group_sid.get("success"):
@@ -1243,7 +1468,7 @@ class User(Resource):
                             _dn_user,
                             [
                                 (
-                                    ldap.MOD_REPLACE,
+                                    SocaIdentityProviderClient.MOD_REPLACE,
                                     "primaryGroupID",
                                     [str(_group_rid).encode("utf-8")],
                                 )
@@ -1408,15 +1633,22 @@ class User(Resource):
             ]:
                 group = f"{args['user']}{config.Config.DIRECTORY_GROUP_NAME_SUFFIX}"
                 entries_to_delete = [
-                    f"uid={escape_dn_chars(user)},{config.Config.DIRECTORY_PEOPLE_SEARCH_BASE}",
-                    f"cn={escape_dn_chars(group)},{config.Config.DIRECTORY_GROUP_SEARCH_BASE}",
-                    f"cn={escape_dn_chars(user)},{config.Config.DIRECTORY_ADMIN_SEARCH_BASE}",
+                    f"uid={SocaIdentityProviderClient.escape_dn_value(value=user)},{config.Config.DIRECTORY_PEOPLE_SEARCH_BASE}",
+                    f"cn={SocaIdentityProviderClient.escape_dn_value(value=group)},{config.Config.DIRECTORY_GROUP_SEARCH_BASE}",
+                    f"cn={SocaIdentityProviderClient.escape_dn_value(value=user)},{config.Config.DIRECTORY_ADMIN_SEARCH_BASE}",
                 ]
             else:
                 group = f"{args['user']}{config.Config.DIRECTORY_GROUP_NAME_SUFFIX}"
+                # The user's REAL DN. The per-user group below is one EDH
+                # created itself, so its DN is still safe to compose.
+                _resolved_dn = resolve_user_dn(user=user)
+                if not _resolved_dn.success:
+                    return SocaError.IDENTITY_PROVIDER_ERROR(
+                        helper=f"Unable to delete {user} because its directory entry could not be resolved: {_resolved_dn.message}"
+                    ).as_flask()
                 entries_to_delete = [
-                    f"cn={escape_dn_chars(user)},{config.Config.DIRECTORY_PEOPLE_SEARCH_BASE}",
-                    f"cn={escape_dn_chars(group)},{config.Config.DIRECTORY_GROUP_SEARCH_BASE}",
+                    _resolved_dn.message,
+                    f"cn={SocaIdentityProviderClient.escape_dn_value(value=group)},{config.Config.DIRECTORY_GROUP_SEARCH_BASE}",
                 ]
 
             today = datetime.now(timezone.utc).strftime("%s")
@@ -1430,6 +1662,21 @@ class User(Resource):
                 return SocaError.IDENTITY_PROVIDER_ERROR(
                     helper=f"Unable to create backup home folder for {user} due to {err}. Verify if {user_home} exists. Backup folder to be created: {backup_folder}"
                 ).as_flask()
+
+            if config.Config.DIRECTORY_AUTH_PROVIDER in [
+                "openldap",
+                "existing_openldap",
+            ]:
+                # memberUid and sudoUser hold a plain user name, so nothing in
+                # the directory drops them when the account goes. A later
+                # account with the same name would inherit every one of them.
+                _detach = _detach_user_from_groups(
+                    identity_client=_soca_identity_client, user=user
+                )
+                if not _detach.success:
+                    return SocaError.IDENTITY_PROVIDER_ERROR(
+                        helper=f"Unable to delete {user} because its group memberships could not be removed: {_detach.message}"
+                    ).as_flask()
 
             for entry in entries_to_delete:
                 _delete_attempt = _soca_identity_client.delete(dn=entry)
@@ -1445,7 +1692,11 @@ class User(Resource):
             # MY_API_KEY_MANAGEMENT was disabled. Done in the DB directly
             # because /api/user/api_key sits behind that feature flag.
             try:
-                revoke_all_user_tokens(user)
+                _revoked_tokens = revoke_all_user_tokens(user=user)
+                if _revoked_tokens.success is not True:
+                    return SocaError.IDENTITY_PROVIDER_ERROR(
+                        helper=f"User {user} deleted but unable to revoke API tokens because of {_revoked_tokens.message}."
+                    ).as_flask()
                 for _legacy_key in ApiKeys.query.filter_by(
                     user=user, is_active=True
                 ).all():

@@ -58,6 +58,20 @@ function build_openpbs_{{  SCHEDULER_VARS.get("IDENTIFIER") }} {
 
   {% endif %}
 
+  # Inert until pbs.conf sets PBS_DATA_SERVICE_HOST and PBS_DATA_SERVICE_RETRY_SECS
+  log_info "Applying OpenPBS external datastore patch"
+  if ! verify_package_installed patch; then
+    packages_install patch
+  fi
+  cat << 'EDH_OPENPBS_PATCH_EOF' > edh_external_datastore.patch
+{% include "templates/linux/scheduler/openpbs/external_datastore.patch" %}
+EDH_OPENPBS_PATCH_EOF
+  if patch -p1 --forward --dry-run < edh_external_datastore.patch > /dev/null; then
+    patch -p1 --forward < edh_external_datastore.patch
+  else
+    log_warning "OpenPBS external datastore patch does not apply to this source; external datastore unavailable"
+  fi
+
   log_info "Running AutoGen"
   if ! ./autogen.sh; then
     exit_fail "Unable to run autogen.sh for OpenPBS. See log for additional details"
@@ -89,16 +103,29 @@ function build_openpbs_{{  SCHEDULER_VARS.get("IDENTIFIER") }} {
 
   #   --with-python=DIR       Specify the directory where Python is installed.
 
-{% if context.get("/job/BaseOS") in ["amazonlinux2027"] %}
-  # gcc 16 makes C23 the default, which breaks the build twice: set_allacl's int (*)()
-  # declaration conflicts with its definition, and -Wincompatible-pointer-types is an error
-  # in pbs_tclWrap.c. Add any future base OS shipping gcc 15+ to the gate above.
-  export CFLAGS="${CFLAGS:-} -std=gnu17 -Wno-error=incompatible-pointer-types"
-  log_info "Building OpenPBS with CFLAGS: ${CFLAGS}"
-{% endif %}
+  # gcc 15+ breaks the build twice: C23 makes set_allacl's int (*)() declaration conflict
+  # with its definition, and -Wincompatible-pointer-types is now an error in pbs_tclWrap.c.
+  # Gated on the compiler, not a base OS list, so it is inert on older toolchains and
+  # covers the next OS that ships gcc 15+.
+  local OPENPBS_CFLAGS=""
+  local _openpbs_flag
+  local _openpbs_gcc_major
+  _openpbs_gcc_major=$(gcc -dumpversion 2>/dev/null | cut -d. -f1)
+  if [[ "${_openpbs_gcc_major}" =~ ^[0-9]+$ ]] && (( _openpbs_gcc_major >= 15 )); then
+    for _openpbs_flag in "-std=gnu17" "-Wno-error=incompatible-pointer-types"; do
+      if echo 'int main(void){return 0;}' | gcc ${_openpbs_flag} -x c - -o /dev/null 2>/dev/null; then
+        OPENPBS_CFLAGS="${OPENPBS_CFLAGS} ${_openpbs_flag}"
+      else
+        log_info "Compiler does not accept ${_openpbs_flag}, omitting it from the OpenPBS build"
+      fi
+    done
+  else
+    log_info "gcc ${_openpbs_gcc_major:-unknown} predates 15, building OpenPBS with unmodified CFLAGS"
+  fi
+  log_info "Building OpenPBS with CFLAGS:${OPENPBS_CFLAGS:- (none added)}"
 
   # --with-pbs-server-home=DIR. Location of the PBS spool directory. Default is /var/spool/pbs
-  if ! LDFLAGS="-Wl,-rpath,${SOCA_PYTHON}/latest/lib" ./configure --prefix="${OPENPBS_INSTALL_DIR}" --with-pbs-server-home="${OPENPBS_PBS_HOME}" --with-python=${SOCA_PYTHON}/latest; then
+  if ! CFLAGS="${CFLAGS:-} ${OPENPBS_CFLAGS}" LDFLAGS="-Wl,-rpath,${SOCA_PYTHON}/latest/lib" ./configure --prefix="${OPENPBS_INSTALL_DIR}" --with-pbs-server-home="${OPENPBS_PBS_HOME}" --with-python=${SOCA_PYTHON}/latest; then
     exit_fail "Unable to run ./configure --prefix=${OPENPBS_INSTALL_DIR} for OpenPBS. See log for additional details"
   fi
 
@@ -172,7 +199,7 @@ function openpbs_install_{{  SCHEDULER_VARS.get("IDENTIFIER") }} {
           {% endif %}
 
           # Install Pre-requisite
-          {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+          {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
             # Debian Based Distro
             if ! verify_package_installed cmake; then
               log_info "cmake version 3+ not installed, installing it"
@@ -196,7 +223,7 @@ function openpbs_install_{{  SCHEDULER_VARS.get("IDENTIFIER") }} {
             tar zxvf "cjson.tar.gz" --strip-components=1
             mkdir build
             pushd build
-            {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+            {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
               cmake ..
             {% else %}
               cmake3 ..

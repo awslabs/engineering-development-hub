@@ -39,6 +39,10 @@ class SocaSchedulerSlurmNodesManager:
 
     @staticmethod
     def delete_associated_capacity(stack_name: str) -> SocaResponse:
+        if not stack_name:
+            logger.info("No associated stack to delete")
+            return SocaResponse(success=True, message="no associated stack to delete")
+
         logger.info(f"About to delete {stack_name=}")
         _delete_stack_request = SocaCfnClient(stack_name=stack_name).delete_stack(
             ignore_missing_stack=True

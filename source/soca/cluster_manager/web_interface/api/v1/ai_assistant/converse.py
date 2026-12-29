@@ -130,6 +130,10 @@ class AiAssistantConverse(Resource):
           '500':
             description: AI assistant invocation failed
         """
+        _body_check = SocaAiAssistant.verify_request_body_size()
+        if _body_check.get("success") is False:
+            return SocaError.GENERIC_ERROR(helper=_body_check.get("message")).as_flask()
+
         parser = reqparse.RequestParser()
         parser.add_argument(
             "prompt",

@@ -30,9 +30,9 @@ from utils.config import SocaConfig
 from utils.aws.ec2_helper import (
     accumulate_candidate_charge,
     create_capacity_dry_run,
-    describe_images,
     describe_instance_types,
     describe_security_groups,
+    describe_trusted_image,
     fold_candidate_charges,
     merge_quota_charges,
     validate_ec2_quota_for_instance,
@@ -51,6 +51,7 @@ from utils.aws.iam_helper import get_instance_profile
 from utils.aws.cloudformation_client import SocaCfnClient
 from utils.hpc.job_controller import SocaHpcJobController
 from utils.hpc.job_identity import capacity_key
+from utils.hpc.node_characteristics import normalize_cpu_arch
 from utils.datamodels.hpc.shared.job_resources import (
     SocaHpcJobResourceModel,
     SocaHpcJobProvisioningState,
@@ -66,6 +67,35 @@ logger = logging.getLogger("soca_logger")
 _cloudformation_client = get_boto(service_name="cloudformation").get("message")
 
 
+_CPU_ARCH_IN_SELECT = re.compile(r"(?<![A-Za-z0-9_])cpu_arch=([^:+]*)")
+
+
+def _requested_cpu_arch(select) -> list:
+    """The cpu_arch each select chunk requests, as sets in EC2 spelling."""
+    if not Validators.is_string_not_empty(value=select):
+        return []
+    return [
+        set(normalize_cpu_arch(value=_match.group(1).strip()).get("message").split(","))
+        for _match in _CPU_ARCH_IN_SELECT.finditer(select)
+        if _match.group(1).strip()
+    ]
+
+
+def _check_requested_cpu_arch(
+    select, offered_architectures: set, instance_types: list
+) -> SocaResponse | SocaError:
+    """Refuse a chunk whose cpu_arch the instance types do not all provide."""
+    for _wanted in _requested_cpu_arch(select=select):
+        if not _wanted <= offered_architectures:
+            return SocaError.GENERIC_ERROR(
+                helper=f"cpu_arch={','.join(sorted(_wanted))} is not provided by "
+                f"instance_types {instance_types} ({sorted(offered_architectures)}). "
+                f"Request instance types with that architecture, or submit to "
+                f"a queue served by nodes that advertise it"
+            )
+    return SocaResponse(success=True, message="cpu_arch matches instance_types")
+
+
 def _as_int(value, default: int) -> int:
     """Cast `value` to int, falling back to `default` when it will not convert."""
     _cast = SocaCastEngine(data=value).cast_as(int)
@@ -73,6 +103,47 @@ def _as_int(value, default: int) -> int:
         return _cast.message
     logger.warning(f"Unable to read {value!r} as an int, using {default}")
     return default
+
+
+DEFAULT_STACK_MAX_RETRY_ATTEMPTS = 3
+
+
+def get_stack_max_retry_attempts() -> SocaResponse:
+    _check_max_retry = SocaConfig(
+        key="/system/orchestration/stack_max_retry_attempts"
+    ).get_value(return_as=int)
+    if _check_max_retry.get("success"):
+        return SocaResponse(success=True, message=_check_max_retry.get("message"))
+    logger.error(
+        "%s is not a valid integer, default to %s",
+        _check_max_retry,
+        DEFAULT_STACK_MAX_RETRY_ATTEMPTS,
+    )
+    return SocaResponse(success=True, message=DEFAULT_STACK_MAX_RETRY_ATTEMPTS)
+
+
+# The forms of the fsx_lustre job resource the bootstrap knows what to do with. The job's owner
+# chooses the value and it reaches the compute node's root bootstrap, so anything else is refused.
+_FSX_LUSTRE_S3_IMPORT = re.compile(r"s3://[A-Za-z0-9][A-Za-z0-9./_-]*")
+_FSX_LUSTRE_FILESYSTEM_ID = re.compile(r"fs-[0-9a-f]{8,}")
+
+
+def _is_valid_fsx_lustre_value(value) -> bool:
+    """
+    True for a bool, the word true or false, an existing filesystem id or an s3:// path.
+
+    _normalize() turns the words into bools before this runs. They are accepted anyway, so this
+    check does not depend on that earlier step.
+    """
+    if Validators.is_bool(value=value):
+        return True
+    if not Validators.is_string(value=value):
+        return False
+    return (
+        value.lower() in ("true", "false")
+        or _FSX_LUSTRE_S3_IMPORT.fullmatch(value) is not None
+        or _FSX_LUSTRE_FILESYSTEM_ID.fullmatch(value) is not None
+    )
 
 
 class SocaHpcJob(SocaHpcJobResourceModel):
@@ -148,6 +219,9 @@ class SocaHpcJob(SocaHpcJobResourceModel):
     job_provisioning_state: SocaHpcJobProvisioningState = (
         SocaHpcJobProvisioningState.PENDING
     )
+
+    # Value currently stored in the scheduler's provisioning_state resource
+    job_recorded_provisioning_state: Optional[str] = None
 
     # Scheduler information assigned to the job
     job_scheduler_info: SocaHpcScheduler
@@ -267,6 +341,38 @@ class SocaHpcJob(SocaHpcJobResourceModel):
             )
         return SocaResponse(success=True, message=_subjobs)
 
+    def array_pending_concurrency(
+        self, max_running_subjobs: Optional[int] = None
+    ) -> SocaResponse:
+        """
+        How many more subjobs could start right now, in the message.
+
+        Running subjobs already hold their slots in the scheduler's own assigned
+        counts, so capacity reserved for an array must cover the QUEUED ones
+        only, bounded by what the concurrency cap still allows. Reserving the
+        full concurrency on an array that is already part way through would
+        charge the pool twice for the subjobs on it.
+
+        Falls back to the full concurrency when the scheduler reports no tally,
+        which over-reserves rather than under-reserves.
+
+        1 for a non-array, so a caller can multiply unconditionally.
+        """
+        if not self.is_array:
+            return SocaResponse(success=True, message=1)
+        _concurrency = self.array_concurrency(
+            max_running_subjobs=max_running_subjobs
+        ).get("message")
+        _tally = self.array_state_count or {}
+        if not _tally:
+            return SocaResponse(success=True, message=_concurrency)
+        _queued = _as_int(value=_tally.get("queued", 0), default=0)
+        _running = _as_int(value=_tally.get("running", 0), default=0)
+        _headroom = _concurrency - _running
+        if _headroom < 1:
+            return SocaResponse(success=True, message=0)
+        return SocaResponse(success=True, message=min(_queued, _headroom))
+
     def array_capacity_plan(
         self,
         max_running_subjobs: Optional[int] = None,
@@ -374,6 +480,10 @@ class SocaHpcJob(SocaHpcJobResourceModel):
             # Pydantic validations
             self.__class__.model_validate(self.__dict__)
 
+            _arch_check = self.check_requested_cpu_arch()
+            if _arch_check.get("success") is False:
+                return self._record_validation_failure(error=_arch_check.get("message"))
+
             # Reset job_errors
             if self.error_message:
                 logger.debug(
@@ -398,15 +508,43 @@ class SocaHpcJob(SocaHpcJobResourceModel):
             logger.info(f"Validated all resources for: {self.job_id=}")
             return SocaResponse(success=True, message=None)
         except Exception as e:
-            logger.error(f"Unable to validate SocaHpcJob due to {e}")
-            # retrieve any potential other errors
-            _sanitized_error = re.sub(r"[^a-zA-Z0-9_ ]", "", str(e)).replace(" ", "_")
-            if _sanitized_error not in self.error_message:
-                self.error_message.append(_sanitized_error)
+            return self._record_validation_failure(error=e)
 
-            # Assign error_message= resource to the job if called from SocaHpcJob
-            SocaHpcJobController(job=self).set_error_message(errors=self.error_message)
-            return SocaResponse(success=False, message=self.error_message)
+    def _record_validation_failure(self, error) -> SocaResponse:
+        logger.error(f"Unable to validate SocaHpcJob due to {error}")
+        # retrieve any potential other errors
+        _sanitized_error = re.sub(r"[^a-zA-Z0-9_ ]", "", str(error)).replace(" ", "_")
+        if _sanitized_error not in self.error_message:
+            self.error_message.append(_sanitized_error)
+
+        # Assign error_message= resource to the job if called from SocaHpcJob
+        SocaHpcJobController(job=self).set_error_message(errors=self.error_message)
+        return SocaResponse(success=False, message=self.error_message)
+
+    def check_requested_cpu_arch(self) -> SocaResponse | SocaError:
+        """Whether the job's instance types provide every cpu_arch its select requests."""
+        _select = (getattr(self, "pbs_resource_list", None) or {}).get("select")
+        if not _requested_cpu_arch(select=_select):
+            return SocaResponse(success=True, message="No cpu_arch requested")
+        _instances = (
+            self.instance_types.split("+")
+            if Validators.is_string(self.instance_types)
+            else list(self.instance_types or [])
+        )
+        _describe = describe_instance_types(instance_types=_instances)
+        if _describe.get("success") is False:
+            return SocaError.GENERIC_ERROR(
+                helper=f"Unable to read the architectures of {_instances}: {_describe.get('message')}"
+            )
+        _archs = [
+            set((_info.get("ProcessorInfo") or {}).get("SupportedArchitectures") or [])
+            for _info in (_describe.get("message") or {}).get("InstanceTypes") or []
+        ]
+        return _check_requested_cpu_arch(
+            select=_select,
+            offered_architectures=set.intersection(*_archs) if _archs else set(),
+            instance_types=_instances,
+        )
 
     # _normalize will validate, reformat and apply default value if needed for required SOCA job resources
     def _normalize(self) -> SocaHpcJob:
@@ -564,9 +702,9 @@ class SocaHpcJob(SocaHpcJobResourceModel):
                         # memory: instance_types are alternatives and EC2 Fleet
                         # may pick any of them, so a request must fit the worst
                         # case or the job can land on a node it cannot run on.
-                        _instance_mem_mib = parse_instance_specs(instance_info).get(
-                            "mem_mib"
-                        )
+                        _instance_mem_mib = (
+                            parse_instance_specs(info=instance_info).get("message") or {}
+                        ).get("mem_mib")
                         if _instance_mem_mib:
                             if (
                                 _min_mem_mib_per_instance is None
@@ -788,11 +926,11 @@ class SocaHpcJob(SocaHpcJobResourceModel):
                 )
 
             try:
-                _get_ami_information = describe_images(image_ids=[self.instance_ami])
+                _get_ami_information = describe_trusted_image(
+                    image_id=self.instance_ami
+                )
                 if _get_ami_information.get("success") is False:
-                    raise ValueError(
-                        f"{self.instance_ami} does not seems to be a valid image in this current region"
-                    )
+                    raise ValueError(_get_ami_information.get("message"))
                 else:
                     _ami_information = _get_ami_information.message["Images"][0]
                     _ami_architecture = _ami_information.get("Architecture")
@@ -966,6 +1104,17 @@ class SocaHpcJob(SocaHpcJobResourceModel):
                     )
                     self.fsx_lustre_per_unit_throughput = 200
 
+                # The value reaches the compute-node bootstrap, which runs as root, so anything
+                # outside the accepted forms is refused here. This has to raise: validate() acts
+                # on the exception and discards what _normalize() returns, so a returned error
+                # would let the value through.
+                if not _is_valid_fsx_lustre_value(value=self.fsx_lustre):
+                    raise ValueError(
+                        "fsx_lustre must be true for an ephemeral filesystem, an "
+                        "existing filesystem id (fs-<hex>), or an s3:// import "
+                        f"path. Received: {self.fsx_lustre!r}"
+                    )
+
                 if self.fsx_lustre is True or str(self.fsx_lustre).startswith("s3://"):
                     logger.debug(
                         f"Validating {self.fsx_lustre=} / {self.fsx_lustre_size=} / {self.fsx_lustre_deployment_type=} / {self.fsx_lustre_per_unit_throughput=}  "
@@ -1117,23 +1266,20 @@ class SocaHpcJob(SocaHpcJobResourceModel):
                 f"Unable to normalize job due to {err} on line {exc_tb.tb_lineno}"
             )
 
-    def get_job_provisioning_state(self) -> SocaHpcJobProvisioningState:
+    def get_job_provisioning_state(
+        self, max_retry_attempts: Optional[int] = None
+    ) -> SocaResponse:
         """
         This function retrieve the status of the cloudformation stack associated to the job.
         In case of cloudformation create error, this function will automatically delete the stack and reset "stack_id" job resource.
         Dispatcher script will automatically re-process the job during its next run
         """
-        if (
-            _check_max_retry := SocaConfig(
-                key="/system/orchestration/stack_max_retry_attempts"
-            ).get_value(return_as=int)
-        ).get("success"):
-            max_retry_attempts = _check_max_retry.get("message")
-        else:
-            logger.error(f"{_check_max_retry} is not a valid integer, default to 2")
-            max_retry_attempts = 3
+        if max_retry_attempts is None:
+            max_retry_attempts = get_stack_max_retry_attempts().get("message")
 
-        if self.job_failed_provisioning_retry_count >= max_retry_attempts:
+        if self.job_state == SocaHpcJobState.RUNNING:
+            self.job_provisioning_state = SocaHpcJobProvisioningState.RUNNING
+        elif self.job_failed_provisioning_retry_count >= max_retry_attempts:
             logger.error(
                 f"Reached maximum retry for job provisioning, marking {self.job_id} as blocked. {self.job_failed_provisioning_retry_count=} / {max_retry_attempts=}"
             )
@@ -1245,10 +1391,32 @@ class SocaHpcJob(SocaHpcJobResourceModel):
                 # no cloudformation stack assigned yet
                 self.job_provisioning_state = SocaHpcJobProvisioningState.PENDING
 
+        # A CREATE_COMPLETE stack still means in flight until the node registers.
+        if self.job_state == SocaHpcJobState.QUEUED and self.job_provisioning_state in [
+            SocaHpcJobProvisioningState.COMPUTE_PROVISIONING_IN_PROGRESS,
+            SocaHpcJobProvisioningState.COMPUTE_PROVISIONING_COMPLETE,
+        ]:
+            SocaHpcJobController(job=self).set_provisioning_comment(
+                stack_id=self.stack_id
+            )
+
+        # Written only on a change, so a steady state costs no qalter.
+        if self.job_provisioning_state != self.job_recorded_provisioning_state and (
+            self.job_recorded_provisioning_state is not None
+            or self.job_provisioning_state != SocaHpcJobProvisioningState.PENDING
+        ):
+            if (
+                SocaHpcJobController(job=self)
+                .set_provisioning_state(state=self.job_provisioning_state)
+                .get("success")
+                is True
+            ):
+                self.job_recorded_provisioning_state = self.job_provisioning_state.value
+
         logger.debug(
             f"Found {self.job_provisioning_state=} for {self.job_id=} with {self.stack_id=}"
         )
-        return self.job_provisioning_state
+        return SocaResponse(success=True, message=self.job_provisioning_state)
 
     def provision_capacity(
         self,
@@ -1257,6 +1425,8 @@ class SocaHpcJob(SocaHpcJobResourceModel):
         keep_forever: bool = False,
         terminate_when_idle: int = 0,
         override_vcpus_quotas_for_pending_instances: dict | None = None,
+        shared_capacity_key: str | None = None,
+        node_labels: list | None = None,
     ) -> SocaResponse:
 
         # Sanitize stack_name
@@ -1634,6 +1804,8 @@ class SocaHpcJob(SocaHpcJobResourceModel):
             terminate_when_idle=terminate_when_idle,
             placement_group_name=_placement_group.get("group_name", None),
             bootstrap_uuid=_bootstrap_uuid,
+            shared_capacity_key=shared_capacity_key,
+            node_labels=node_labels,
         ).render()
         if _build_cloudformation_template.get("success") is False:
             SocaHpcJobController(job=self).set_error_message(
@@ -1658,6 +1830,11 @@ class SocaHpcJob(SocaHpcJobResourceModel):
         # registered with and the value the pin below must match -- see
         # utils.hpc.job_identity for why every side has to use the same spelling.
         _capacity_key = capacity_key(self.job_id).get("message")
+        # On a multiple_jobs queue the pin is the shared shape key instead, so
+        # every job of that shape requests the same value and the scheduler may
+        # place them on the same node. edh:JobId still carries the real job id,
+        # which is what the bootstrap log path and cost attribution key on.
+        _pin_key = shared_capacity_key or _capacity_key
         _create_cfn_stack = SocaCfnClient(stack_name=stack_name).create_stack(
             template_body=_build_cloudformation_template.get("message"),
             tags=[
@@ -1733,15 +1910,16 @@ class SocaHpcJob(SocaHpcJobResourceModel):
             ]:
                 logger.info("Detected OpenPBS/PBSPro job, updating select resource")
                 _resource_selector_name = "select"
-                _current_select = self.pbs_resource_list.get("select")
-                # Remove existing compute_node if present to avoid duplicates in case of re-provisioning after failure
-                _current_select = re.sub(r":?compute_node=[^:\s]*", "", _current_select)
-                # _capacity_key, not self.job_id: this pin is matched against the
-                # node's resources_available.compute_node, which the nodes manager
-                # sets from the edh:JobId tag above.
-                _resource_selector_value = (
-                    f"{_current_select}:compute_node={_capacity_key}"
+                _select_for_capacity = self.pbs_select_for_capacity(
+                    capacity_key=_pin_key
                 )
+                if _select_for_capacity.get("success") is not True:
+                    return SocaError.GENERIC_ERROR(
+                        helper=f"Unable to provision capacity for "
+                        f"{self.job_id=} due to "
+                        f"{_select_for_capacity.get('message')}"
+                    )
+                _resource_selector_value = _select_for_capacity.get("message")
             elif self.job_scheduler_info.provider == SocaHpcSchedulerProvider.LSF:
                 logger.info(
                     "Detected LSF job, updating select[compute_node==xx] resource"
@@ -1858,7 +2036,56 @@ class SocaHpcJob(SocaHpcJobResourceModel):
                     helper=f"Capacity was provisioned successfully for {self.job_id=} but unable to update {_ressources_update_error}. Capacity has been kept."
                 )
 
+            if (
+                SocaHpcJobController(job=self)
+                .set_provisioning_state(
+                    state=SocaHpcJobProvisioningState.COMPUTE_PROVISIONING_IN_PROGRESS
+                )
+                .get("success")
+                is True
+            ):
+                self.job_provisioning_state = (
+                    SocaHpcJobProvisioningState.COMPUTE_PROVISIONING_IN_PROGRESS
+                )
+                self.job_recorded_provisioning_state = (
+                    SocaHpcJobProvisioningState.COMPUTE_PROVISIONING_IN_PROGRESS.value
+                )
+            SocaHpcJobController(job=self).set_provisioning_comment(
+                stack_id=stack_name
+            )
+
             return SocaResponse(success=True, message=_response_message)
+
+    def pbs_select_for_capacity(self, capacity_key: str) -> SocaResponse:
+        """
+        This job's PBS select with compute_node set to `capacity_key`.
+
+        The select string is in `message`.
+
+        `capacity_key` is the job's own key for capacity provisioned for it
+        alone, or the shared shape key for a multiple_jobs queue, in which case
+        every job of that shape requests the same value and the scheduler is
+        free to place them on the same node.
+
+        A job with no select at all is an error rather than a select built
+        from nothing: the caller writes the result straight back onto the job
+        with pbs_update_resource, and a value of ":compute_node=<key>" would
+        replace the job's own resource request.
+        """
+        _current_select = (self.pbs_resource_list or {}).get("select")
+        if not _current_select:
+            return SocaError.GENERIC_ERROR(
+                helper=f"Unable to build a select for {self.job_id=}: the job "
+                f"has no select resource to pin"
+            )
+        # Removed first so re-provisioning after a failure cannot leave two.
+        # "+" is excluded because it separates select chunks: without it the
+        # value match runs past the boundary and eats the next chunk's count.
+        _current_select = re.sub(r":?compute_node=[^:+\s]*", "", _current_select)
+        return SocaResponse(
+            success=True,
+            message=f"{_current_select}:compute_node={capacity_key}",
+        )
 
     def apply_default_queue_values(
         self, queue_configuration: SocaHpcQueue, scheduler_info: SocaHpcScheduler

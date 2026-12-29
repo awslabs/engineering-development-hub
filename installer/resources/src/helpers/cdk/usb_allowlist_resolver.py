@@ -37,6 +37,7 @@ def build_usb_allowlist_resolver(
     database_name: str,
     get_lambda_runtime_version,
     get_config_key=None,
+    user_specified_variables=None,
 ):
     """Create the USB allowlist resolver Lambda + IAM Function URL.
 
@@ -45,6 +46,8 @@ def build_usb_allowlist_resolver(
         cluster_id: EDH cluster id (for resource/SSM naming).
         database_name: Aurora default database name (Config.database.*.database_name).
         get_lambda_runtime_version: shared runtime helper (keeps the fleet on one version).
+        user_specified_variables: installer CLI variables; pins the subnet
+            selection to the operator's private subnets in an existing VPC.
 
     Returns:
         The created aws_lambda.Function.
@@ -109,7 +112,9 @@ def build_usb_allowlist_resolver(
         log_group=scope.generate_log_group(name="UsbAllowlistResolverLambda"),
         role=resolver_role,
         vpc=vpc,
-        vpc_subnets=ec2_helper.private_subnet_type_selection(vpc),
+        vpc_subnets=ec2_helper.private_subnet_type_selection(
+            vpc, user_specified_variables=user_specified_variables
+        ),
         security_groups=[resolver_sg],
         environment={
             "DB_HOST": database.cluster_read_endpoint.hostname,

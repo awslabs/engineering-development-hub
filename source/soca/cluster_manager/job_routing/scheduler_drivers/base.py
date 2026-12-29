@@ -93,10 +93,10 @@ class JobSpec:
     A scheduler-agnostic job description, as it crosses the mesh.
 
     Every field arrives from another cluster over the network, so a driver must
-    treat all of it as untrusted input. In particular `attributes` carries the
-    requesting owner, which must never be used to choose the local account the job
-    runs as: the receiving cluster decides that, because the alternative lets a
-    peer name any local user.
+    treat all of it as untrusted input. The `owner` in `attributes` names the local
+    account the job runs as: mesh clusters share a user directory, so the receiving
+    cluster resolves that name against its own and refuses a name that is not a
+    login name, carries no local account, or resolves to uid 0.
     """
 
     command: List[str]
@@ -131,13 +131,10 @@ class SchedulerDriver(Protocol):
     anything: a probe asks whether a real job would be taken now, and must never
     create one to find out.
 
-    `hold`, `release` and `move` are deliberately absent. The parking flow will need
-    them, but nothing calls them yet, and the shipped `SocaHpcPBSJobCommandBuilder`
-    covers qsub, qstat, qalter, qdel, qmgr and pbsnodes rather than qhold, qrls and
-    qmove. Declaring them here would either mean bypassing that builder for three
-    commands or shipping surface with no caller. They arrive with the change that
-    parks a delegated job, which is where extending the builder can be justified on
-    its own terms.
+    `hold`, `release` and `move` are deliberately absent, because nothing routes
+    through this protocol to reach them yet. `SocaHpcPBSJobCommandBuilder` already
+    covers qhold and qrls, so hold and release cost no new builder surface; only
+    qmove would. They arrive with the change that parks a delegated job.
     """
 
     engine_name: str

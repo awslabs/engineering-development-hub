@@ -152,15 +152,21 @@ class SocaCastEngine:
             return SocaResponse(success=True, message=json.loads(self._data))
         except Exception as err:
             return SocaError.CAST_ERROR(
-                helper=f"Unable to cast {self._data} as json due to {err}"
+                helper=f"Unable to cast data as json due to {err}"
             )
 
     def as_yaml(self):
         try:
             return SocaResponse(success=True, message=yaml.safe_load(self._data))
+        except yaml.MarkedYAMLError as err:
+            _mark = err.problem_mark
+            _where = f" at line {_mark.line + 1}, column {_mark.column + 1}" if _mark else ""
+            return SocaError.CAST_ERROR(
+                helper=f"Unable to cast data as YAML due to {err.problem or err.context}{_where}"
+            )
         except Exception as err:
             return SocaError.CAST_ERROR(
-                helper=f"Unable to cast {self._data} as YAML due to {err}"
+                helper=f"Unable to cast data as YAML due to {err}"
             )
 
     def autocast(self, type_overrides: Dict[str, Type] = None, preserve_key_name: bool = False) -> dict:

@@ -61,6 +61,21 @@ _SHARED_SESSION_CACHE_HITS: dict = {}
 _CLIENT_CACHE: dict = {}
 
 
+# Profile the installer resolved from --profile or the environment. Callers
+# that take no profile argument use it, so --profile governs every AWS call
+# rather than only the ones that thread it through.
+_DEFAULT_PROFILE: Optional[str] = None
+
+
+def set_default_profile(profile_name: Optional[str]) -> None:
+    global _DEFAULT_PROFILE
+    _DEFAULT_PROFILE = profile_name or None
+    logger.debug(
+        f"boto3 default profile set to "
+        f"{_DEFAULT_PROFILE if _DEFAULT_PROFILE else '<ambient>'}"
+    )
+
+
 def _use_shared_session() -> bool:
     """True unless SOCA_BOTO3_SHARED_SESSION is explicitly turned off."""
     _raw = os.environ.get("SOCA_BOTO3_SHARED_SESSION", "1").strip().lower()
@@ -76,6 +91,8 @@ def get_shared_session(profile_name: Optional[str] = None) -> boto3.session.Sess
     When ``SOCA_BOTO3_SHARED_SESSION`` is turned off, falls back to a
     fresh ``Session`` each call.
     """
+    if profile_name is None:
+        profile_name = _DEFAULT_PROFILE
     if not _use_shared_session():
         logger.debug(
             f"boto3 shared-session DISABLED via env -- creating fresh "

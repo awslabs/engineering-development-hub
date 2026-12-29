@@ -55,7 +55,7 @@ class StartTargetNode(Resource):
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
               example: "john.doe"
-            description: SOCA username for authentication
+            description: EDH username for authentication
           - in: header
             name: X-EDH-TOKEN
             required: true
@@ -63,7 +63,7 @@ class StartTargetNode(Resource):
               type: string
               minLength: 1
               example: "abc123def456"
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:
@@ -173,7 +173,7 @@ class StartTargetNode(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA authentication using username and token headers
+              description: EDH authentication using username and token headers
         """
         parser = reqparse.RequestParser()
         parser.add_argument("session_uuid", type=str, location="form")

@@ -3,6 +3,7 @@
 
 from typing import Any
 from datetime import datetime
+from decimal import Decimal
 import logging
 
 logger = logging.getLogger(__name__)
@@ -77,6 +78,16 @@ class Validators:
     @staticmethod
     def is_float(value: Any) -> bool:
         return Validators._return("is_float", isinstance(value, float), value)
+
+    @staticmethod
+    def is_decimal(value: Any) -> bool:
+        """A decimal.Decimal, which is neither an int nor a float.
+
+        Needed because DynamoDB's resource API answers every number as
+        Decimal, so a reader normalizing a record cannot identify one with
+        is_int or is_float -- Decimal subclasses neither.
+        """
+        return Validators._return("is_decimal", isinstance(value, Decimal), value)
 
     @staticmethod
     def is_bool(value: Any) -> bool:
@@ -154,6 +165,18 @@ class Validators:
     def is_string_not_empty(value: Any) -> bool:
         return Validators._return(
             "is_string_not_empty", isinstance(value, str) and bool(value), value
+        )
+
+    @staticmethod
+    def is_path_component(value: Any) -> bool:
+        """A single directory entry name: no separator, no NUL, not '.' or '..'."""
+        return Validators._return(
+            name="is_path_component",
+            result=isinstance(value, str)
+            and bool(value)
+            and value not in (".", "..")
+            and "/" not in value
+            and "\0" not in value,
         )
 
     @staticmethod
@@ -245,6 +268,11 @@ def is_binary_file(path: str, sample: int = 1024) -> bool:
             data = f.read(sample)
     except OSError:
         return True
+    return is_binary_sample(data=data)
+
+
+def is_binary_sample(data: bytes) -> bool:
+    """The is_binary_file heuristic applied to an already-read sample."""
     if not data:
         return False
     if b"\x00" in data:

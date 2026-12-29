@@ -11,9 +11,13 @@ holds its name), and would mangle or empty out for emoji / RTL / i18n names.
 
 Identity = ``cluster_id`` + ``session_uuid`` (the uniqueness guarantee, never
 truncated). The owner login is included only as a cosmetic, console-groupable
-prefix, sanitized to the CFN stack-name charset. The raw session name lives in
-the DB ``session_name`` column and the ``edh:JobName`` tag (data plane) -- never
-in an infrastructure identifier.
+prefix, sanitized to the CFN stack-name charset.
+
+The user's title lives in the DB ``session_name`` column, and that column is
+its only authority. Tag values -- ``Name`` and ``edh:JobName`` -- carry the
+first eight characters of the session UUID instead, so the emoji and RTL
+titles this module warns about above cannot reach a tag value or a
+CloudFormation stack tag either.
 """
 
 import re

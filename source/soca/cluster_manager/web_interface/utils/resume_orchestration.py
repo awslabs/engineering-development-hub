@@ -42,6 +42,12 @@ def acquire_resume_lease(saved_image_id: int) -> SocaResponse:
     SocaResponse(success=True) to the single winner; SocaError otherwise
     (already resuming/consumed/absent, or a concurrent resume lost the race).
     """
+    from helpers.golden_image_lock import ensure_golden_unlocked
+
+    _unlocked = ensure_golden_unlocked(saved_image_id=saved_image_id)
+    if _unlocked.get("success") is False:
+        return _unlocked
+
     try:
         _updated = (
             VdiSavedImages.query.filter_by(
@@ -134,6 +140,20 @@ def promote_ready_captures() -> SocaResponse:
 PENDING_CAPTURE_STOP_TIMEOUT_MIN = 20
 
 
+def _short_origin_uuid(row) -> str:
+    """First 8 characters of the origin session uuid, for an ASCII tag value.
+
+    "" when the column is empty or will not cast, which is what the tag
+    carried before this was a reconciler and is a valid tag value.
+    """
+    from utils.cast import SocaCastEngine
+
+    if not row.origin_session_uuid:
+        return ""
+    _cast = SocaCastEngine(data=row.origin_session_uuid).cast_as(expected_type=str)
+    return _cast.message[:8] if _cast.success else ""
+
+
 def _saved_image_capture_tags(row) -> list:
     """Cluster + owner + custom tags for a saved-image CreateImage, applied AT
     CREATE TIME to the image AND its backing snapshots so tag-on-create SCPs
@@ -149,7 +169,12 @@ def _saved_image_capture_tags(row) -> list:
         {"Key": "edh:ClusterId", "Value": _cluster_id},
         {"Key": "edh:SavedVdiOwner", "Value": row.owner},
         {"Key": "edh:OriginSessionUuid", "Value": row.origin_session_uuid},
-        {"Key": "edh:SavedVdiName", "Value": row.session_name},
+        # The short origin session id, not the title. The title is Unicode
+        # now (utils.session_naming) and tag values stay ASCII; the database
+        # column vdi_saved_images.session_name is what the UI reads. This is
+        # the same value edh:OriginSessionUuid carries in full, kept for the
+        # tag set the request handler used before the capture was deferred.
+        {"Key": "edh:SavedVdiName", "Value": _short_origin_uuid(row=row)},
     ]
     _tags_allowed = SocaConfig(
         key="/configuration/FeatureFlags/VirtualDesktops/AllowCustomTags"
@@ -340,9 +365,31 @@ def consume_on_success(saved_image_id: int) -> SocaResponse:
     unaffected), set state=consumed. Snapshot deletion is DEFERRED to the reaper
     (P5); the snapshot ids are returned in the response message for reclamation.
     """
+    from helpers.golden_image_lock import ensure_golden_unlocked
+
     _row = VdiSavedImages.query.filter_by(id=saved_image_id).first()
     if not _row:
         return SocaError.GENERIC_ERROR(helper=f"Saved image id={saved_image_id} not found")
+
+    # A resume already in flight when the nomination landed still ends here. The
+    # AMI now backs a shared stack, so consume the row (single-use still holds)
+    # and leave the image and its snapshots alone.
+    if ensure_golden_unlocked(saved_image_id=saved_image_id, row=_row).get("success") is False:
+        try:
+            _row.state = "consumed"
+            db.session.commit()
+        except Exception as err:
+            db.session.rollback()
+            return SocaError.DB_ERROR(
+                query="vdi_saved_images set consumed", helper=f"{err}"
+            )
+        logger.info(
+            f"Consumed saved image id={saved_image_id} ({_row.image_id}) without "
+            f"deregistering: its AMI backs a published golden image"
+        )
+        return SocaResponse(
+            success=True, message={"image_id": _row.image_id, "snapshot_ids": []}
+        )
 
     _snapshot_ids = []
     try:
@@ -439,6 +486,12 @@ def saved_desktops_enabled() -> SocaResponse:
 def recycle_saved_image(saved_image_id: int) -> SocaResponse:
     """Soft-delete: CAS available->recycled, stamp deleted_on. Only an
     'available' image can be recycled (never capturing/resuming/consumed)."""
+    from helpers.golden_image_lock import ensure_golden_unlocked
+
+    _unlocked = ensure_golden_unlocked(saved_image_id=saved_image_id)
+    if _unlocked.get("success") is False:
+        return _unlocked
+
     try:
         _updated = VdiSavedImages.query.filter_by(
             id=saved_image_id, state="available", is_active=True
@@ -488,11 +541,28 @@ def reap_recycled_images() -> SocaResponse:
     delete backing snapshots, then set is_active=False so the row drops out.
     Best-effort per row; called each watcher cycle; idempotent (an already
     deactivated row is not re-selected)."""
+    from helpers.golden_image_lock import golden_lock_states
+
     _ttl = recycle_ttl_days()
     _cutoff = datetime.now(timezone.utc) - timedelta(days=_ttl)
     _rows = VdiSavedImages.query.filter_by(state="recycled", is_active=True).all()
+    _locks = golden_lock_states(saved_images=_rows)
+    _lock_by_id = _locks.get("message") if _locks.get("success") is not False else None
+    if _lock_by_id is None:
+        # This path deregisters the AMI and deletes its snapshots, which cannot
+        # be undone, so an unreadable lock state defers the whole sweep.
+        logger.warning(
+            "reap_recycled_images: golden image lock state unavailable; deferring"
+        )
+        return SocaResponse(success=True, message=0)
     _reaped = 0
     for _r in _rows:
+        if (_lock_by_id.get(_r.id) or {}).get("locked") is True:
+            logger.info(
+                f"reap_recycled_images: skipping saved image id={_r.id} "
+                f"({_r.image_id}); a golden image depends on it"
+            )
+            continue
         _del = _r.deleted_on
         if _del is None:
             continue

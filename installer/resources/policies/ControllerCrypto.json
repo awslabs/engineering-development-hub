@@ -1,0 +1,51 @@
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "CryptoPostureReadOnlyNoResourceLevel",
+            "Effect": "Allow",
+            "Action": [
+                "elasticloadbalancing:DescribeSSLPolicies"
+            ],
+            "Resource": "*"
+        },
+        {
+            "Sid": "CryptoPostureReadCertificateMetadata",
+            "Effect": "Allow",
+            "Action": [
+                "acm:DescribeCertificate"
+            ],
+            "Resource": "*"
+        },
+        {
+            "Sid": "CryptoAuditEncryptionAtRestReadOnly",
+            "Effect": "Allow",
+            "Action": [
+                "ec2:DescribeVolumes",
+                "ec2:DescribeSnapshots",
+                "elasticfilesystem:DescribeFileSystems",
+                "elasticache:DescribeServerlessCaches",
+                "dynamodb:DescribeTable",
+                "logs:DescribeLogGroups",
+                "sns:GetTopicAttributes",
+                "sqs:GetQueueUrl",
+                "sqs:GetQueueAttributes",
+                "s3:GetEncryptionConfiguration",
+                "s3:GetBucketPolicy",
+                "secretsmanager:DescribeSecret",
+                "rds:DescribeDBClusters",
+                "kms:DescribeKey"
+            ],
+            "Resource": "*"
+        },
+        {
+            "Sid": "CryptoSetAnalyticsDomainTlsPolicy",
+            "Effect": "Allow",
+            "Action": [
+                "es:DescribeDomainConfig",
+                "es:UpdateDomainConfig"
+            ],
+            "Resource": "arn:%%AWS_PARTITION%%:es:%%AWS_REGION%%:%%AWS_ACCOUNT_ID%%:domain/%%CLUSTER_ID_LOWER%%"
+        }
+    ]
+}

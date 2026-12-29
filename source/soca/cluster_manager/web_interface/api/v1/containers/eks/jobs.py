@@ -13,6 +13,7 @@ import json
 from utils.response import SocaResponse
 from utils.error import SocaError
 from utils.aws.eks_client import SocaEKSClient
+from api.v1.containers.eks.job_validation import resolve_namespace
 
 
 logger = logging.getLogger("soca_logger")
@@ -50,7 +51,7 @@ class EKSJobs(Resource):
               minLength: 1
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: "john.doe"
           - name: X-EDH-TOKEN
             in: header
@@ -59,7 +60,7 @@ class EKSJobs(Resource):
               type: string
               minLength: 1
               maxLength: 256
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "abc123token456"
           - name: cluster
             in: query
@@ -71,17 +72,6 @@ class EKSJobs(Resource):
               pattern: '^[a-zA-Z0-9._-]+$'
             description: Name of the EKS cluster to query
             example: "my-soca-cluster"
-          - name: namespace
-            in: query
-            required: false
-            schema:
-              type: string
-              minLength: 1
-              maxLength: 63
-              pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
-              default: "default"
-            description: Kubernetes namespace to search in
-            example: "default"
         responses:
           '200':
             description: Jobs retrieved successfully
@@ -216,7 +206,6 @@ class EKSJobs(Resource):
         """
         parser = reqparse.RequestParser()
         parser.add_argument("cluster", type=str, location="args")
-        parser.add_argument("namespace", type=str, location="args")
         args = parser.parse_args()
 
         logger.info(f"Received EKS List Jobs for {locals()}")
@@ -228,7 +217,6 @@ class EKSJobs(Resource):
         if not _cluster:
             return SocaError.CLIENT_MISSING_PARAMETER(parameter="cluster").as_flask()
 
-        _namespace = args.get("namespace") or "default"
         _soca_cluster_id = (
             SocaConfig(key="/configuration/ClusterId").get_value().get("message")
         )
@@ -259,6 +247,17 @@ class EKSJobs(Resource):
                     return SocaError.GENERIC_ERROR(
                         helper=f"EKS cluster {_eks_cluster} is unreachable. Check firewall/security group rules."
                     ).as_flask()
+
+                _namespace_response = resolve_namespace(cluster_name=_eks_cluster)
+                if _namespace_response.get("success") is False:
+                    # Skipped rather than returned, as the list_namespaced_job failure
+                    # below is: one cluster whose namespace cannot be resolved must not
+                    # hide the caller's jobs on every other cluster in the listing.
+                    logger.error(
+                        f"Unable to resolve namespace due to {_namespace_response.get('message')} for {_eks_cluster}"
+                    )
+                    continue
+                _namespace = _namespace_response.get("message")
                 
                 _labels = f"edh_JobOwner={_user},edh_ClusterId={_soca_cluster_id}"  # : is not supported by kube
 

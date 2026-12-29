@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Begin: Install AWS CloudWatch agent
-{% if context.get("/job/BaseOS") in ("amazonlinux2", "amazonlinux2023", "amazonlinux2027", "centos7", "rhel7", "rhel8", "rhel9", "rocky8", "rocky9") %}
+{% if context.get("/job/BaseOS") in ("amazonlinux2", "amazonlinux2023", "amazonlinux2027", "centos7", "rhel7", "rhel8", "rhel9", "rhel10", "rocky8", "rocky9", "rocky10") %}
 function install_aws_cloudwatch_agent () {
   # AWS CloudWatch agent is disabled by default
   # change to "enabled" to activate CloudWatch log agent
@@ -17,7 +17,7 @@ function install_aws_cloudwatch_agent () {
     {% if context.get("/job/BaseOS") in ("amazonlinux2", "amazonlinux2023", "amazonlinux2027") %}
     local OS="amazon_linux"
     local EXT="rpm"
-    {% elif context.get("/job/BaseOS") in ("rhel7", "rhel8", "rhel9", "rocky8", "rocky9") %}
+    {% elif context.get("/job/BaseOS") in ("rhel7", "rhel8", "rhel9", "rhel10", "rocky8", "rocky9", "rocky10") %}
     local OS="redhat"
     local EXT="rpm"
     {% elif context.get("/job/BaseOS") == "centos7" %}

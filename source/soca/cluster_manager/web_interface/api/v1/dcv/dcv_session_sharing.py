@@ -19,9 +19,12 @@ Routes (registered in app.py):
 """
 
 import logging
+import re
 
-from flask import request, session
+import config
+from flask import request
 from flask_restful import Resource
+from utils.session_authz import can_access_session, is_session_admin, request_actor
 
 from decorators import private_api, admin_api
 from utils.response import SocaResponse
@@ -41,8 +44,10 @@ def _get_profile_service():
 
 
 def _get_grant_service():
-    """Lazy-init grant service."""
+    """Lazy-init grant service, or None while the cluster switch is off."""
     from helpers import dcv_session_sharing_store
+    if not dcv_session_sharing_store.is_enabled():
+        return None
     return dcv_session_sharing_store.get_grant_service()
 
 
@@ -73,7 +78,10 @@ def _session_owner(session_id):
     try:
         _vds = (
             db.session.query(VirtualDesktopSessions)
-            .filter(VirtualDesktopSessions.authentication_token == session_id)
+            .filter(
+                VirtualDesktopSessions.authentication_token == session_id,
+                VirtualDesktopSessions.is_active.is_(True),
+            )
             .first()
         )
         return _vds.session_owner if _vds is not None else None
@@ -276,7 +284,7 @@ class DcvSessionSharingProfiles(Resource):
         return svc.create_profile(
             profile_name=profile_name,
             permissions=permissions,
-            admin_username=session.get("user", "admin"),
+            admin_username=request_actor() or "admin",
         ).as_flask()
 
 
@@ -366,7 +374,7 @@ class DcvSessionSharingProfileDetail(Resource):
             ).as_flask()
         return svc.update_profile(
             profile_id=profile_id,
-            admin_username=session.get("user", "admin"),
+            admin_username=request_actor() or "admin",
             **{k: v for k, v in data.items() if k in ("profile_name", "permissions", "enabled")},
         ).as_flask()
 
@@ -512,15 +520,29 @@ class DcvSessionSharingGrants(Resource):
         status = request.args.get("status", "ACTIVE")
         want_all = request.args.get("all", "").lower() == "true"
 
+        _actor = request_actor()
+
         if want_all:
-            if not session.get("sudoers", False):
+            if not is_session_admin(user=_actor):
                 return SocaError.GENERIC_ERROR(helper="Admin only", status_code=403).as_flask()
             # status=ALL returns every grant (history/audit); otherwise filter
             # to the given status (default ACTIVE).
             items = svc.list_all_grants(status=None if status.upper() == "ALL" else status)
         elif session_id:
+            if not can_access_session(
+                user=_actor, session_owner=_session_owner(session_id=session_id)
+            ):
+                return SocaError.GENERIC_ERROR(
+                    helper="Only the session owner or an admin can list the shares on a session",
+                    status_code=403,
+                ).as_flask()
             items = svc.list_grants_for_session(session_id, status=status)
         elif guest:
+            if guest != _actor and not is_session_admin(user=_actor):
+                return SocaError.GENERIC_ERROR(
+                    helper="Only the guest or an admin can list a guest's shares",
+                    status_code=403,
+                ).as_flask()
             items = svc.list_grants_for_guest(guest, status=status)
         else:
             return SocaError.GENERIC_ERROR(
@@ -597,6 +619,8 @@ class DcvSessionSharingGrants(Resource):
             description: Missing required fields
           '403':
             description: Not authorized to share this session
+          '404':
+            description: Session not found or not active
           '503':
             description: Session sharing not enabled
         """
@@ -612,8 +636,18 @@ class DcvSessionSharingGrants(Resource):
                 helper=f"Missing required fields: {missing}", status_code=400
             ).as_flask()
 
-        username = session.get("user", "")
-        is_admin = session.get("sudoers", False) is True
+        # Same shape EDH enforces when it creates a directory user.
+        if not re.fullmatch(config.Config.USER_REGEX_PATTERN, data["guest_username"]):
+            return SocaError.GENERIC_ERROR(
+                helper=f"guest_username is not valid, must match {config.Config.USER_REGEX_PATTERN}",
+                status_code=400,
+            ).as_flask()
+
+        username = request_actor()
+        if not username:
+            return SocaError.GENERIC_ERROR(
+                helper="Not authorized", status_code=403
+            ).as_flask()
 
         # Authorization + actor role. A non-admin may only share sessions they
         # own. actor_role reflects WHOSE session it is, not the caller's
@@ -622,15 +656,19 @@ class DcvSessionSharingGrants(Resource):
         # when an admin shares someone else's session. This keeps a self-share
         # revocable from the owner tile and off the "By Admin" badge.
         real_owner = _session_owner(data["session_id"])
-        if is_admin and real_owner is not None and real_owner != username:
-            actor_role = "admin"
-            owner_username = data.get("owner_username") or real_owner
-        else:
-            if not is_admin and real_owner is not None and real_owner != username:
+        if real_owner is None:
+            return SocaError.GENERIC_ERROR(
+                helper="Session not found", status_code=404
+            ).as_flask()
+        if real_owner != username:
+            if not is_session_admin(user=username):
                 return SocaError.GENERIC_ERROR(
                     helper="Only the session owner or an admin can create shares",
                     status_code=403,
                 ).as_flask()
+            actor_role = "admin"
+            owner_username = data.get("owner_username") or real_owner
+        else:
             actor_role = "owner"
             owner_username = username
 
@@ -713,22 +751,22 @@ class DcvSessionSharingGrantDetail(Resource):
         if not svc:
             return SocaError.GENERIC_ERROR(helper=_NOT_ENABLED_HELPER, status_code=503).as_flask()
 
-        username = session.get("user", "")
-        is_admin = session.get("sudoers", False) is True
+        username = request_actor()
 
         # Authorization: fetch the grant and verify the caller is entitled.
         # Admins may revoke any grant; the session owner and the guest may
-        # revoke their own. (404 rather than 403 for a non-existent id so we
-        # don't leak which grant IDs exist to an enumerating caller.)
+        # revoke their own. The admin lookup runs last so a party to the grant
+        # never waits on the directory. (404 rather than 403 for a non-existent
+        # id so we don't leak which grant IDs exist to an enumerating caller.)
         grant = svc.get_grant(grant_id)
         if not grant:
             return SocaError.GENERIC_ERROR(
                 helper="Grant not found", status_code=404
             ).as_flask()
         if not (
-            is_admin
-            or username == grant.get("owner_username")
-            or username == grant.get("guest_username")
+            (username and username == grant.get("owner_username"))
+            or (username and username == grant.get("guest_username"))
+            or is_session_admin(user=username)
         ):
             return SocaError.GENERIC_ERROR(
                 helper="Only the session owner, the guest, or an admin can revoke this share",
@@ -795,7 +833,7 @@ class DcvSessionSharingSharedToMe(Resource):
         if not svc:
             return SocaError.GENERIC_ERROR(helper=_NOT_ENABLED_HELPER, status_code=503).as_flask()
 
-        username = session.get("user", "")
+        username = request_actor()
         items = svc.list_grants_for_guest(username, status="ACTIVE")
 
         # Enrich each grant with the VDI's session_uuid (+ base OS) so the guest
@@ -907,7 +945,7 @@ class DcvSessionSharingUserSearch(Resource):
         exclude = (
             exclude_param.strip().lower()
             if exclude_param is not None
-            else (session.get("user") or "").lower()
+            else request_actor().lower()
         )
 
         # Provider-aware base filter + login attribute, mirroring
@@ -917,10 +955,10 @@ class DcvSessionSharingUserSearch(Resource):
             _base = "(objectClass=person)"
             _attr_name = "uid"
         elif config.Config.DIRECTORY_AUTH_PROVIDER == "aws_ds_managed_activedirectory":
-            _base = "(&(objectClass=user)(!(sAMAccountName=Admin))(!(sAMAccountName=krbtgt))(!(sAMAccountName=AWS_*)))"
+            _base = "(&(objectCategory=person)(objectClass=user)(!(sAMAccountName=Admin))(!(sAMAccountName=krbtgt))(!(sAMAccountName=AWS_*)))"
             _attr_name = "sAMAccountName"
         else:
-            _base = "(&(objectClass=user)(!(sAMAccountName=Administrator))(!(sAMAccountName=krbtgt))(!(sAMAccountName=AWS_*)))"
+            _base = "(&(objectCategory=person)(objectClass=user)(!(sAMAccountName=Administrator))(!(sAMAccountName=krbtgt))(!(sAMAccountName=AWS_*)))"
             _attr_name = "sAMAccountName"
 
         # Tokenize on whitespace and AND the tokens, each token matching the
@@ -938,8 +976,9 @@ class DcvSessionSharingUserSearch(Resource):
         _tokens = [t for t in q.split() if t]
         if not _tokens:
             return SocaResponse(success=True, message=[]).as_flask()
+        # Prefix, not substring: a leading wildcard cannot use an attribute index.
         _groups = "".join(
-            f"(|({_attr_name}=*{_e}*)(givenName=*{_e}*)(sn=*{_e}*)(displayName=*{_e}*))"
+            f"(|({_attr_name}={_e}*)(givenName={_e}*)(sn={_e}*)(displayName={_e}*))"
             for _e in (_esc_term(t) for t in _tokens)
         )
         _filter = f"(&{_base}{_groups})"
@@ -1088,32 +1127,60 @@ class DcvSessionSharingAdminSessions(Resource):
         ).as_flask()
 
 
+def _read_optional_bool_config(key: str, default: bool) -> bool:
+    """Read an OPTIONAL boolean cluster setting without logging an error when
+    the key has never been set.
+
+    get_value() does not raise on a missing key: it returns an unsuccessful
+    response whose .message is the error PROSE. Passing that prose straight
+    into SocaCastEngine produced two ERROR log lines per call -- AWS_API_ERROR
+    from the read, then CAST_ERROR from casting the error text as a bool --
+    while still returning the right default. On this cluster
+    guest_screenshot_enabled has never been set and that cost 134 ERROR lines,
+    which is worse than it sounds: benign ERROR noise is what buries a real one.
+
+    allow_unknown_key=True suppresses the SocaError for an absent key and
+    default= supplies the value, so an unset optional setting is silent.
+    """
+    from utils.config import SocaConfig
+
+    try:
+        _resp = SocaConfig(key=key).get_value(
+            default=default, allow_unknown_key=True
+        )
+        if _resp.get("success") is not True:
+            logger.debug(
+                "Optional setting %s unreadable, using default %s", key, default
+            )
+            return default
+        _raw = _resp.message
+        if Validators.is_bool(value=_raw):
+            return _raw
+        if _raw is None:
+            return default
+        _cast = SocaCastEngine(data=_raw).cast_as(expected_type=bool)
+        return _cast.message if _cast.success else default
+    except Exception as _e:
+        logger.debug("Optional setting %s raised %s, using default %s", key, _e, default)
+        return default
+
+
 def _read_allow_unsupervised() -> bool:
     """Read the cluster allow_unsupervised_access policy from SSM (default True)."""
-    from utils.config import SocaConfig
-    try:
-        _raw = SocaConfig(
-            key="/configuration/dcv/session_sharing/allow_unsupervised_access"
-        ).get_value().message
-        _cast = SocaCastEngine(_raw).cast_as(bool)
-        return _cast.message if _cast.success else True
-    except Exception:
-        return True
+    return _read_optional_bool_config(
+        key="/configuration/dcv/session_sharing/allow_unsupervised_access",
+        default=True,
+    )
 
 
 def _read_guest_screenshot_enabled() -> bool:
     """Read the cluster guest_screenshot_enabled policy from SSM (default True).
     When True, a guest holding an active grant sees the shared session's
     screenshot thumbnail. When False, thumbnails are owner-only."""
-    from utils.config import SocaConfig
-    try:
-        _raw = SocaConfig(
-            key="/configuration/dcv/session_sharing/guest_screenshot_enabled"
-        ).get_value().message
-        _cast = SocaCastEngine(_raw).cast_as(bool)
-        return _cast.message if _cast.success else True
-    except Exception:
-        return True
+    return _read_optional_bool_config(
+        key="/configuration/dcv/session_sharing/guest_screenshot_enabled",
+        default=True,
+    )
 
 
 class DcvSessionSharingSettings(Resource):
@@ -1126,11 +1193,27 @@ class DcvSessionSharingSettings(Resource):
 
     @staticmethod
     def _read(key, default):
+        """Read an optional setting, falling back to default when unset.
+
+        The success check is load-bearing. get_value() does not raise on a
+        missing key, it returns an unsuccessful response whose .message is the
+        error prose -- and prose is not None, so the previous
+        `_v if _v is not None else default` handed that error text back as the
+        setting's VALUE rather than using the default.
+        """
         from utils.config import SocaConfig
+
         try:
-            _v = SocaConfig(key=key).get_value().message
+            _resp = SocaConfig(key=key).get_value(
+                default=default, allow_unknown_key=True
+            )
+            if _resp.get("success") is not True:
+                logger.debug("Optional setting %s unset, using %r", key, default)
+                return default
+            _v = _resp.message
             return _v if _v is not None else default
-        except Exception:
+        except Exception as _e:
+            logger.debug("Optional setting %s raised %s, using %r", key, _e, default)
             return default
 
     @admin_api
@@ -1248,10 +1331,17 @@ class DcvSessionSharingSettings(Resource):
         data = request.get_json(force=True)
         results = {}
         if "allow_unsupervised_access" in data:
+            _was_allowed = _read_allow_unsupervised()
             _cast = SocaCastEngine(data["allow_unsupervised_access"]).cast_as(bool)
             val = "true" if (_cast.success and _cast.message) else "false"
             r = SocaConfig(key=self._ALLOW_UNSUP_KEY).set_value(value=val)
             results["allow_unsupervised_access"] = getattr(r, "success", bool(r))
+            if _was_allowed and val == "false" and results["allow_unsupervised_access"]:
+                _svc = _get_grant_service()
+                if _svc is not None:
+                    results["perm_rebuild"] = _svc.rebuild_all_active_session_perms(
+                        force_supervised=True
+                    ).message
         if "guest_screenshot_enabled" in data:
             _cast = SocaCastEngine(data["guest_screenshot_enabled"]).cast_as(bool)
             val = "true" if (_cast.success and _cast.message) else "false"

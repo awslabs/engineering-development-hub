@@ -50,14 +50,14 @@ class StopVirtualDesktop(Resource):
             schema:
               type: string
               example: "john.doe"
-            description: SOCA username for authentication
+            description: EDH username for authentication
           - in: header
             name: X-EDH-TOKEN
             required: true
             schema:
               type: string
               example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:
@@ -209,6 +209,10 @@ class StopVirtualDesktop(Resource):
                 _check_session.session_state_latest_change_time = datetime.now(
                     timezone.utc
                 )
+                # Somebody asked for this stop, so the scheduler must not undo
+                # it. Cleared by the session_state_watcher once the desktop is
+                # running again.
+                _check_session.stopped_by = _user
                 db.session.commit()
             except Exception as err:
                 db.session.rollback()

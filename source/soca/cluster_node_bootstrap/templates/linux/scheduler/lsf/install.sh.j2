@@ -35,7 +35,7 @@ function lsf_install_{{  SCHEDULER_VARS.get("IDENTIFIER") }} {
         log_info "Creating LSF installer config file"
         # https://www.ibm.com/docs/en/spectrum-lsf/10.1.0?topic=linux-installconfig
 
-        {% if context.get("/job/BaseOS") in ["ubuntu2204", "ubuntu2404"] %}
+        {% if context.get("/job/BaseOS") in ["ubuntu2204", "ubuntu2404", "ubuntu2604"] %}
            local LSF_ADMINS="ubuntu root"
         {% else %}
             local LSF_ADMINS="ec2-user root"

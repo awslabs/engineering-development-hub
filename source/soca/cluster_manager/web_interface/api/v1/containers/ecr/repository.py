@@ -22,6 +22,7 @@ _sts_client = get_boto(service_name="sts").message
 
 class ECRRepository(Resource):
     @private_api
+    @feature_flag(flag_name="CONTAINERS_MANAGEMENT_EKS", mode="api")
     def get(self):
         """
         List ECR Repository Images
@@ -31,7 +32,7 @@ class ECRRepository(Resource):
         tags:
           - Elastic Container Registry (ECR)
         summary: Retrieve ECR repository images
-        description: Lists Amazon ECR images from repositories tagged with the current SOCA cluster ID
+        description: Lists Amazon ECR images from repositories tagged with the current EDH cluster ID
         parameters:
           - name: X-EDH-USER
             in: header
@@ -41,7 +42,7 @@ class ECRRepository(Resource):
               minLength: 1
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: "john.doe"
           - name: X-EDH-TOKEN
             in: header
@@ -50,7 +51,7 @@ class ECRRepository(Resource):
               type: string
               minLength: 1
               maxLength: 256
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "abc123token456"
           - name: repository
             in: query

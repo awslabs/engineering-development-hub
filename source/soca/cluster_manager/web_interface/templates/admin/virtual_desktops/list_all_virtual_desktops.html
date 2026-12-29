@@ -59,7 +59,31 @@
                                         {% endif %}
                                     </td>
                                      <td>{{session_info.instance_base_os}}</td>
-                                      <td>{{session_info.instance_type}}</td>
+                                      {# Capacity group launches: what served, and which priorities
+                                         could not. Naming only the lead-off would be arbitrary -- a
+                                         walk may pass several priorities before it lands. While the
+                                         walk runs, instance_type still holds priority 1 and nothing
+                                         has failed yet, so only the group is named. The `placed`
+                                         event writes the real type and flips placing->pending in one
+                                         transaction, so from `pending` onward both are known. #}
+                                      <td>
+                                        {% if session_info.capacity_group_name %}
+                                          {% if session_info.session_state == 'placing' %}
+                                            <span class="badge rounded-pill bg-secondary" title="{{ _('Capacity group - selecting an instance type from its priority list') }}"><i class="fas fa-layer-group me-1"></i>{{ session_info.capacity_group_name }}</span>
+                                          {% else %}
+                                            {{ session_info.instance_type }}
+                                            {% if session_info.landed_priority and session_info.candidate_count %}
+                                            <div class="small text-muted">{{ _("priority") }} {{ session_info.landed_priority }} {{ _("of") }} {{ session_info.candidate_count }}</div>
+                                            {% endif %}
+                                            {% if session_info.not_served %}
+                                            <div class="small text-muted" title="{{ _('These priorities were attempted and could not deliver. Per-AZ reasons are in the placement history for this group.') }}">{{ _("not served") }}: {{ session_info.not_served | join(', ') }}</div>
+                                            {% endif %}
+                                            <div class="small text-muted"><i class="fas fa-layer-group me-1"></i>{{ session_info.capacity_group_name }}</div>
+                                          {% endif %}
+                                        {% else %}
+                                          {{ session_info.instance_type }}
+                                        {% endif %}
+                                      </td>
                                       <td>{{session_info.instance_private_ip}}</td>
                                       <td>{{session_info.ami_id }}</td>
                                       <td>{{session_info.software_stack }}</td>

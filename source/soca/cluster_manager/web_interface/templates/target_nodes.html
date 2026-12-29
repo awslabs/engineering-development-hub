@@ -124,7 +124,7 @@
                                                         </button>
                                                         <ul class="dropdown-menu">
                                                           <li>
-                                                              <a class="dropdown-item" style="cursor: pointer" href="/target_nodes/start?session_uuid={{session_data.session_uuid}}"><i class="fa-solid fa-play"></i> {{ _("Start Target Node") }}</a>
+                                                              <a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#start-{{ TARGET_NODE_CARD_UUID }}"><i class="fa-solid fa-play"></i> {{ _("Start Target Node") }}</a>
                                                               <a class="dropdown-item" style="color: #b3bcc5 !important;" data-toggle="tooltip" data-placement="top" title="{{ _("Your target node is already stopped") }}"><i class="fa-solid fa-pause"></i> {{ _("Pause Target Node") }}</a>
                                                               <a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#modify-{{ TARGET_NODE_CARD_UUID }}"><i class="fa-solid fa-arrows-up-down-left-right"></i> {{ _("Resize Target Node Instance") }}</a>
                                                               <a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#terminate-{{ TARGET_NODE_CARD_UUID }}"><i class="fa-solid fa-trash-can"></i> {{ _("Delete Target Node") }}</a>
@@ -326,6 +326,35 @@
                                                   </div>
                                             </div>
                                             <!-- /modal Stop -->
+                                            {% endif %}
+
+                                            {% if "start" in DISPLAY_MODALS %}
+                                            <!-- modal Start -->
+                                            <div class="modal fade" id="start-{{TARGET_NODE_CARD_UUID}}" tabindex="-1" role="dialog" aria-hidden="true">
+                                                  <div class="modal-dialog modal-lg" role="document">
+                                                      <div class="modal-content">
+                                                          <div class="modal-header">
+                                                              <h5 class="modal-title">Start {{ session_data.session_name }}</h5>
+                                                              <button type="button" class="close" data-bs-dismiss="modal" aria-label="{{ _("Close") }}">
+                                                                  <span aria-hidden="true">{{ _("&times;") }}</span>
+                                                              </button>
+                                                          </div>
+                                                          <div class="modal-body">
+                                                              <div align="center">
+                                                                  <form method="post" action="/target_nodes/start">
+                                                                      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                                                      <input type="hidden" name="session_uuid" value="{{ session_data.session_uuid }}">
+                                                                      <button type="submit" class="btn btn-success btn-icon-split">
+                                                                          <span class="icon text-white-50"><i class="fa-solid fa-play"></i></span>
+                                                                          <span style="margin-top:5px;margin-right:10px; margin-left:10px">Start {{ session_data.session_name }}</span>
+                                                                      </button>
+                                                                  </form>
+                                                              </div>
+                                                          </div>
+                                                      </div>
+                                                  </div>
+                                            </div>
+                                            <!-- /modal Start -->
                                             {% endif %}
 
                                             {% if "details" in DISPLAY_MODALS %}
@@ -700,12 +729,8 @@
                                                                         <small class="form-text text-muted">{{ _("Launch your virtual desktop in a specific subnet.") }}</small>
                                                                     </div>
                                                                 </div>
-                                                                <select class="form-control" name="tenancy">
-                                                                    <option value="default" selected>{{ _("Default Tenancy") }}</option>
-                                                                    <option value="dedicated">{{ _("Dedicated Instance Tenancy") }}</option>
-                                                                    <option value="host">{{ _("Dedicated Host Tenancy") }}</option>
-                                                                </select>
-                                                                <small class="form-text text-muted">{{ _("Tenancy defines how EC2 instances are distributed across physical hardware.") }}</small>
+                                                                <input type="hidden" name="tenancy" value="">
+                                                                <small class="form-text text-muted">{{ _("Tenancy is set by the administrator on the software stack and cannot be changed per session.") }}</small>
                                                                 <br>
                                                                 <select class="form-control" name="hibernate">
                                                                     <option value="false" selected>{{ _("No") }}</option>

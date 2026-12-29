@@ -34,6 +34,12 @@ from utils.response import SocaResponse
 from utils.validators import Validators
 from utils.cache.decorator import soca_cache
 from utils.aws.instance_type_specs import parse_instance_specs
+from utils.datamodels.constants import (
+    EC2_ARM64_ARCH,
+    EC2_NITRO_HYPERVISOR,
+    HIBERNATION_NITRO_ONLY_BASE_OS,
+    HIBERNATION_NO_ARM64_BASE_OS,
+)
 import utils.aws.boto3_wrapper as utils_boto3
 import utils.aws.ec2_helper as ec2_helper
 
@@ -70,7 +76,7 @@ def _type_archs(spec: dict) -> set:
 _parse = parse_instance_specs
 
 
-@soca_cache(prefix="edh:webui:aws:ec2:vdi_instance_type_catalog:v8", ttl=86400)
+@soca_cache(prefix="edh:webui:aws:ec2:vdi_instance_type_catalog:v12", ttl=86400)
 def _fetch_catalog() -> SocaResponse:
     """Full region instance-type catalog (name -> spec) as a Valkey-cached
     SocaResponse. The expensive paginated describe runs ~once fleet-wide
@@ -91,7 +97,7 @@ def _fetch_catalog() -> SocaResponse:
             for _info in _page.get("InstanceTypes", []):
                 _name = _info.get("InstanceType")
                 if _name:
-                    _catalog[_name] = _parse(_info)
+                    _catalog[_name] = _parse(info=_info).get("message") or {}
     except Exception as exc:  # noqa: BLE001
         return SocaError.GENERIC_ERROR(
             helper=f"describe_instance_types (catalog) failed: {exc}"
@@ -196,10 +202,13 @@ def hibernation_ram_ok(mem_mib, base_os):
 
 def instance_type_hibernation_ok(instance_type: str, base_os: str):
     """(ok, reason): catalog-backed hibernation gate for `instance_type` on a
-    given `base_os` -- rejects types that don't support hibernation AND types
-    whose RAM exceeds the OS ceiling. Fails OPEN (ok=True) on catalog-load
-    failure, unknown type, or missing spec data so a transient hiccup / data gap
-    never blocks a save (unknown types are reported by is_known_instance_type)."""
+    given `base_os`. Rejects, in order: types that don't support hibernation;
+    non-Nitro types on a base OS AWS only hibernates on Nitro; arm64-only
+    types on a base OS with no published hibernation-capable arm64 image; and
+    types whose RAM exceeds the OS ceiling. Fails OPEN (ok=True) on
+    catalog-load failure, unknown type, or missing spec data so a transient
+    hiccup / data gap never blocks a save (unknown types are reported by
+    is_known_instance_type)."""
     _t = (instance_type or "").strip()
     if not _t:
         return True, None
@@ -210,6 +219,32 @@ def instance_type_hibernation_ok(instance_type: str, base_os: str):
         return True, None  # unknown type -> handled by is_known_instance_type
     if _spec.get("hibernation_supported") is False:
         return False, f"{_t} does not support hibernation"
+    # AWS supports hibernation on the Nitro-only base OSes (RHEL) only on
+    # Nitro instance types, which hibernation_supported does not express. An
+    # absent hypervisor is a spec written before the field was cached, so it
+    # fails OPEN like every other data gap in this function.
+    _base_os = str(base_os or "").strip().lower()
+    if _base_os in HIBERNATION_NITRO_ONLY_BASE_OS:
+        _hv = str(_spec.get("hypervisor") or "").strip().lower()
+        if _hv and _hv != EC2_NITRO_HYPERVISOR:
+            return False, (
+                f"{_t} is {_hv}-based, and AWS supports hibernation on "
+                f"{_base_os} only on Nitro-based instances"
+            )
+    # Graviton types ARE Nitro, so the check above passes them, but AWS
+    # publishes no hibernation-capable arm64 image for these base OSes --
+    # the desktop would launch, report itself hibernation-capable, and then
+    # ordinary-shutdown on suspend. Refuse only when the type can ONLY be
+    # arm64: a type that also offers x86_64 will boot the stack's own x86_64
+    # AMI (instance_type_arch_ok and the typeahead already hard-filter on the
+    # stack's AMI arch). No arch data fails OPEN, like every other gap here.
+    if _base_os in HIBERNATION_NO_ARM64_BASE_OS:
+        _archs = _type_archs(spec=_spec)
+        if _archs and _archs == {EC2_ARM64_ARCH}:
+            return False, (
+                f"{_t} is an arm64 instance type, and AWS publishes no "
+                f"hibernation-capable arm64 image for {_base_os}"
+            )
     return hibernation_ram_ok(_spec.get("mem_mib"), base_os)
 
 
@@ -238,7 +273,19 @@ def search_instance_types(q: str, limit: int = 25, arch: str = None) -> list:
         _s = _ALL_TYPES[_n]
         return ((_s.get("vcpu") or 0), (_s.get("mem_gib") or 0), _n)
 
-    _names = list(_ALL_TYPES.keys())
+    # Cluster instance policy, applied before ranking so a denied type is
+    # never offered. An unreadable policy yields nothing rather than an
+    # unchecked catalog -- same posture as a catalog that cannot load.
+    from helpers.instance_policy import effective_instance_types
+
+    _policy = effective_instance_types(instance_types=list(_ALL_TYPES.keys()))
+    if _policy.get("success") is False:
+        logger.warning(
+            "search_instance_types: instance policy unavailable (%s)",
+            _policy.get("message"),
+        )
+        return []
+    _names = _policy.get("message") or []
     if _arch:
         # Hard-filter to the stack's AMI arch. Types with no arch data are kept
         # (can't prove a mismatch; the server guard fails open on them too).
@@ -257,6 +304,17 @@ def search_instance_types(q: str, limit: int = 25, arch: str = None) -> list:
     else:
         _ranked = sorted(_names, key=_key)
     return [_ALL_TYPES[n] for n in _ranked[:_limit]]
+
+
+def catalog_available() -> SocaResponse:
+    """Whether the catalog could be loaded. message=True when it is loaded.
+
+    catalog_spec() answers {} both for a type that does not exist and for a
+    catalog that could not load, so a caller that must tell those apart --
+    a policy gate, where the first means "refuse this type" and the second
+    means "cannot decide" -- asks here first.
+    """
+    return SocaResponse(success=True, message=_ensure_loaded())
 
 
 def catalog_spec(instance_type: str) -> dict:
@@ -307,6 +365,21 @@ def compatible_resume_types(origin_instance_type: str, pattern_allowed_instance_
             "falling back to origin only", _resolved.get("message")
         )
         _allowed = [_origin] if _origin else []
+
+    # Cluster instance policy. The origin is re-added below regardless, so a
+    # desktop saved on a now-denied type can still resume onto itself and is
+    # not stranded by a policy change made after it was saved.
+    from helpers.instance_policy import effective_instance_types
+
+    _policy = effective_instance_types(instance_types=_allowed)
+    if _policy.get("success") is False:
+        logger.warning(
+            "compatible_resume_types: instance policy unavailable (%s); "
+            "falling back to origin only", _policy.get("message")
+        )
+        _allowed = [_origin] if _origin else []
+    else:
+        _allowed = _policy.get("message") or []
 
     def _mk(_t: str, _spec: dict) -> dict:
         return {

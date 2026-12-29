@@ -58,10 +58,6 @@ class AiAssistantMcpServers(Resource):
                           endpoint:
                             type: string
                             description: Server endpoint URL
-                          headers:
-                            type: object
-                            nullable: true
-                            description: Optional HTTP headers for the server connection
         """
         username = request.headers.get("X-EDH-USER") or session.get("user")
         if username is None:
@@ -69,4 +65,7 @@ class AiAssistantMcpServers(Resource):
 
         tools_mgr = SocaAiAssistantMcpTools()
         resp = tools_mgr.list_servers()
+        if resp.get("success") is False:
+            return resp.as_flask()
+
         return SocaResponse(success=True, message=resp.message).as_flask()

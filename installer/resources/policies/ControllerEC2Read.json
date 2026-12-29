@@ -49,6 +49,7 @@
                 "ec2:DescribeLaunchTemplateVersions",
                 "elasticfilesystem:DescribeAccessPoints",
                 "ec2:DescribeNetworkInterfaces",
+                "ec2:DescribeNatGateways",
                 "ec2:DescribeSpotFleetRequests",
                 "ec2:DescribeSpotFleetInstances",
                 "ec2:DescribeSpotFleetRequestHistory",
@@ -59,6 +60,7 @@
                 "fsx:DescribeFileSystems",
                 "fsx:DescribeVolumes",
                 "fsx:DescribeStorageVirtualMachines",
+                "fsx:DescribeSnapshots",
                 "fsx:ListTagsForResource",
                 "iam:GetInstanceProfile",
                 "autoscaling:DescribeAutoScalingGroups",
@@ -69,7 +71,13 @@
                 "elasticloadbalancing:DescribeListeners",
                 "elasticloadbalancing:DescribeTargetGroups",
                 "savingsplans:DescribeSavingsPlans",
+                "ce:GetSavingsPlansCoverage",
+                "ce:GetSavingsPlansUtilization",
+                "ce:GetReservationUtilization",
+                "ce:GetReservationCoverage",
                 "servicequotas:ListServiceQuotas",
+                "servicequotas:GetServiceQuota",
+                "servicequotas:ListRequestedServiceQuotaChangeHistoryByQuota",
                 "ssm:ListDocuments",
                 "ssm:ListDocumentVersions",
                 "ssm:DescribeDocument",
@@ -119,6 +127,61 @@
             ],
             "Resource": [
                 "arn:%%AWS_PARTITION%%:fsx:%%AWS_REGION%%:%%AWS_ACCOUNT_ID%%:storage-virtual-machine/*"
+            ],
+            "Condition": {
+                "StringEquals": {
+                    "aws:ResourceTag/edh:ClusterId": "%%CLUSTER_ID%%"
+                }
+            },
+            "Effect": "Allow"
+        },
+        {
+            "Sid": "FSxSnapshotCreateOnVolume",
+            "Action": [
+                "fsx:CreateSnapshot"
+            ],
+            "Resource": [
+                "arn:%%AWS_PARTITION%%:fsx:%%AWS_REGION%%:%%AWS_ACCOUNT_ID%%:volume/*"
+            ],
+            "Condition": {
+                "StringEqualsIfExists": {
+                    "aws:ResourceTag/edh:ClusterId": "%%CLUSTER_ID%%"
+                }
+            },
+            "Effect": "Allow"
+        },
+        {
+            "Sid": "FSxSnapshotCreateOnSnapshot",
+            "Action": [
+                "fsx:CreateSnapshot"
+            ],
+            "Resource": [
+                "arn:%%AWS_PARTITION%%:fsx:%%AWS_REGION%%:%%AWS_ACCOUNT_ID%%:snapshot/*"
+            ],
+            "Effect": "Allow"
+        },
+        {
+            "Sid": "FSxSnapshotTag",
+            "Action": [
+                "fsx:TagResource"
+            ],
+            "Resource": [
+                "arn:%%AWS_PARTITION%%:fsx:%%AWS_REGION%%:%%AWS_ACCOUNT_ID%%:snapshot/*"
+            ],
+            "Condition": {
+                "StringEquals": {
+                    "aws:RequestTag/edh:ClusterId": "%%CLUSTER_ID%%"
+                }
+            },
+            "Effect": "Allow"
+        },
+        {
+            "Sid": "FSxSnapshotDelete",
+            "Action": [
+                "fsx:DeleteSnapshot"
+            ],
+            "Resource": [
+                "arn:%%AWS_PARTITION%%:fsx:%%AWS_REGION%%:%%AWS_ACCOUNT_ID%%:snapshot/*"
             ],
             "Condition": {
                 "StringEquals": {

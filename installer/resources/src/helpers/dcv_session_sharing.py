@@ -168,7 +168,10 @@ def setup(
         # must run in-VPC. Reuse the screenshot-poller SG, which dcv_backend_nlb_sg
         # already allows on TCP/8443 (see cluster_security_groups.py).
         vpc=soca_resources["vpc"],
-        vpc_subnets=ec2_helper.private_subnet_type_selection(soca_resources["vpc"]),
+        vpc_subnets=ec2_helper.private_subnet_type_selection(
+            soca_resources["vpc"],
+            user_specified_variables=user_specified_variables,
+        ),
         security_groups=[soca_resources["dcv_screenshot_lambda_sg"]],
     )
 

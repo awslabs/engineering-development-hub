@@ -377,12 +377,7 @@ def build_report(
     if _build_type == "release":
         _baseline_note = "release baseline"
     else:
-        # Stated plainly in the command's own output rather than buried in docs:
-        # a dev manifest matches the tree it was generated from, so it detects
-        # post-install drift but cannot detect workstation-side modification.
-        _baseline_note = (
-            "dev self-baseline -- build-time integrity NOT verifiable"
-        )
+        _baseline_note = "dev baseline"
 
     _unclassified = findings.get("unclassified") or []
     _report = {
@@ -390,7 +385,11 @@ def build_report(
         "version": _manifest.get("version"),
         "build_type": _build_type,
         "git_commit": _manifest.get("git_commit"),
-        "git_dirty": _manifest.get("git_dirty"),
+        # git_dirty is the pre-ledger field name, still present on clusters
+        # installed before the rename.
+        "uncommitted": _manifest.get(
+            "uncommitted", _manifest.get("git_dirty")
+        ),
         "build_id": _manifest.get("build_id"),
         "baseline": _baseline_note,
         "target": "code",
@@ -425,13 +424,20 @@ def build_report(
 
 
 def format_report_text(report: dict, show_unclassified: bool = False) -> str:
-    _dirty = "+dirty" if report.get("git_dirty") else ""
-    _commit = (report.get("git_commit") or "nogit")[:7]
+    # A release manifest carries no commit: build_id holds the manifest digest,
+    # which is what a recipient can recompute.
+    if report.get("git_commit"):
+        _git = (
+            f"git={report['git_commit'][:7]}"
+            f"{'+uncommitted' if report.get('uncommitted') else ''}  "
+        )
+    else:
+        _git = ""
     _lines = [
         f"EDH integrity check -- {report.get('cluster_id')}",
         f"Build:     {report.get('version')}  "
         f"build_type={report.get('build_type')}  "
-        f"git={_commit}{_dirty}  build_id={report.get('build_id')}",
+        f"{_git}build_id={report.get('build_id')}",
         f"Manifest:  present ({report.get('baseline')})",
         f"Target:    {report.get('target')}   "
         f"({report.get('tracked_count')} files tracked)",

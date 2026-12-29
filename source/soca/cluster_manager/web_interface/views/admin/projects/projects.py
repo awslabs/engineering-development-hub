@@ -33,7 +33,7 @@ def get_region():
 @login_required
 @admin_only
 def index():
-    logger.info(f"List all SOCA Projects")
+    logger.info(f"List all EDH Projects")
     _list_projects = SocaHttpClient(
         endpoint="/api/projects",
         headers={"X-EDH-USER": session["user"], "X-EDH-TOKEN": session["api_key"]},
@@ -119,7 +119,7 @@ def index():
 
     if _list_projects.get("success") is False:
         flash(_(
-            f"Unable to list SOCA Projects because of {_list_projects.get('message')}"),
+            f"Unable to list EDH Projects because of {_list_projects.get('message')}"),
             "error",
         )
         _projects = {}
@@ -304,7 +304,7 @@ def project_edit():
         )
     else:
         flash(_(
-            f"Unable to list SOCA Projects because of {_get_project_info.get('message')}"),
+            f"Unable to list EDH Projects because of {_get_project_info.get('message')}"),
             "error",
         )
         return redirect("/admin/projects")
@@ -357,7 +357,7 @@ def projects_by_user():
     _user = request.form.get("user", "")
     _user_projects = {}
     if request.method == "POST":
-        logger.info(f"List all SOCA Projects for user {_user}")
+        logger.info(f"List all EDH Projects for user {_user}")
         _get_all_projects_for_user = SocaHttpClient(
             endpoint=f"/api/user/resources_permissions",
             headers={

@@ -33,7 +33,9 @@ from typing import Any, Dict, Optional, Tuple
 import utils.aws.boto3_wrapper as utils_boto3
 from utils.cast import SocaCastEngine
 from utils.config import SocaConfig
+from utils.datamodels.constants import WAYLAND_BASE_OS
 from utils.jinjanizer import SocaJinja2Generator
+from utils.user_data import clean_user_data
 
 from helpers import vdi_pool_resolve, vdi_root_volume
 
@@ -60,6 +62,16 @@ def build_launch_spec(stack) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     _base_os = str(_spec.get("base_os") or "").lower()
     _os_family = (getattr(stack, "os_family", None) or "").lower()
     _is_windows = _os_family == "windows" or "windows" in _base_os
+
+    # A pool member boots with no session owner and relies on DCV auto-creating
+    # a console session, which Wayland does not serve.
+    if _base_os in WAYLAND_BASE_OS:
+        return (
+            None,
+            f"{_base_os} runs Wayland, where Amazon DCV supports virtual "
+            f"sessions only. VDI pools provision console members, so this "
+            f"base OS cannot back a pool. Launch it on demand instead.",
+        )
 
     # 2b. Root volume: the per-OS cluster default, raised to the stack minimum
     # and the AMI root snapshot size, plus the cluster type/IOPS/throughput
@@ -186,7 +198,7 @@ def build_launch_spec(stack) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     # created. gzip-compress for Linux (cloud-init auto-decompresses gzipped
     # UserData, ~26 KB -> ~7 KB); Windows EC2Launch does NOT auto-decompress
     # gzip, so leave Windows raw. Same OS split as create_virtual_desktop.py.
-    _rendered_ud = _gen.get("message").encode("utf-8")
+    _rendered_ud = clean_user_data(data=_gen.get("message")).message.encode("utf-8")
     if _is_windows:
         _bootstrap_user_data = base64.b64encode(_rendered_ud).decode("utf-8")
     else:

@@ -23,7 +23,7 @@
 
       # Only meaningful when an ONTAP filesystem is configured: 03_setup runs on
       # every controller. Providers live in SSM, so this is a runtime read.
-      local FS_TREE=$(aws_cli ssm get-parameters-by-path \
+      local FS_TREE=$(aws_cli --quiet-error ssm get-parameters-by-path \
         --path "/edh/{{ context.get("/configuration/ClusterId") }}/configuration/FileSystems" \
         --recursive --query "Parameters[].[Name,Value]" --output text 2>/dev/null)
       if [[ -z "${FS_TREE}" ]]; then
@@ -40,11 +40,11 @@
       # Runtime reads, not jinja context: these keys do not exist when this
       # template is rendered at CDK time.
       local DS_SSM_BASE="/edh/{{ context.get("/configuration/ClusterId") }}/configuration/UserDirectory"
-      local DS_BASE=$(aws_cli ssm get-parameter --name "${DS_SSM_BASE}/people_search_base" --query "Parameter.Value" --output text 2>/dev/null)
+      local DS_BASE=$(aws_cli --quiet-error ssm get-parameter --name "${DS_SSM_BASE}/people_search_base" --query "Parameter.Value" --output text 2>/dev/null)
       if [[ -z "${DS_BASE}" || "${DS_BASE}" == "None" ]]; then
-        DS_BASE=$(aws_cli ssm get-parameter --name "${DS_SSM_BASE}/domain_base" --query "Parameter.Value" --output text 2>/dev/null)
+        DS_BASE=$(aws_cli --quiet-error ssm get-parameter --name "${DS_SSM_BASE}/domain_base" --query "Parameter.Value" --output text 2>/dev/null)
       fi
-      local DS_DOMAIN=$(aws_cli ssm get-parameter --name "${DS_SSM_BASE}/domain_name" --query "Parameter.Value" --output text 2>/dev/null)
+      local DS_DOMAIN=$(aws_cli --quiet-error ssm get-parameter --name "${DS_SSM_BASE}/domain_name" --query "Parameter.Value" --output text 2>/dev/null)
       [[ "${DS_BASE}" == "None" ]] && DS_BASE=""
       [[ "${DS_DOMAIN}" == "None" ]] && DS_DOMAIN=""
 
@@ -71,10 +71,20 @@
       fi
 
       local KRB5CCNAME_SAVED="${KRB5CCNAME:-}"
-      export KRB5CCNAME="FILE:/tmp/.edh_fsx_validate.$$"
+      # The ticket cache goes in a private directory, not a pid-named path in
+      # world-writable /tmp: this runs as root, so a name an unprivileged user
+      # can predict is one they can pre-create as a symlink.
+      local KRB5CC_DIR
+      if ! KRB5CC_DIR=$(edh_temp_dir); then
+        log_warning "Skipping directory attribute validation: no private directory for the ticket cache. Attribute shape was NOT checked."
+        export KRB5CCNAME="${KRB5CCNAME_SAVED}"
+        return 0
+      fi
+      export KRB5CCNAME="FILE:${KRB5CC_DIR}/ccache"
       if ! kinit -k "${KT_PRINC}" >/dev/null 2>&1; then
         log_warning "Skipping directory attribute validation: kinit -k ${KT_PRINC} failed"
         kdestroy -q 2>/dev/null
+        rmdir "${KRB5CC_DIR}" 2>/dev/null
         export KRB5CCNAME="${KRB5CCNAME_SAVED}"
         return 0
       fi
@@ -87,12 +97,20 @@
       if [[ -z "${DS_DC}" ]]; then
         log_warning "Skipping directory attribute validation: no _ldap._tcp.${DS_DOMAIN} SRV record resolved"
         kdestroy -q 2>/dev/null
+        rmdir "${KRB5CC_DIR}" 2>/dev/null
         export KRB5CCNAME="${KRB5CCNAME_SAVED}"
         return 0
       fi
 
       log_info "Validating POSIX attributes for ${VALIDATE_USER} in ${DS_BASE} via ${DS_DC} (the attributes the ONTAP SVM reads)"
-      local LDAP_STDERR="/tmp/.edh_fsx_validate_err.$$"
+      local LDAP_STDERR
+      if ! LDAP_STDERR=$(edh_temp_file); then
+        log_warning "Directory attribute validation could not run: no private file for the ldapsearch error output. Attribute shape was NOT checked."
+        kdestroy -q 2>/dev/null
+        rmdir "${KRB5CC_DIR}" 2>/dev/null
+        export KRB5CCNAME="${KRB5CCNAME_SAVED}"
+        return 0
+      fi
       # Declare FIRST, assign SECOND. `local X=$(cmd)` returns the status of the
       # `local` builtin, always 0, which made LDAP_RC always 0 and the "could
       # not run" branch unreachable.
@@ -122,6 +140,7 @@
 
       rm -f "${LDAP_STDERR}"
       kdestroy -q 2>/dev/null
+      rmdir "${KRB5CC_DIR}" 2>/dev/null
       export KRB5CCNAME="${KRB5CCNAME_SAVED}"
     }
   {% endif %}

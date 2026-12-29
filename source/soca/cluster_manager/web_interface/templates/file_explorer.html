@@ -176,11 +176,16 @@
                                                             <strong><a
                                                                     href="/file_explorer?path={{ file_data.path | urlencode }}&ts={{ timestamp }}"> {{ file_name }}</a></strong>
                                                             <div class="float-right">
-                                                                <a href="/file_explorer/delete?uid={{ file_data.uid }}"><i
-                                                                        data-toggle="tooltip" data-placement="top"
-                                                                        title="{{ _("Delete the folder") }}"
-                                                                        class="fas fa-trash-alt fa-lg"
-                                                                        style="color: grey"></i></a>
+                                                                <form action="/file_explorer/delete" method="post" class="d-inline">
+                                                                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                                                    <input type="hidden" name="uid" value="{{ file_data.uid }}">
+                                                                    <button type="submit" class="btn btn-link p-0 border-0 align-baseline"
+                                                                            aria-label="{{ _("Delete the folder") }}"><i
+                                                                            data-toggle="tooltip" data-placement="top"
+                                                                            title="{{ _("Delete the folder") }}"
+                                                                            class="fas fa-trash-alt fa-lg"
+                                                                            style="color: grey"></i></button>
+                                                                </form>
                                                             </div>
                                                         {% else %}
                                                             <input type="checkbox" onchange="SelectedFiles(this.id)"
@@ -244,7 +249,9 @@
                                                                         style="cursor:pointer;color:grey;"></i>
                                                                     </a>
 
-                                                                <a href="#" onclick="openTailModal('{{ file_data.uid }}', '{{ file_name | e }}'); return false;"><i
+                                                                <a href="#" class="edh-tail-link"
+                                                                   data-uid="{{ file_data.uid }}"
+                                                                   data-name="{{ file_name }}"><i
                                                                         data-toggle="tooltip" data-placement="top"
                                                                         title="{{ _("Tail (live view)") }}"
                                                                         class="fas fa-eye fa-lg"
@@ -278,12 +285,14 @@
                                                                                 <strong>{{ file_name }}</strong> {{ _("from the filesystem.") }} <br>
                                                                                 {{ _("This action cannot be reversed.") }}
                                                                             </div>
-                                                                            <a href="/file_explorer/delete?uid={{ file_data.uid }}&ts={{ timestamp }}">
-                                                                                <button type="button"
+                                                                            <form action="/file_explorer/delete" method="post">
+                                                                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                                                                <input type="hidden" name="uid" value="{{ file_data.uid }}">
+                                                                                <button type="submit"
                                                                                         class="btn btn-danger form-control">
                                                                                     {{ _("Delete this file") }}
                                                                                 </button>
-                                                                            </a>
+                                                                            </form>
                                                                         </div>
                                                                     </div>
                                                                 </div>
@@ -674,11 +683,11 @@
                             $("#drop").dropzone({
                                 url: "/file_explorer/upload",
                                 addRemoveLinks: true,
-                                dictDefaultMessage: '<i class="fas fa-cloud-upload-alt fa-3x"></i> <h4>Drag and Drop files to upload or click</h4> File(s) will be uploaded under {{ path }}',
+                                dictDefaultMessage: '<i class="fas fa-cloud-upload-alt fa-3x"></i> <h4>Drag and Drop files to upload or click</h4> File(s) will be uploaded under ' + {{ path | e | tojson }},
                                 maxFilesize: {{max_upload_size | safe}},
                                 timeout: {{max_upload_timeout | safe }},
                                 params: {
-                                    path: "{{ path }}/"
+                                    path: {{ (path + '/') | tojson }}
                                 },
                                 dictResponseError: i18n.error_uploading,
                                 headers: {
@@ -736,6 +745,18 @@
                                     dtable.search($(this).val()).draw();
                                 })
                                 $('.dataTables_filter input[type="search"]').css({'display': 'none'});
+                            });
+                        </script>
+
+                        <script>
+                            // File names reach the handler as data attributes, never as script.
+                            document.addEventListener('click', function (event) {
+                                const _link = event.target.closest
+                                    ? event.target.closest('.edh-tail-link')
+                                    : null;
+                                if (!_link) return;
+                                event.preventDefault();
+                                openTailModal(_link.dataset.uid, _link.dataset.name);
                             });
                         </script>
 

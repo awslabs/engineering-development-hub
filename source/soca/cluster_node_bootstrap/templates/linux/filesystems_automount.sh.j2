@@ -23,7 +23,7 @@
 wait_for_ssm_sentinel "/edh/{{ context.get("/configuration/ClusterId") }}/cdk_completed"
 
 # Retrieve SocaConfig "/configuration/Filesystems" which contains all the FileSystem mount logic, return a dictionary of key/v
-SOCA_FILESYSTEMS_SSM_TREE=$(aws_cli ssm get-parameters-by-path --path "/edh/{{ context.get("/configuration/ClusterId") }}/configuration/FileSystems"  \
+SOCA_FILESYSTEMS_SSM_TREE=$(aws_cli --quiet-error ssm get-parameters-by-path --path "/edh/{{ context.get("/configuration/ClusterId") }}/configuration/FileSystems"  \
   --recursive \
   --with-decryption \
   --query "Parameters" \
@@ -33,7 +33,7 @@ log_info "Retrieved SOCA FileSystem Tree: ${SOCA_FILESYSTEMS_SSM_TREE}"
 
 # Empty tree post-sentinel means BulkSSMWriter partially failed -- fail loud.
 if [[ "${SOCA_FILESYSTEMS_SSM_TREE}" == "[]" ]] || [[ -z "${SOCA_FILESYSTEMS_SSM_TREE}" ]]; then
-  exit_fail "FileSystems SSM tree is empty after cdk_completed=true. BulkSSMWriter may have partially failed; check the BulkSSMWriterLambda CloudWatch log group."
+  exit_fail "FileSystems SSM tree is empty or could not be read after cdk_completed=true. Either BulkSSMWriter partially failed -- check the BulkSSMWriterLambda CloudWatch log group -- or get-parameters-by-path itself failed; its error is logged at DEBUG above."
 fi
 
 # Install jq if not already there
@@ -50,7 +50,18 @@ FS_MAP=$(echo "$SOCA_FILESYSTEMS_SSM_TREE" | jq -r --arg prefix "/edh/{{ context
   )
 ')
 
-echo "${FS_MAP}" | jq -r 'keys[]' | while read FS_NAME; do
+# Read through `done < <(...)` rather than `... | while`: a while loop on the
+# right of a pipe is its own subshell, so every exit_fail reached from inside
+# this loop -- the unrecognised-provider guard, the mount failure below, and
+# the exit_fail each mount_* function raises when on_mount_failure is "exit" --
+# would end only that subshell. The script then carried on past `done`, logged
+# "SocaFileSystemsAutoMount Completed" and exited 0, with the remaining
+# filesystems silently skipped. on_mount_failure: exit was inert for every
+# provider that implements it.
+#
+# The loop body now runs in this shell, so FS_NAME and the other loop
+# variables outlive the loop. Nothing after `done` reads them.
+while read FS_NAME; do
   # Filesystem Provider (fsx_ontap, fsx_lustre, efs ...)
   PROVIDER=$(echo "${FS_MAP}" | jq -r ".${FS_NAME}.provider")
 
@@ -110,6 +121,6 @@ echo "${FS_MAP}" | jq -r 'keys[]' | while read FS_NAME; do
       exit_fail "Error while trying to mount ${MOUNT_TARGET} via ${MOUNT_FUNCTION}, check log"
   fi
 
-done
+done < <(echo "${FS_MAP}" | jq -r 'keys[]')
 
 log_info "SocaFileSystemsAutoMount Completed"

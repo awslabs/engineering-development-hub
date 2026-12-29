@@ -20,7 +20,7 @@ fi
 # Install JQ
 {% include "templates/linux/jq.sh.j2" %}
 
-{% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+{% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
   log_info "Disabling auto-update on Ubuntu"
   sed -ie 's/"1"/"0"/g' /etc/apt/apt.conf.d/20auto-upgrades
 {% endif %}
@@ -48,6 +48,8 @@ set_environment_variable "EDH_CONTROLLER_IP" "$(get_ipv4_host_address)"
   {% endif %}
 {% elif context.get("/configuration/UserDirectory/provider") in ["existing_active_directory", "aws_ds_managed_activedirectory"] %}
   {% include "templates/linux/user_directory/active_directory/join_activedirectory.sh.j2" %}
+  {# After the join so a keytab and krb5.conf exist, before the web tier depends on binding. #}
+  {% include "templates/linux/user_directory/active_directory/verify_bind_method.sh.j2" %}
 {% else %}
   exit_fail "UserDirectory/provider must be one of openldap, existing_openldap, existing_active_directory or aws_ds_managed_activedirectory. Detected {{ context.get("/configuration/UserDirectory/provider") }}"
 {% endif %}
@@ -161,8 +163,19 @@ while [[ "$(curl https://localhost:8443/ping --insecure  -s -o /dev/null -w '%{h
 done
 log_info "Web UI is ready and serving requests ... "
 
+{% if context.get("/configuration/FeatureFlags/Hpc/ExternalDatastore") == True %}
+{% for scheduler_id, scheduler_data in context.items() if scheduler_id.startswith('/configuration/HPC/schedulers/') and scheduler_data.get("provider") == "openpbs" and scheduler_data.get("enabled") == True %}
+log_info "[PREVIEW] Moving {{ scheduler_data.get('identifier') }} OpenPBS datastore to Aurora"
+if ! /opt/edh/{{ context.get("/configuration/ClusterId") }}/cluster_manager/edhctl schedulers datastore enable --scheduler-identifier {{ scheduler_data.get('identifier') | sh_quote }} --force; then
+  log_warning "{{ scheduler_data.get('identifier') }} remains on the local OpenPBS datastore"
+fi
+{% endfor %}
+{% endif %}
+
 # Create default home structure
-mkdir -p /data/home
+{%- set _unix_home_root = (context.get("/configuration/UserDirectory/unix_home_root") or "/data/home") | string -%}
+{%- set _unix_home_root = _unix_home_root.rstrip("/") or "/data/home" %}
+mkdir -p {{ _unix_home_root | sh_quote }}
 
 # This is only available when SOCA creates the User/secret
 # Existing deployments do not have this secret populated since they leverage a admin-populated secret
@@ -255,7 +268,7 @@ mkdir -p /data/home
 {% include "templates/linux/edhctl_completion.sh.j2" %}
 
 # Restart/Enable crond
-{% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+{% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
   systemctl enable cron
   systemctl restart cron
 {% else %}
@@ -265,6 +278,16 @@ mkdir -p /data/home
 
 # Restrict SSH to SOCA Controller Host
 {% include "templates/linux/restrict_ssh_access.sh.j2" %}
+
+# ACM's managed ACME endpoint for the gateway certificate, before the renewer
+# runs so its first run can use it. Idempotent; prints the DNS validation
+# CNAME, which the installer also reads from SSM for its final DNS panel.
+{% if context.get("/tls_certs/dcv_gateway/provider") == "acm_acme" %}
+{% include "templates/linux/dcv/dcv_gateway_acm_acme_setup.sh.j2" %}
+{% endif %}
+
+# On-controller ACME certificate renewer, installed on every cluster.
+{% include "templates/linux/dcv/dcv_gateway_acme_renewer.sh.j2" %}
 
 # Create bootstrap lock
 touch "/root/.edh_bootstrap_controller_{{ context.get('/configuration/ClusterId') }}_completed"

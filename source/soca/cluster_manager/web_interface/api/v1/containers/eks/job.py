@@ -10,10 +10,17 @@ from utils.config import SocaConfig
 import json
 from utils.response import SocaResponse
 from utils.error import SocaError
+from utils.cast import SocaCastEngine
 import tempfile, base64
 from flask import request
 from flask_babel import gettext as _
 from utils.aws.eks_client import SocaEKSClient
+from api.v1.containers.eks.job_validation import (
+    resolve_namespace,
+    sanitize_env_vars,
+    sanitize_node_selector_value,
+    sanitize_string_list,
+)
 
 import re
 
@@ -42,7 +49,7 @@ class EKSJob(Resource):
               minLength: 1
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: "john.doe"
           - name: X-EDH-TOKEN
             in: header
@@ -51,7 +58,7 @@ class EKSJob(Resource):
               type: string
               minLength: 1
               maxLength: 256
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "abc123token456"
           - name: eks_cluster
             in: query
@@ -73,17 +80,6 @@ class EKSJob(Resource):
               pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
             description: Name of the job to retrieve
             example: "simulation-job-001"
-          - name: namespace
-            in: query
-            required: false
-            schema:
-              type: string
-              minLength: 1
-              maxLength: 63
-              pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
-              default: "default"
-            description: Kubernetes namespace
-            example: "default"
         responses:
           '200':
             description: Job details retrieved successfully
@@ -212,12 +208,10 @@ class EKSJob(Resource):
         parser = reqparse.RequestParser()
         parser.add_argument("eks_cluster", type=str, location="args")
         parser.add_argument("job_name", type=str, location="args")
-        parser.add_argument("namespace", type=str, location="args")
         args = parser.parse_args()
 
         _eks_cluster = args.get("eks_cluster") or ""
         _job_name = args.get("job_name") or ""
-        _namespace = args.get("namespace") or "default"
 
         if not _eks_cluster:
             return SocaError.CLIENT_MISSING_PARAMETER(
@@ -236,6 +230,12 @@ class EKSJob(Resource):
             return SocaError.GENERIC_ERROR(
                 helper=f"EKS cluster {_eks_cluster} is unreachable. Check firewall/security group rules."
             ).as_flask()
+
+        _namespace_response = resolve_namespace(cluster_name=_eks_cluster)
+        if _namespace_response.get("success") is False:
+            return _namespace_response.as_flask()
+        _namespace = _namespace_response.get("message")
+
         _get_job_response = _soca_eks_client.read_namespaced_job(
             name=_job_name, namespace=_namespace
         )
@@ -299,7 +299,7 @@ class EKSJob(Resource):
               minLength: 1
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: "john.doe"
           - name: X-EDH-TOKEN
             in: header
@@ -308,7 +308,7 @@ class EKSJob(Resource):
               type: string
               minLength: 1
               maxLength: 256
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "abc123token456"
         requestBody:
           required: true
@@ -380,14 +380,6 @@ class EKSJob(Resource):
                     format: json
                     description: JSON array of Key;Value for Environment Variable
                     example: f' [{"name": "MY_ENV", "value": "Hello"}, {"name": "API_KEY", "value": "12345"}]'
-                  namespace:
-                    type: string
-                    minLength: 1
-                    maxLength: 63
-                    pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
-                    default: "default"
-                    description: Kubernetes namespace
-                    example: "default"
         responses:
           '200':
             description: Job submitted successfully
@@ -482,8 +474,6 @@ class EKSJob(Resource):
         parser.add_argument("overrideArgs", type=str, location="form")
         parser.add_argument("envVars", type=str, location="form")
 
-        parser.add_argument("namespace", type=str, location="form")
-
         args = parser.parse_args()
         logger.info(f"Received parameters for new EKS job request: {args}")
         _image_uri = args.get("image_uri") or ""
@@ -493,7 +483,6 @@ class EKSJob(Resource):
         _gpu = args.get("gpu") or "0"
         _memory = args.get("memory") or "1"
         _instance_type = args.get("instance_type") or ""
-        _namespace = args.get("namespace") or "default"
 
         if not _image_uri:
             return SocaError.CLIENT_MISSING_PARAMETER(parameter="image_uri").as_flask()
@@ -509,16 +498,23 @@ class EKSJob(Resource):
         if args.get("envVars", None) is None:
             _env = []
         else:
-            try:
-                _env = json.loads(args.get("envVars"))
-            except json.JSONDecodeError:
-                _env = []
+            _env_cast = SocaCastEngine(data=args.get("envVars")).as_json()
+            if _env_cast.get("success") is False:
+                return SocaError.GENERIC_ERROR(
+                    helper="Unable to parse envVars as JSON"
+                ).as_flask()
+            _env_input = _env_cast.get("message")
+
+            _env_response = sanitize_env_vars(env_vars=_env_input)
+            if _env_response.get("success") is False:
+                return _env_response.as_flask()
+            _env = _env_response.get("message")
 
         if args.get("overrideCommands", None) is None:
             _command = []
         else:
             try:
-                _command = json.loads(args.get("overrideCommands"))
+                _command_input = json.loads(args.get("overrideCommands"))
             except Exception as err:
                 logger.error(
                     f"Unable to parse overrideCommands {args.get('overrideCommands', '[]')} as JSON: {err}"
@@ -527,11 +523,18 @@ class EKSJob(Resource):
                     helper=f"Unable to parse overrideCommands {args.get('overrideCommands', '[]')}"
                 ).as_flask()
 
+            _command_response = sanitize_string_list(
+                values=_command_input, parameter="overrideCommands"
+            )
+            if _command_response.get("success") is False:
+                return _command_response.as_flask()
+            _command = _command_response.get("message")
+
         if args.get("overrideArgs", None) is None:
             _args = []
         else:
             try:
-                _args = json.loads(args.get("overrideArgs", "[]"))
+                _args_input = json.loads(args.get("overrideArgs", "[]"))
             except Exception as err:
                 logger.error(
                     f"Unable to parse overrideArgs {args.get('overrideArgs', '[]')} as JSON: {err}"
@@ -539,6 +542,13 @@ class EKSJob(Resource):
                 return SocaError.GENERIC_ERROR(
                     helper=f"Unable to parse overrideArgs {args.get('overrideArgs', '[]')}"
                 ).as_flask()
+
+            _args_response = sanitize_string_list(
+                values=_args_input, parameter="overrideArgs"
+            )
+            if _args_response.get("success") is False:
+                return _args_response.as_flask()
+            _args = _args_response.get("message")
 
         _user = request.headers.get("X-EDH-USER")
         if _user is None:
@@ -549,6 +559,11 @@ class EKSJob(Resource):
             return SocaError.GENERIC_ERROR(
                 helper=f"EKS cluster {_eks_cluster} is unreachable. Check firewall/security group rules."
             ).as_flask()
+
+        _namespace_response = resolve_namespace(cluster_name=_eks_cluster)
+        if _namespace_response.get("success") is False:
+            return _namespace_response.as_flask()
+        _namespace = _namespace_response.get("message")
 
         logger.info(f"Submitting job {_job_name} to cluster {_eks_cluster}")
 
@@ -580,7 +595,14 @@ class EKSJob(Resource):
 
         _node_selector = {}
         if _instance_type:
-            _node_selector["node.kubernetes.io/instance-type"] = _instance_type
+            _instance_type_response = sanitize_node_selector_value(
+                value=_instance_type, parameter="instance_type"
+            )
+            if _instance_type_response.get("success") is False:
+                return _instance_type_response.as_flask()
+            _node_selector["node.kubernetes.io/instance-type"] = (
+                _instance_type_response.get("message")
+            )
 
         try:
             # Validate GPU is a correct number
@@ -594,7 +616,7 @@ class EKSJob(Resource):
             _node_selector["nvidia.com/gpu"] = _gpu
 
         if not re.match(
-            "[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*",
+            "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
             _job_name.lower(),
         ):
             return SocaError.GENERIC_ERROR(
@@ -672,7 +694,7 @@ class EKSJob(Resource):
               minLength: 1
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: "john.doe"
           - name: X-EDH-TOKEN
             in: header
@@ -681,7 +703,7 @@ class EKSJob(Resource):
               type: string
               minLength: 1
               maxLength: 256
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "abc123token456"
         requestBody:
           required: true
@@ -707,14 +729,6 @@ class EKSJob(Resource):
                     pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
                     description: Name of the job to delete
                     example: "simulation-job-001"
-                  namespace:
-                    type: string
-                    minLength: 1
-                    maxLength: 63
-                    pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
-                    default: "default"
-                    description: Kubernetes namespace where the job is located
-                    example: "default"
         responses:
           '200':
             description: Job deleted successfully
@@ -816,11 +830,9 @@ class EKSJob(Resource):
         parser = reqparse.RequestParser()
         parser.add_argument("eks_cluster", type=str, location="form")
         parser.add_argument("job_name", type=str, location="form")
-        parser.add_argument("namespace", type=str, location="form")
         args = parser.parse_args()
         _eks_cluster = args.get("eks_cluster") or ""
         _job_name = args.get("job_name") or ""
-        _namespace = args.get("namespace") or "default"
 
         if not _eks_cluster:
             return SocaError.CLIENT_MISSING_PARAMETER(
@@ -840,6 +852,12 @@ class EKSJob(Resource):
             return SocaError.GENERIC_ERROR(
                 helper=f"EKS cluster {_eks_cluster} is unreachable. Check firewall/security group rules."
             ).as_flask()
+
+        _namespace_response = resolve_namespace(cluster_name=_eks_cluster)
+        if _namespace_response.get("success") is False:
+            return _namespace_response.as_flask()
+        _namespace = _namespace_response.get("message")
+
         logger.info("Checking if job belong to current user")
 
         _get_job_response = _soca_eks_client.read_namespaced_job(

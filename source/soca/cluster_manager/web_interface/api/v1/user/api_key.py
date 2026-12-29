@@ -11,6 +11,8 @@
 #  and limitations under the License.                                                                                #
 ######################################################################################################################
 
+from flask import g, request
+from sqlalchemy import func
 from flask_restful import Resource, reqparse
 from flask_babel import gettext as _
 from models import db, ApiKeys
@@ -22,13 +24,47 @@ import logging
 from utils.error import SocaError
 from utils.http_client import SocaHttpClient
 from utils.response import SocaResponse
+from utils import auth_response_deadline
 import os
 import sys
 
 logger = logging.getLogger("soca_logger")
 
 
+def _shed_api_key_request():
+    """
+    Refuse an API key retrieval without touching the directory.
+
+    Answered when the hold budget is full. It reads no username.
+    """
+    return (
+        {
+            "success": False,
+            "message": _(auth_response_deadline.SHED_MESSAGE),
+        },
+        auth_response_deadline.SHED_STATUS_CODE,
+        auth_response_deadline.shed_retry_after_header().message,
+    )
+
+
+def _is_root_key_request() -> bool:
+    """
+    True when the caller presents the cluster root key.
+
+    retrieve_api_key answers that case before any directory lookup, so there
+    is no bind to time and nothing to hold. Exempting it stops a flood of
+    failed logins from shedding service-to-service calls. A caller holding
+    the root key can read the directory directly, so it gains no oracle here.
+    """
+    return request.headers.get("X-EDH-TOKEN") == config.Config.API_ROOT_KEY
+
+
 class ApiKey(Resource):
+    @auth_response_deadline.constant_time_auth_response(
+        endpoint="/api/user/api_key",
+        shed_response=_shed_api_key_request,
+        exempt_request=_is_root_key_request,
+    )
     @retrieve_api_key
     @feature_flag(flag_name="MY_API_KEY_MANAGEMENT", mode="api")
     def get(self):
@@ -46,7 +82,7 @@ class ApiKey(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: admin
           - name: X-EDH-PASSWORD
             in: header
@@ -54,7 +90,7 @@ class ApiKey(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA password for the specified user
+            description: EDH password for the specified user
             example: mypassword
           - name: user
             in: query
@@ -91,10 +127,11 @@ class ApiKey(Resource):
         parser.add_argument("user", type=str, location="args")
         args = parser.parse_args()
         user = args["user"]
-        logger.debug(f"Retrieving HTTP API Key for user {user}")
-
         if user is None:
             return SocaError.CLIENT_MISSING_PARAMETER(parameter="user").as_flask()
+        _authenticated = g.get("authenticated_user")
+        user = _authenticated if _authenticated and _authenticated != "_root" else user.lower()
+        logger.debug("Retrieving HTTP API Key for user %s", user)
 
         try:
             logger.info("Checking if user has active API key")
@@ -181,7 +218,7 @@ class ApiKey(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: admin
           - name: X-EDH-TOKEN
             in: header
@@ -189,7 +226,7 @@ class ApiKey(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA authentication token
+            description: EDH authentication token
             example: abc123token
         requestBody:
           required: true
@@ -236,8 +273,9 @@ class ApiKey(Resource):
         logger.debug(f"Deleting API Key for {user}")
         try:
             logger.info(f"Checking if user {user} has active API key")
-            check_existing_keys = ApiKeys.query.filter_by(
-                user=user, is_active=True
+            check_existing_keys = ApiKeys.query.filter(
+                func.lower(ApiKeys.user) == user.lower(),
+                ApiKeys.is_active.is_(True),
             ).all()
             if check_existing_keys:
                 logger.debug(f"API Key for {user} detected: {check_existing_keys}")

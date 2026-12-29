@@ -1,0 +1,44 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+{% include "templates/linux/system_packages/os/base_packages/rhel_based_distributions.sh.j2" %}
+
+log_info "Customizing Linux packages installation for Rocky 10"
+packages_generic_command config-manager --set-enabled crb
+
+# Packages not available or with a different name in this distro
+REMOVE_PKGS=(
+  libselinux-python
+  libverto-tevent
+  system-lsb
+  redhat-lsb
+  dejavu-fonts-common
+  python-sssdconfig
+  compat-openldap
+  authselect-compat
+  ec2-hibinit-agent
+  http-parser
+  pcre
+  pcre-devel
+  authselect-compat
+  http-parser
+  pcre
+  pcre-devel
+)
+
+# New packages to add  (specific to this distro)
+ADD_PKGS=(
+  python3-libselinux
+  python3-sss
+  authselect
+  pcre2
+  pcre2-devel
+)
+
+if grep -qE "^exclude=.*kernel" /etc/dnf/dnf.conf /etc/yum.conf 2>/dev/null; then
+    log_warning "Kernel packages are excluded via dnf/yum config. Removing kernel packages from install list to preserve current kernel version"
+    REMOVE_PKGS+=(kernel kernel-devel kernel-headers)
+fi
+
+log_info "Removing packages for Rocky10: ${REMOVE_PKGS[*]}"
+log_info "Adding extra packages for Rocky10: ${ADD_PKGS[*]}"

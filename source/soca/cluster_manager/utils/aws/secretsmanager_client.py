@@ -5,6 +5,7 @@ import logging
 import os
 import json
 import utils.aws.boto3_wrapper as utils_boto3
+from utils.cast import SocaCastEngine
 from utils.error import SocaError
 from utils.response import SocaResponse
 from typing import Optional
@@ -73,6 +74,39 @@ class SocaSecret:
                 helper=f"Unknown error while trying to retrieve secret {self._secret_id}. Trace: {e}",
             )
 
+    def put_secret(self, secret_value) -> SocaResponse:
+        """Write a new SecretString version. Accepts a dict (JSON-encoded when
+        as_json is True) or a raw string (as_json False). Mirrors get_secret so
+        callers never touch the secretsmanager client directly."""
+        _boto = utils_boto3.get_boto(service_name="secretsmanager")
+        if _boto.get("success") is False:
+            return SocaError.AWS_API_ERROR(
+                service_name="secretsmanager",
+                helper=f"Failed to get boto3 client while writing secret {self._secret_id}",
+            )
+        _sm_client = _boto.get("message")
+        try:
+            if self._as_json is True:
+                _cast = SocaCastEngine(data=secret_value).serialize_json(indent=0)
+                if _cast.get("success") is False:
+                    return SocaError.GENERIC_ERROR(
+                        helper=f"Unable to serialize the value for secret {self._secret_id}"
+                    )
+                _payload = _cast.get("message")
+            else:
+                _payload = secret_value
+            _sm_client.put_secret_value(
+                SecretId=self._secret_id, SecretString=_payload
+            )
+            return SocaResponse(
+                success=True, message=f"Secret {self._secret_id} updated"
+            )
+        except Exception as e:
+            return SocaError.AWS_API_ERROR(
+                service_name="secretsmanager",
+                helper=f"Unable to write secret {self._secret_id}. Trace: {e}",
+            )
+
     def get_version_stages(self) -> SocaResponse:
         """
         Return the set of staging labels currently attached to any version of
@@ -108,3 +142,89 @@ class SocaSecret:
                 service_name="secretsmanager",
                 helper=f"Unknown error while describing secret {self._secret_id}. Trace: {e}",
             )
+
+    def describe(self) -> SocaResponse:
+        """The secret's metadata, without reading its value.
+
+        An audit needs KmsKeyId and RotationEnabled; get_secret() would fetch
+        the secret material to learn them.
+        """
+        logger.debug("Describing secret %s", self._secret_id)
+        _boto = utils_boto3.get_boto(service_name="secretsmanager")
+        if _boto.get("success") is False:
+            return SocaError.AWS_API_ERROR(
+                service_name="secretsmanager",
+                helper=f"Failed to get boto3 client while describing secret {self._secret_id}",
+            )
+        _sm_client = _boto.get("message")
+        try:
+            return SocaResponse(
+                success=True,
+                message=_sm_client.describe_secret(SecretId=self._secret_id),
+            )
+        except _sm_client.exceptions.ResourceNotFoundException:
+            return SocaError.AWS_API_ERROR(
+                service_name="secretsmanager",
+                helper=f"ResourceNotFoundException - SecretId {self._secret_id} does not exist",
+            )
+        except Exception as e:
+            return SocaError.AWS_API_ERROR(
+                service_name="secretsmanager",
+                helper=f"Unknown error while describing secret {self._secret_id}. Trace: {e}",
+            )
+
+    def create_or_update_secret(
+        self,
+        secret_value: dict,
+        description: Optional[str] = None,
+        tags: Optional[list] = None,
+    ) -> SocaResponse:
+        """Write the secret, creating it when absent. Returns its ARN."""
+        logger.debug("Writing secret %s", self._secret_id)
+        _boto = utils_boto3.get_boto(service_name="secretsmanager")
+        if _boto.get("success") is False:
+            return SocaError.AWS_API_ERROR(
+                service_name="secretsmanager",
+                helper=f"Failed to get boto3 client while writing secret {self._secret_id}",
+            )
+        _sm_client = _boto.get("message")
+
+        _cast = SocaCastEngine(data=secret_value).serialize_json(indent=0)
+        if _cast.get("success") is False:
+            return SocaError.GENERIC_ERROR(
+                helper=f"Unable to serialize the value for secret {self._secret_id}"
+            )
+        _payload = _cast.get("message")
+
+        try:
+            _params = {"Name": self._secret_id, "SecretString": _payload}
+            if description:
+                _params["Description"] = description
+            if tags:
+                _params["Tags"] = tags
+            return SocaResponse(
+                success=True, message=_sm_client.create_secret(**_params).get("ARN")
+            )
+        except _sm_client.exceptions.ResourceExistsException:
+            pass
+        except Exception as e:
+            return SocaError.AWS_API_ERROR(
+                service_name="secretsmanager",
+                helper=f"Unknown error while creating secret {self._secret_id}. Trace: {e}",
+            )
+
+        try:
+            _arn = _sm_client.put_secret_value(
+                SecretId=self._secret_id, SecretString=_payload
+            ).get("ARN")
+        except Exception as e:
+            return SocaError.AWS_API_ERROR(
+                service_name="secretsmanager",
+                helper=f"Unknown error while updating secret {self._secret_id}. Trace: {e}",
+            )
+        if tags:
+            try:
+                _sm_client.tag_resource(SecretId=self._secret_id, Tags=tags)
+            except Exception as e:
+                logger.warning("Unable to tag secret %s: %s", self._secret_id, e)
+        return SocaResponse(success=True, message=_arn)

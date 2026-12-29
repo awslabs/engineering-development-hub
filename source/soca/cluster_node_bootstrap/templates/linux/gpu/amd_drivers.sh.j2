@@ -33,6 +33,7 @@ function install_amd_gpu_drivers() {
      log_info "Detected OS Version ${OS_VERSION}"
 
      case "${OS_VERSION}" in
+          *"9.6"*) AMD_GPU_VERSION="6.4.4" ;;
           *"9.5"*) AMD_GPU_VERSION="6.2.3" ;;
           *"9.4"*) AMD_GPU_VERSION="6.2.3" ;;
           *"9.3"*) AMD_GPU_VERSION="6.2.3" ;;

@@ -37,6 +37,85 @@ logger = logging.getLogger("soca_logger")
 client_ec2 = utils_boto3.get_boto(service_name="ec2").message
 
 
+def _normalize_group_names(groups: list) -> list:
+    """Bare group names out of memberOf DNs, DOMAIN\\group or plain cn values.
+
+    Project memberships store bare cn values, so both sides of the comparison
+    have to reach the same shape. The original value is kept alongside the
+    normalized one so a membership an admin stored as a DN still matches.
+    """
+    _names = []
+    for _group in groups or []:
+        _cast = SocaCastEngine(data=_group or "").cast_as(expected_type=str)
+        _value = _cast.get("message").strip() if _cast.get("success") is True else ""
+        if not _value:
+            continue
+        _names.append(_value)
+        if "=" in _value:
+            _value = _value.split(",")[0].split("=", 1)[1].strip()
+        elif "\\" in _value:
+            _value = _value.rsplit("\\", 1)[1].strip()
+        if _value:
+            _names.append(_value)
+    return sorted(set(_names))
+
+
+def _posix_group_names(user: str):
+    """POSIX group names for a user, the same source the GET variant reads."""
+    try:
+        _pw_record = pwd.getpwnam(user)
+        _names = []
+        for _gid in os.getgrouplist(user, _pw_record.pw_gid):
+            try:
+                _names.append(grp.getgrgid(_gid).gr_name)
+            except Exception as err:
+                logger.error(
+                    f"Unable to fetch information for {_gid} because of {err}. Ignoring this group"
+                )
+        return SocaResponse(success=True, message=_names)
+    except Exception as err:
+        return SocaError.GENERIC_ERROR(
+            helper=f"POSIX group lookup for {user} failed: {err}"
+        )
+
+
+def _group_rules_exist() -> bool:
+    """Whether any project membership is group-scoped. True on a read failure."""
+    try:
+        return (
+            db.session.query(ProjectMemberships.id)
+            .filter(ProjectMemberships.identity_type == "group")
+            .first()
+            is not None
+        )
+    except Exception as err:
+        logger.warning(f"Unable to read group-scoped project rules: {err}")
+        return True
+
+
+def _resolve_user_groups(user: str, member_of: list):
+    """Group names to evaluate project membership rules against.
+
+    memberOf (AD only, direct groups) is merged with the POSIX groups SSSD
+    resolves, which include nested membership. Unresolvable group membership while
+    group-scoped rules exist is a refusal, never an empty list, because an empty
+    list silently satisfies every group deny rule.
+    """
+    _names = _normalize_group_names(groups=member_of)
+    _posix = _posix_group_names(user=user)
+    if _posix.get("success") is True:
+        _names = sorted(set(_names) | set(_normalize_group_names(groups=_posix.get("message"))))
+    elif not _names:
+        logger.warning(
+            f"Group membership for {user} is not resolvable: {_posix.get('message')}"
+        )
+    if not _names and _group_rules_exist():
+        return SocaError.GENERIC_ERROR(
+            helper=f"Unable to resolve group membership for {user}; group-scoped project rules cannot be evaluated"
+        )
+    return SocaResponse(success=True, message=_names)
+
+
 def _validate_stack_ids(csv_str: str):
     # Stack ids can be:
     # - Empty -> won't check
@@ -128,9 +207,16 @@ def get_authorized_virtual_desktops_software_stacks(
                     SoftwareStacks.is_active.is_(True),
                 )
                 .distinct()
+                .order_by(SoftwareStacks.id)
             ).all()
 
         else:
+            # ORDER BY matters for the same reason it does on the admin list:
+            # without it the rows come back in whatever order the plan yields,
+            # an UPDATE moves a row's physical position, and DISTINCT over a
+            # join makes the output order arbitrary on top of that. The launch
+            # modal renders this list as the Software Stack dropdown, so an
+            # unstable order means a stack moves around between page loads.
             software_stacks_report = (
                 SoftwareStacks.query.join(SoftwareStacks.projects)
                 .filter(
@@ -138,9 +224,13 @@ def get_authorized_virtual_desktops_software_stacks(
                     SoftwareStacks.is_active.is_(True),
                 )
                 .distinct()
+                .order_by(SoftwareStacks.id)
             ).all()
 
-        logger.debug(f"{software_stacks_report=}")
+        # Lazy %-style: software_stacks_report is a list of ORM objects, and an
+        # f-string formats all of them on every call even when DEBUG is off and
+        # the line is thrown away.
+        logger.debug("software_stacks_report=%s", software_stacks_report)
         return [
             stack.as_dict(
                 exclude_columns=excluded_columns,
@@ -216,7 +306,7 @@ class GetUserResourcesPermissions(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: user.name
           - name: X-EDH-TOKEN
             in: header
@@ -224,7 +314,7 @@ class GetUserResourcesPermissions(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA authentication token
+            description: EDH authentication token
             example: abc123token
           - name: virtual_desktops
             in: query
@@ -379,6 +469,11 @@ class GetUserResourcesPermissions(Resource):
                         return SocaError.GENERIC_ERROR(
                             helper="Unable to get group membership for user. See log for more details"
                         ).as_flask()
+                    # Same shape as the POST variant, so the listing and the
+                    # launch-time check compare the same names.
+                    _group_membership = _normalize_group_names(
+                        groups=_group_membership
+                    )
 
         _allowed_resources = {
             "user": _user,
@@ -491,7 +586,7 @@ class GetUserResourcesPermissions(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication (must be admin)
+            description: EDH username for authentication (must be admin)
             example: admin.user
           - name: X-EDH-TOKEN
             in: header
@@ -499,7 +594,7 @@ class GetUserResourcesPermissions(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA authentication token
+            description: EDH authentication token
             example: abc123token
         requestBody:
           required: true
@@ -631,11 +726,13 @@ class GetUserResourcesPermissions(Resource):
                     helper=f"User does not seems to exist."
                 ).as_flask()
             else:
-                _group_membership = []
-                for _group in _get_user_info.message[0][1].get(
-                    "memberOf", []
-                ):  # this only work for AD for now
-                    _group_membership.append(_group)
+                _resolved_groups = _resolve_user_groups(
+                    user=_user,
+                    member_of=_get_user_info.message[0][1].get("memberOf", []),
+                )
+                if _resolved_groups.get("success") is False:
+                    return _resolved_groups.as_flask()
+                _group_membership = _resolved_groups.get("message")
 
         _allowed_resources = {
             "user": _user,

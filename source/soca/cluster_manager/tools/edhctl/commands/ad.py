@@ -5,6 +5,14 @@ from __future__ import annotations
 import click
 import sys
 from commands.common import print_output, is_controller_instance
+from commands.ad_computers import computers
+from commands.ad_otp_join import otp_join
+from commands.ad_users import users
+from commands.ad_verify import verify
+
+# ad_browser registers snapshot on the computers group above.
+import commands.ad_browser  # noqa: F401
+from utils.cast import SocaCastEngine
 from utils.config import SocaConfig
 from utils.subprocess_client import SocaSubprocessClient
 import json
@@ -55,6 +63,12 @@ def ad():
     pass
 
 
+ad.add_command(computers)
+ad.add_command(otp_join)
+ad.add_command(users)
+ad.add_command(verify)
+
+
 @ad.command()
 @click.pass_context
 def export(ctx):
@@ -86,7 +100,15 @@ def export(ctx):
             "existing_active_directory",
         ]:
             # do not modify these variables, they are used by template/linux/user_directory/sync_ad_users_locally.sh
-            _home_location = "/data/home"
+            _home_root = SocaCastEngine(
+                data=SocaConfig(key="/configuration/UserDirectory/unix_home_root")
+                .get_value(default="/data/home", allow_unknown_key=True)
+                .get("message")
+                or "/data/home"
+            ).cast_as(expected_type=str)
+            _home_location = (
+                _home_root.message.rstrip("/") if _home_root.success else ""
+            ) or "/data/home"
             _json_output_file = f"/apps/edh/{_get_cluster_id.get('message')}/shared/active_directory/sync/users_info.json"
 
             logger.info(f"User export will be exported to {_json_output_file}")

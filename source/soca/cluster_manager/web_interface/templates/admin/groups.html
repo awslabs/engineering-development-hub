@@ -13,7 +13,6 @@
 <body id="page-top">
     {% include 'common/horizontal_menu_bar.html' %}
 
-
 <div id="wrapper">
     {% include 'common/vertical_menu_bar.html' %}
     <div id="content-wrapper" class="d-flex flex-column">
@@ -25,16 +24,21 @@
 
                 <div class="col-md-12">
                     <nav>
+                        {% set _tab = active_tab | default("create") %}
                         <nav>
                             <div class="nav nav-tabs" id="nav-tab" role="tablist">
-                                <a class="nav-item nav-link active" id="nav-home-tab" data-bs-target="#nav-add"
-                                   data-bs-toggle="tab" role="tab" aria-controls="nav-home" aria-selected="true">{{ _("Create a group") }}</a>
-                                <a class="nav-item nav-link" id="nav-profile-tab" data-bs-target="#nav-delete"
-                                   data-bs-toggle="tab" role="tab" aria-controls="nav-delete" aria-selected="false">{{ _("Delete a group") }}</a>
-                                <a class="nav-item nav-link" id="nav-contact-tab" data-bs-target="#nav-check"
-                                   data-bs-toggle="tab" role="tab" aria-controls="nav-contact" aria-selected="false">{{ _("Check group membership") }}</a>
-                                <a class="nav-item nav-link" id="nav-contact-tab" data-bs-target="#nav-update"
-                                   data-bs-toggle="tab" role="tab" aria-controls="nav-contact" aria-selected="false">{{ _("Change group membership") }}</a>
+                                <a class="nav-item nav-link {% if _tab == 'create' %}active{% endif %}" id="nav-create-tab"
+                                   data-bs-toggle="tab" href="#nav-create" role="tab" aria-controls="nav-create"
+                                   aria-selected="{{ 'true' if _tab == 'create' else 'false' }}">{{ _("Create a group") }}</a>
+                                <a class="nav-item nav-link" id="nav-delete-tab"
+                                   data-bs-toggle="tab" href="#nav-delete" role="tab" aria-controls="nav-delete"
+                                   aria-selected="false">{{ _("Delete a group") }}</a>
+                                <a class="nav-item nav-link {% if _tab == 'check' %}active{% endif %}" id="nav-check-tab"
+                                   data-bs-toggle="tab" href="#nav-check" role="tab" aria-controls="nav-check"
+                                   aria-selected="{{ 'true' if _tab == 'check' else 'false' }}">{{ _("Check group membership") }}</a>
+                                <a class="nav-item nav-link" id="nav-update-tab"
+                                   data-bs-toggle="tab" href="#nav-update" role="tab" aria-controls="nav-update"
+                                   aria-selected="false">{{ _("Change group membership") }}</a>
                             </div>
                         </nav>
                         {% if directory_read_only %}
@@ -45,8 +49,8 @@
                             </div>
                         {% endif %}
                         <div class="tab-content" id="nav-tabContent">
-                            <div class="tab-pane fade show active" id="nav-add" role="tabpanel"
-                                 aria-labelledby="nav-home-tab">
+                            <div class="tab-pane fade {% if _tab == 'create' %}show active{% endif %}" id="nav-create"
+                                 role="tabpanel" aria-labelledby="nav-create-tab">
                                 <br>
                                 <div class="card shadow mb-4">
                                     <div class="card-body">
@@ -54,14 +58,17 @@
 
                                         <form action="/admin/create_group" method="post">
                                             <div class="form-group">
+                                                <label class="form-label" for="group_name">{{ _("Group name") }}</label>
                                                 <input id="group_name" placeholder="{{ _("Group name") }}" class="form-control"
                                                        type="text" required name="group_name">
                                             </div>
-                                            {{ _("Members:") }} <br>
-                                            <input type="text" id="members" class="form-control soca-tagsearch" name="members"
-                                                   data-ub-tag-variant="primary"
-                                                   data-endpoint="/api/ldap/users"
-                                                   placeholder="{{ _('Type 2+ characters to search and add users (optional)') }}">
+                                            <div class="form-group">
+                                                <label class="form-label" for="members">{{ _("Members") }}</label>
+                                                <input type="text" id="members" class="form-control soca-tagsearch" name="members"
+                                                       data-ub-tag-variant="primary"
+                                                       data-endpoint="/api/ldap/users"
+                                                       placeholder="{{ _('Type 2+ characters to search and add users (optional)') }}">
+                                            </div>
                                             <br>
                                             <div>
                                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -74,7 +81,7 @@
                             </div>
 
                             <div class="tab-pane fade" id="nav-delete" role="tabpanel"
-                                 aria-labelledby="nav-profile-tab">
+                                 aria-labelledby="nav-delete-tab">
                                 <br>
                                 <div class="card shadow mb-4">
                                     <div class="card-body">
@@ -110,7 +117,8 @@
                                 </div>
                             </div>
 
-                            <div class="tab-pane fade" id="nav-check" role="tabpanel" aria-labelledby="nav-contact-tab">
+                            <div class="tab-pane fade {% if _tab == 'check' %}show active{% endif %}" id="nav-check"
+                                 role="tabpanel" aria-labelledby="nav-check-tab">
                                 <br>
                                 <div class="card shadow mb-4">
                                     <div class="card-body">
@@ -121,8 +129,10 @@
                                                        data-endpoint="/api/ldap/groups" data-results="chk_group_results"
                                                        data-sink="chk_group_hidden" data-value-field="group"
                                                        data-label-field="group" data-require="true"
+                                                       value="{{ checked_group | default('', true) }}"
                                                        placeholder="{{ _('Type 2+ characters to search groups') }}">
-                                                <input type="hidden" id="chk_group_hidden" name="group">
+                                                <input type="hidden" id="chk_group_hidden" name="group"
+                                                       value="{{ checked_group | default('', true) }}">
                                                 <div id="chk_group_results" class="list-group soca-th-results"></div>
                                             </div>
                                             <div>
@@ -134,8 +144,68 @@
                                     </div>
                                 </div>
 
+                                {% if checked_group %}
+                                    <div class="card shadow mb-4">
+                                        <div class="card-header d-flex justify-content-between align-items-center">
+                                            <div>
+                                                <strong>{{ checked_group }}</strong>
+                                                <span class="badge bg-secondary ms-2">{{ group_members | length }}</span>
+                                                {% if checked_group_dn %}
+                                                    <br><small class="text-muted"><code>{{ checked_group_dn }}</code></small>
+                                                {% endif %}
+                                            </div>
+                                        </div>
+                                        <div class="card-body">
+                                            {% if not group_members %}
+                                                <p class="text-muted mb-0">{{ _("This group has no members.") }}</p>
+                                            {% else %}
+                                                <div class="table-responsive">
+                                                    <table class="table table-sm table-hover align-middle mb-0">
+                                                        <thead class="table-light">
+                                                            <tr>
+                                                                <th scope="col">{{ _("User") }}</th>
+                                                                <th scope="col">{{ _("Name") }}</th>
+                                                                <th scope="col" class="text-end">{{ _("Action") }}</th>
+                                                            </tr>
+                                                        </thead>
+                                                        <tbody>
+                                                        {% for member in group_members %}
+                                                            <tr>
+                                                                <td><code>{{ member.username }}</code></td>
+                                                                <td>
+                                                                    {{ member.display_name }}
+                                                                    {% if not member.resolved %}
+                                                                        <span class="badge bg-warning text-dark ms-1"
+                                                                              title="{{ _('Not resolved to a user account') }}">{{ _("unresolved") }}</span>
+                                                                    {% endif %}
+                                                                </td>
+                                                                <td class="text-end">
+                                                                    {% if member.resolved %}
+                                                                        <form action="/admin/manage_group" method="post" class="d-inline"
+                                                                              data-confirm="{{ _('Remove %(user)s from %(group)s?', user=member.username, group=checked_group) }}">
+                                                                            <input type="hidden" name="group" value="{{ checked_group }}">
+                                                                            <input type="hidden" name="user" value="{{ member.username }}">
+                                                                            <input type="hidden" name="action" value="remove">
+                                                                            <input type="hidden" name="return_to" value="check">
+                                                                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                                                            <button type="submit" class="btn btn-sm btn-outline-danger"
+                                                                                    {% if directory_read_only %}disabled{% endif %}>{{ _("Remove") }}
+                                                                            </button>
+                                                                        </form>
+                                                                    {% endif %}
+                                                                </td>
+                                                            </tr>
+                                                        {% endfor %}
+                                                        </tbody>
+                                                    </table>
+                                                </div>
+                                            {% endif %}
+                                        </div>
+                                    </div>
+                                {% endif %}
                             </div>
-                            <div class="tab-pane fade" id="nav-update" role="tabpanel" aria-labelledby="nav-home-tab">
+
+                            <div class="tab-pane fade" id="nav-update" role="tabpanel" aria-labelledby="nav-update-tab">
                                 <br>
                                 <div class="row">
                                     <div class="col-md-6">
@@ -165,8 +235,8 @@
                                                     </div>
                                                     <div class="form-group form-check">
                                                         <input type="checkbox" class="form-check-input"
-                                                               name="admin_verif" id="admin_reset_verif" required>
-                                                        <label class="form-check-label" for="admin_verif">{{ _("I am sure I want to") }} <strong>{{ _("ADD") }}</strong> {{ _("this user to the group") }}</label>
+                                                               name="group_add_verif" id="group_add_verif" required>
+                                                        <label class="form-check-label" for="group_add_verif">{{ _("I am sure I want to") }} <strong>{{ _("ADD") }}</strong> {{ _("this user to the group") }}</label>
                                                     </div>
                                                     <div>
                                                         <input type="hidden" name="action" value="add">
@@ -208,8 +278,8 @@
 
                                                     <div class="form-group form-check">
                                                         <input type="checkbox" class="form-check-input"
-                                                               name="sudo_revoke_verif" id="sudo_revoke_verif" required>
-                                                        <label class="form-check-label" for="sudo_revoke_verif">{{ _("I am sure I want to") }} <strong>{{ _("REMOVE") }}</strong> {{ _("this user from the group") }}</label>
+                                                               name="group_remove_verif" id="group_remove_verif" required>
+                                                        <label class="form-check-label" for="group_remove_verif">{{ _("I am sure I want to") }} <strong>{{ _("REMOVE") }}</strong> {{ _("this user from the group") }}</label>
                                                     </div>
                                                     <div>
                                                         <input type="hidden" name="action" value="remove">
@@ -224,20 +294,39 @@
                                         </div>
                                     </div>
                                 </div>
-
                             </div>
                         </div>
+
+                        <script src="/static/js/soca_typeahead.js"></script>
+                        <script src="/static/js/edh_confirm_submit.js"></script>
+                        <script>
+                            document.addEventListener("DOMContentLoaded", function () {
+                                var _hash = window.location.hash;
+                                if (_hash && /^#nav-[\w-]+$/.test(_hash)) {
+                                    var _link = document.querySelector('#nav-tab [href="' + _hash + '"]');
+                                    if (_link) {
+                                        bootstrap.Tab.getOrCreateInstance(_link).show();
+                                    }
+                                }
+                                document.querySelectorAll('#nav-tab [data-bs-toggle="tab"]').forEach(function (_tab) {
+                                    _tab.addEventListener("shown.bs.tab", function () {
+                                        history.replaceState(null, "", _tab.getAttribute("href"));
+                                    });
+                                });
+                            });
+                        </script>
 
                         <a class="scroll-to-top rounded" href="#page-top">
                             <i class="fas fa-angle-up"></i>
                         </a>
-
-
-                        {% include 'common/footer.html' %}
-                        <script src="/static/js/soca_typeahead.js"></script>
-
                     </nav>
                 </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% include 'common/footer.html' %}
+
 </body>
 
 </html>

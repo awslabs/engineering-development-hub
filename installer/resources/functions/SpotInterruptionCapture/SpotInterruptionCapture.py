@@ -46,6 +46,15 @@ DB_ENDPOINT = os.environ["DB_ENDPOINT"]
 DB_PORT = int(os.environ.get("DB_PORT", "5432"))
 DB_NAME = os.environ.get("DB_NAME", "edh")
 
+# Mirrors the web tier, which this Lambda cannot import: the SAVED_DESKTOPS
+# flag's code default and overlay key in web_interface/feature_flags.py, and
+# the bool literals SocaCastEngine accepts. A test fails if any of the three
+# diverges.
+SAVED_DESKTOPS_DEFAULT_ENABLED = True
+SAVED_DESKTOPS_OVERLAY_KEY = "/configuration/FeatureFlags/SAVED_DESKTOPS/Enabled"
+FALSE_VALUES = ("false", "no", "off", "disabled")
+TRUE_VALUES = ("true", "yes", "on", "enabled")
+
 
 def _get_db_conn():
     sm = boto3.client("secretsmanager", region_name=REGION)
@@ -68,16 +77,23 @@ def _instance_info(ec2, instance_id: str) -> tuple[dict[str, str], str]:
 
 
 def _saved_desktops_enabled() -> bool:
-    # Runtime gate: the Lambda + EventBridge rule are always deployed, but capture
-    # only fires when AllowSavedDesktops is on. Defaults False (ships dark).
+    # The web tier's gate, read the same way: the SAVED_DESKTOPS code default
+    # with its SSM overlay on top. An absent key, an unparseable value or a read
+    # error keeps the default, so no desktop is reclaimed uncaptured because a
+    # read failed.
     try:
         _ssm = boto3.client("ssm", region_name=REGION)
-        _v = _ssm.get_parameter(
-            Name=f"/edh/{CLUSTER_ID}/configuration/FeatureFlags/VirtualDesktops/AllowSavedDesktops"
+        _raw = _ssm.get_parameter(
+            Name=f"/edh/{CLUSTER_ID}{SAVED_DESKTOPS_OVERLAY_KEY}"
         )["Parameter"]["Value"]
-        return str(_v).strip().lower() == "true"
     except Exception:
+        return SAVED_DESKTOPS_DEFAULT_ENABLED
+    _value = str(_raw).strip().lower()
+    if _value in FALSE_VALUES:
         return False
+    if _value in TRUE_VALUES:
+        return True
+    return SAVED_DESKTOPS_DEFAULT_ENABLED
 
 
 def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
@@ -99,7 +115,6 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
 
     session_uuid = tags.get("edh:DCVSessionUUID")
     session_owner = tags.get("edh:JobOwner")
-    ad_name = tags.get("edh:ADComputerName", "")
     base_os = tags.get("edh:DCVSystem", "")
 
     if not session_uuid:
@@ -185,18 +200,25 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         pass
 
     # --- DB writes (serial, need image_id) ---
+    #
+    # session_name comes from the session row, NOT from the edh:JobName tag:
+    # the tag holds session_uuid[:8], while the row holds the title a rename
+    # updates. The warm resume path has always read the row
+    # (web_interface/utils/resume_orchestration.py); this now agrees with it.
     software_stack_id = None
+    session_name = ""
     try:
         cur.execute(
-            "SELECT software_stack_id FROM virtual_desktop_sessions "
+            "SELECT software_stack_id, session_name FROM virtual_desktop_sessions "
             "WHERE session_uuid=%s ORDER BY created_on DESC LIMIT 1",
             (session_uuid,),
         )
         _sid_row = cur.fetchone()
         if _sid_row:
             software_stack_id = _sid_row[0]
+            session_name = _sid_row[1] or ""
     except Exception as err:
-        logger.warning(f"software_stack_id lookup failed: {err}")
+        logger.warning(f"session row lookup failed: {err}")
 
     _duplicate = False
     try:
@@ -209,7 +231,7 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                ON CONFLICT (origin_session_uuid)
                WHERE state != 'consumed' AND is_active = true
                DO NOTHING""",
-            (image_id, session_uuid, tags.get("edh:JobName", "spot-captured"),
+            (image_id, session_uuid, session_name or "spot-captured",
              "windows" if "windows" in base_os.lower() else "linux", base_os,
              instance_type, root_bytes, "",
              session_owner or "", session_owner or "",

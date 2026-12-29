@@ -10,7 +10,7 @@
 {% if page in ['admin_virtual_desktop_list_all', 'containers_list_images', 'admin_projects_per_user', 'admin_pcs_detail', 'admin_pcs'] %}
     <script src="{{ url_for('static', filename='vendor/datatables-bs/datatables.min.js') }}"></script>
 
-{% elif page in ["admin_profiles", "admin_projects", "admin_target_node_profiles"] %}
+{% elif page in ["admin_profiles", "admin_projects", "admin_target_node_profiles", "admin_groups"] %}
     <script src="{{ url_for('static', filename='vendor/use-bootstrap-tag/use-bootstrap-tag.js') }}"></script>
 {% endif %}
 

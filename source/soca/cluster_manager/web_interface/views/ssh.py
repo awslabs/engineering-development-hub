@@ -80,7 +80,7 @@ def get_key():
 
     _key_fd = None
     for _key in _ssh_keys:
-        _key_path = f"/data/home/{user}/.ssh/{_key}"
+        _key_path = f"{config.Config.USER_HOME}/{user}/.ssh/{_key}"
         try:
             # Atomic open; O_NOFOLLOW rejects a symlink at open() time, O_NONBLOCK avoids a FIFO block (uwsgi runs as root).
             _fd = os.open(_key_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -98,7 +98,7 @@ def get_key():
 
     if _key_fd is None:
         return SocaError.GENERIC_ERROR(
-            helper=f"Unable to locate any user private key {','.join(_ssh_keys)} in /data/home/{user}/.ssh/, please try again"
+            helper=f"Unable to locate any user private key {','.join(_ssh_keys)} in {config.Config.USER_HOME}/{user}/.ssh/, please try again"
         ).as_flask()
 
     logger.debug(f"Downloading pem file for {user}")

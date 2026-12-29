@@ -68,19 +68,24 @@ if (-not $done) {
 
 {% else %}
     Log-Info -Message "Using OpenLDAP. Creating a local EDH user"
-    # Change password for the Administrator account to match the password generated for this session
-    $password = ConvertTo-SecureString -String "{{ context.get('/dcv/LocalAdminPassword') }}" -AsPlainText -Force
-    $userAccount = Get-LocalUser -Name "Administrator"
-    $userAccount | Set-LocalUser -Password $password
-
-    # Create a new local user for the current EDH User
     $EDHUser = "$env:EDH_DCV_SESSION_OWNER"
-    if (Get-LocalUser $EDHUser) {
-        Log-Info -Message "Local user already exist. Resetting password"
-        Set-LocalUser $EDHUser -Password $password
+    # From the UserData environment, never this file, which is S3-shared.
+    if ([string]::IsNullOrEmpty($env:EDH_DCV_LOCAL_ADMIN_PASSWORD)) {
+        Log-Info -Message "No local admin password delivered for this instance; skipping local account setup"
     }
     else {
-        New-LocalUser $EDHUser -Password $password -PasswordNeverExpires -AccountNeverExpires
+        $password = ConvertTo-SecureString -String $env:EDH_DCV_LOCAL_ADMIN_PASSWORD -AsPlainText -Force
+        $userAccount = Get-LocalUser -Name "Administrator"
+        $userAccount | Set-LocalUser -Password $password
+
+        # Create a new local user for the current EDH User
+        if (Get-LocalUser $EDHUser) {
+            Log-Info -Message "Local user already exist. Resetting password"
+            Set-LocalUser $EDHUser -Password $password
+        }
+        else {
+            New-LocalUser $EDHUser -Password $password -PasswordNeverExpires -AccountNeverExpires
+        }
     }
 
 {% endif %}
@@ -170,6 +175,30 @@ catch {
 }
 finally {
 
+# Seed the logon screen pre-fill BEFORE the reboot below, not only in
+# 03_setup_post_reboot. LogonUI reads LastLoggedOnUser / LastLoggedOnSAMUser
+# once, when it paints the tile list at boot, and never re-reads them. Seeding
+# only after the reboot therefore loses the race on every launch: measured on a
+# Windows 11 Enterprise desktop, the final boot was 19:22:00 and 03 wrote the
+# values at 19:22:51, so the screen had already painted "Other User" and the
+# owner had to press Ctrl+Alt+Del to force a repaint before their name
+# appeared. Writing it here means the values are present in the registry when
+# the post-reboot boot paints the screen for the first time.
+#
+# Restricted to the AD providers on purpose. Only the AD branch of
+# auto_user_logon.ps.j2 is a pure display-hint seed; its openldap branch writes
+# AutoAdminLogon=1 and a DefaultPassword when /dcv/WindowsAutoLogon is true,
+# which here would arm auto-logon before the reboot below and sign
+# the user in while 03_setup_post_reboot is still converging identity. The
+# openldap path keeps its single post-reboot include and is unchanged.
+#
+# The include in 03_setup_post_reboot stays as the backstop for the
+# no-reboot-required path. These are idempotent -Force registry writes, so
+# running in both stages is safe.
+{% if context.get('/configuration/UserDirectory/provider') in ("aws_ds_managed_activedirectory", "existing_active_directory") %}
+{% include "templates/windows/auto_user_logon.ps.j2" %}
+{% endif %}
+
 Log-Info -Message "Reboot required?: $requireReboot"
 
 if ($requireReboot)
@@ -177,17 +206,21 @@ if ($requireReboot)
     Log-Info -Message "Reboot required, creating Scheduler tasks"
     $taskName = $env:EDHBootstrapPostRebootTaskName
     $scriptPath = "${EDHBootstrapAssetsFolder}\03_setup_post_reboot.ps1"
-    $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-ExecutionPolicy Bypass -File $scriptPath  *> ${EDHBootstrapAssetsFolder}\03_setup_post_reboot.ps1.log"
+    $logPath = "${EDHBootstrapAssetsFolder}\03_setup_post_reboot.ps1.log"
+    # Task Scheduler runs no shell, so the redirection has to be inside -Command.
+    $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NonInteractive -NoProfile -ExecutionPolicy Bypass -Command `"& '$scriptPath' *>> '$logPath'`""
     $trigger = New-ScheduledTaskTrigger -AtStartup
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable
-    Register-ScheduledTask -Action $action -Trigger $trigger -Settings $settings -TaskName $taskName -Description "EDH Final Setup post-reboot"
+    # An Administrator/Interactive principal never fires on AtStartup.
+    $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    Register-ScheduledTask -Action $action -Trigger $trigger -Settings $settings -Principal $principal -TaskName $taskName -Description "EDH Final Setup post-reboot" -Force
+    New-Item -Path "${EDHBootstrapAssetsFolder}\post_reboot_pending.flag" -ItemType File -Force | Out-Null
     Log-Info "ScheduledTask configured, boostrap will continue after the reboot"
 
-    Log-Info -Message "Restart Computer to validate all Windows changes. Use -Force to force reboot even if users are logged in (in case of custom AMI)"
-    Restart-Computer -Force
+    Invoke-EdhReboot -Reason "applying Windows changes staged by 02_setup"
 } else {
     Log-Info -Message "No reboot needed, continuing bootstrap sequence"
-    & "${EDHBootstrapAssetsFolder}\03_setup_post_reboot.ps1" *> "${EDHBootstrapAssetsFolder}\03_setup_post_reboot.ps1.log"
+    & "${EDHBootstrapAssetsFolder}\03_setup_post_reboot.ps1" *>> "${EDHBootstrapAssetsFolder}\03_setup_post_reboot.ps1.log"
 
 }
 

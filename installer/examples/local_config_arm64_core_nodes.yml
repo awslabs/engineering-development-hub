@@ -1,0 +1,71 @@
+---
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# EDH core nodes on Graviton -- EXAMPLE OVERLAY
+#
+# Not loaded from this directory: the local_config_*.yml glob is not recursive.
+# Copy it into installer/, no rename needed:
+#
+#     cp examples/local_config_arm64_core_nodes.yml .
+#
+# Or pass it in place with --config. See examples/README.md.
+#
+# Each list is a preference order probed against the destination region, and the
+# first type that is available and has an AMI for the cluster base OS wins. The
+# x86 entries at the end keep the install from refusing where Graviton is absent;
+# delete them to make the install stop instead of returning x86.
+#
+# Compute nodes and queue defaults are not changed here.
+#
+# Requires an arm64 AMI for the cluster base OS in the install region. See
+# installer/region_map.d.
+
+Config:
+  # ===================================================================
+  # Controller -- not burstable
+  # ===================================================================
+  #
+  # Sustained load from the web tier and the scheduler. 8 GiB.
+  controller:
+    instance_type:
+      - "m9g.large"
+      - "m8g.large"
+      - "m8i-flex.large"
+
+  # ===================================================================
+  # Login node -- burstable
+  # ===================================================================
+  #
+  # Interactive and mostly idle. Each replacement bootstraps source builds of
+  # CPython and OpenPBS, which bills surplus credits above the burst baseline.
+  # t9g is not in every availability zone yet; t8i covers where it is absent.
+  login_node:
+    instance_type:
+      - "t9g.medium"
+      - "t8i.medium"
+      - "m8i-flex.large"
+
+  # ===================================================================
+  # DCV gateway -- not burstable
+  # ===================================================================
+  #
+  # Sized on sustained network, not memory. Watch pps_allowance_exceeded and
+  # conntrack_allowance_exceeded in ethtool -S on the gateway interface.
+  dcv:
+    gateway:
+      instance_type:
+        - "c9g.large"
+        - "c8g.large"
+        - "m8i-flex.large"
+
+    # =================================================================
+    # DCV broker -- not burstable
+    # =================================================================
+    #
+    # On the path of every session connect.
+    broker:
+      instance_type:
+        - "c9g.large"
+        - "c8g.large"
+        - "m8i-flex.large"

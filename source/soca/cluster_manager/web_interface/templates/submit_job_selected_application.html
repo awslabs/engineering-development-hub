@@ -37,7 +37,7 @@
                                         {# Job script / interpreter are re-loaded server side from this workflow id (views/submit_job.py send_job) #}
                                         <input type="hidden" name="app" value="{{ app_id }}">
                                         <input type="hidden" name="input_file_path"
-                                               value="{{ input_file_path | safe }}">
+                                               value="{{ input_file_path }}">
                                         <button type="submit" class="btn btn-success"><i class="fas fa-play"></i> {{ _("Submit job") }}
                                         </button>
                                     </form>
@@ -64,7 +64,6 @@
                                                 </h3>
                                                 {{ _("Note: If not specified, EDH uses the following default parameters:") }}
                                                 <ul>
-                                                    <li><strong>{{ _("instance_type") }}</strong>: c5.large</li>
                                                     <li><strong>{{ _("scratch_size") }}</strong>: 0 GB</li>
                                                     <li><strong>{{ _("root_size") }}</strong>: 10 GB</li>
                                                     <li><strong>{{ _("fsx_capacity") }}</strong>: 0 GB</li>
@@ -122,26 +121,53 @@
         let formBuilder = $('.form-build').formRender({
             dataType: 'json',
             templates: Object.assign({}, EDHFilePicker.templates, EDHFormSteps.templates),
-            formData: {{ profile_form | safe }}
+            formData: {{ profile_form | tojson }}
         })
         // "Show only if" conditions (static/js/edh_workflow_form_conditions.js)
-        EDHFormConditions.apply(document.querySelector('.form-build'), {{ profile_form | safe }});
+        EDHFormConditions.apply(document.querySelector('.form-build'), {{ profile_form | tojson }});
         // Multi-step form when the workflow contains Step components (static/js/edh_workflow_form_steps.js).
         // Must run after the conditions so steps hidden by "Show only if" are skipped.
         EDHFormSteps.apply(document.querySelector('.form-build'));
 
         // populate input file path by default if they exist
-        $("#input_file").val('{{ input_path }}');
-        $("#job_name").val('{{ input_name }}');
+        $("#input_file").val({{ input_path | tojson }});
+        $("#job_name").val({{ input_name | tojson }});
 
         {% if profile_interpreter  in all_schedulers_identifiers %}
+            // The renderer only gives a field id="<name>" when it is a select. A
+            // radio-group or checkbox-group ids its inputs "<name>-0", "<name>-1",
+            // and an autocomplete puts the value in a hidden sibling. Read by name.
+            function fieldValue(name) {
+                const scope = $("#job-submit-form");
+                const byName = scope.find('[name="' + name + '"], [name="' + name + '[]"]');
+                const picked = byName.filter('[type="radio"], [type="checkbox"]');
+                if (picked.length) {
+                    return picked.filter(":checked").val() || "";
+                }
+                if (byName.length) {
+                    return byName.val() || "";
+                }
+                return $("#" + name).val() || "";
+            }
+
+            // Every amount renders with three decimals.
+            function money(value) {
+                const n = Number(value);
+                return isFinite(n) ? n.toFixed(3) : value;
+            }
+
             $("form").change(function () {
-                const instance_type = $("#instance_type").val() || "c7i.large";
-                const scratch_size = $("#scratch_size").val() || 0;
-                const root_size = $("#root_size").val() || 0;
-                const fsx_capacity = $("#fsx_capacity").val() || 0;
-                const walltime = $("#wall_time").val() || "01:00:00";
-                const vcpus = $("#vcpus").val() || 1;
+                const instance_type = fieldValue("instance_type");
+                const scratch_size = fieldValue("scratch_size") || 0;
+                const root_size = fieldValue("root_size") || 0;
+                const fsx_capacity = fieldValue("fsx_capacity") || 0;
+                const walltime = fieldValue("wall_time") || "01:00:00";
+                const vcpus = fieldValue("vcpus") || 1;
+
+                if (!instance_type) {
+                    $("#cost_result").html('<div class="alert alert-primary"><h3>' + i18n.cost_pick_instance + '</h3></div>');
+                    return;
+                }
 
                 $("#cost_result").html('<div><i class="fas fa-spinner fa-5x"></i></div><h3><br> ' + i18n.cost_please_wait + ' </h3>'),
 
@@ -159,27 +185,27 @@
                         const cost_fsx = cost_data.fsx_storage
                         const cost_compute_ondemand = cost_data.compute.estimated_on_demand_cost
 
-                        const cost_response = '<h4>' + i18n.cost_estimated + ' $' + cost_data.estimated_total_cost + ' <small>($' + cost_data.estimated_hourly_cost + ' / ' + i18n.cost_hour + ')</small></h4> \
+                        const cost_response = '<h4>' + i18n.cost_estimated + ' $' + money(cost_data.estimated_total_cost) + ' <small>($' + money(cost_data.estimated_hourly_cost) + ' / ' + i18n.cost_hour + ')</small></h4> \
                           ' + i18n.cost_estimate_based + ' ' + cost_data.compute.walltime + ' ' + i18n.cost_hours_ht + ' \
                          <hr> \
                          <div class="progress" style="height:30px"> \
-                         <div class="progress-bar bg-primary" role="progressbar" style="width: ' + cost_data.compute_pct + '%;height:30px" aria-valuenow="' + cost_data.compute_pct + '" aria-valuemin="0" aria-valuemax="100"> ' + i18n.cost_compute + ' ($' + cost_data.compute.estimated_on_demand_cost + ') </div> \
-                         <div class="progress-bar bg-success" role="progressbar" style="width: ' + cost_data.storage_pct + '%;height:30px" aria-valuenow="' + cost_data.storage_pct + '" aria-valuemin="0" aria-valuemax="100"> ' + i18n.cost_storage + ' ($' + cost_data.estimated_storage_cost + ') </div> \
+                         <div class="progress-bar bg-primary" role="progressbar" style="width: ' + cost_data.compute_pct + '%;height:30px" aria-valuenow="' + cost_data.compute_pct + '" aria-valuemin="0" aria-valuemax="100"> ' + i18n.cost_compute + ' ($' + money(cost_data.compute.estimated_on_demand_cost) + ') </div> \
+                         <div class="progress-bar bg-success" role="progressbar" style="width: ' + cost_data.storage_pct + '%;height:30px" aria-valuenow="' + cost_data.storage_pct + '" aria-valuemin="0" aria-valuemax="100"> ' + i18n.cost_storage + ' ($' + money(cost_data.estimated_storage_cost) + ') </div> \
                          </div><br><h5>' + i18n.cost_compute + '</h5> \
                          <ul style="list-style: none;"> \
                              <li><strong>' + i18n.cost_nodes_count + '</strong> ' + cost_data.compute.nodes + ' </li>\
                              <li><strong>' + i18n.cost_instance_type + '</strong> ' + cost_data.compute.instance_type + ' </li> \
                              <li><strong>' + i18n.cost_requested_vcpus + '</strong> ' + cost_data.compute.vcpus + ' </li> \
-                             <li><strong>' + i18n.cost_estimated_ondemand + '</strong> $' + cost_data.compute.estimated_on_demand_cost + ' </li> \
+                             <li><strong>' + i18n.cost_estimated_ondemand + '</strong> $' + money(cost_data.compute.estimated_on_demand_cost) + ' </li> \
                           </ul> \
                          <div class="alert alert-warning"> <strong>' + i18n.cost_save_ri + ' <a href="https://aws.amazon.com/ec2/pricing/reserved-instances/" target="_blank" rel="noopener,noreferrer"> ' + i18n.cost_purchasing_ri + '</a></strong> <br> \
-                         <strong>' + i18n.cost_estimated_ri + '</strong> $' + cost_data.compute.estimated_reserved_cost + (cost_data.compute.reserved_price_is_fallback ? ' <br><em>RI pricing unavailable for ' + cost_data.compute.instance_type + ' - using on-demand rate.</em>' : '') + ' <br>  </div>\
+                         <strong>' + i18n.cost_estimated_ri + '</strong> $' + money(cost_data.compute.estimated_reserved_cost) + (cost_data.compute.reserved_price_is_fallback ? ' <br><em>RI pricing unavailable for ' + cost_data.compute.instance_type + ' - using on-demand rate.</em>' : '') + ' <br>  </div>\
                           <hr><h5>' + i18n.cost_storage + '</h5> \
                           <ul style="list-style: none;"> \
-                         <li><strong>' + i18n.cost_root_partition + '</strong> $' + cost_data.root_size + ' </li>\
-                         <li><strong>' + i18n.cost_scratch_partition + '</strong> ' + scratch_size + ' GB for $' + cost_data.scratch_size + ' </li>\
-                         <li><strong>' + i18n.cost_fsx_lustre + '</strong> ' + fsx_capacity + ' GB for $' + cost_data.fsx_capacity + ' </li> \
-                         <li><strong>' + i18n.cost_estimated_storage + '</strong> $' + cost_data.estimated_storage_cost + ' </li></ul> \
+                         <li><strong>' + i18n.cost_root_partition + '</strong> $' + money(cost_data.root_size) + ' </li>\
+                         <li><strong>' + i18n.cost_scratch_partition + '</strong> ' + scratch_size + ' GB for $' + money(cost_data.scratch_size) + ' </li>\
+                         <li><strong>' + i18n.cost_fsx_lustre + '</strong> ' + fsx_capacity + ' GB for $' + money(cost_data.fsx_capacity) + ' </li> \
+                         <li><strong>' + i18n.cost_estimated_storage + '</strong> $' + money(cost_data.estimated_storage_cost) + ' </li></ul> \
                          <hr> \
                           <div class="alert alert-warning"> <strong> ' + i18n.cost_important_vcpu + '</strong></div>'
 

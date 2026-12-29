@@ -8,6 +8,7 @@ import utils.aws.boto3_wrapper as utils_boto3
 from utils.config import SocaConfig
 from utils.cast import SocaCastEngine
 from utils.aws.cloudformation_client import SocaCfnClient
+from utils.datamodels.constants import EC2_HIBERNATED_STATE_REASON
 from utils.http_client import SocaHttpClient
 from utils.response import SocaResponse
 from utils.error import SocaError
@@ -108,11 +109,11 @@ def process_chunk(
         _get_soca_parameters = SocaConfig(key="/").get_value(return_as=dict)
         if _get_soca_parameters.get("success") is False:
             logger.critical(
-                f"Unable to retrieve SOCA Parameters: {_get_soca_parameters.get('message')}"
+                f"Unable to retrieve EDH Parameters: {_get_soca_parameters.get('message')}"
             )
             return SocaResponse(
                 success=False,
-                message=f"Unable to retrieve SOCA Parameters: {_get_soca_parameters.get('message')}",
+                message=f"Unable to retrieve EDH Parameters: {_get_soca_parameters.get('message')}",
             )
         else:
             _soca_parameters = _get_soca_parameters.get("message")
@@ -122,6 +123,24 @@ def process_chunk(
             "(high-scale mode) no broker session registration yet ..."
         )
         _is_high_scale_mode = is_high_scale_enabled()
+        # Reboot recovery runs FIRST, before the filter below reads
+        # session_state: a desktop rebooted from inside the guest keeps saying
+        # 'running' with no broker session, and resetting it here puts it in
+        # that same filter on THIS cycle rather than the next one.
+        if _is_high_scale_mode:
+            try:
+                _recovered = recover_rebooted_sessions(
+                    sessions=list(sessions),
+                    instance_ids_by_state=instance_ids_by_state,
+                    db_scoped_session=_db_scoped_session,
+                )
+                if _recovered:
+                    logger.warning(
+                        f"reboot recovery: reset {_recovered} desktop(s) to "
+                        f"'pending' for broker re-registration"
+                    )
+            except Exception as _rr_err:
+                logger.warning(f"reboot recovery sweep failed (non-fatal): {_rr_err}")
         _sessions_with_no_ec2_instance = [
             session
             for session in sessions
@@ -157,6 +176,19 @@ def process_chunk(
             )
         else:
             logger.info("All VDI sessions have active EC2 instance on DB")
+
+        # Single-VDI authentication tokens expire, so a live session's stored
+        # token is re-minted before it does. Best-effort; never breaks the watcher.
+        try:
+            _rotated = _refresh_dcv_authentication_tokens(
+                sessions=list(sessions), db_scoped_session=_db_scoped_session
+            )
+            if _rotated:
+                logger.info(f"Refreshed {_rotated} DCV authentication token(s)")
+        except Exception as _token_err:
+            logger.warning(
+                f"DCV authentication token refresh failed (non-fatal): {_token_err}"
+            )
 
         logger.info(
             "Finding VDI sessions with invalid or terminated Instance ID. Deleting associated CloudFormation stack if needed ..."
@@ -229,11 +261,35 @@ def process_chunk(
             logger.info(
                 f"Found Sessions to update state to stopped: {_sync_stopped_sessions}"
             )
-            update_virtual_desktop_state(
+            # Record whether EC2 accepted each of these stops as a hibernation,
+            # BEFORE the state flips to stopped. describe_instance_status
+            # (which built instance_ids_by_state) does not carry a state
+            # transition reason, so this reads describe_instances for just the
+            # transitioning sessions -- a small set, only on the cycle a
+            # desktop stops.
+            _stamped = stamp_hibernated_on_stop(
                 sessions=_sync_stopped_sessions,
-                new_state="stopped",
                 db_scoped_session=_db_scoped_session,
             )
+            if _stamped:
+                update_virtual_desktop_state(
+                    sessions=_sync_stopped_sessions,
+                    new_state="stopped",
+                    db_scoped_session=_db_scoped_session,
+                )
+            else:
+                # The stamp resolved but did not commit. Flipping to "stopped"
+                # here is what makes it unrepeatable -- these sessions are in
+                # this set BECAUSE they are not yet "stopped" -- so a
+                # hibernated desktop would silently lose its reaper exemption
+                # and, with it, the root volume holding its RAM image. Left
+                # unflipped, the next cycle picks them up and stamps again.
+                logger.critical(
+                    f"Deferring the 'stopped' transition for "
+                    f"{_sync_stopped_sessions} to the next cycle: their "
+                    f"is_hibernated stamp could not be committed, and "
+                    f"advancing them now would discard it permanently."
+                )
         else:
             logger.info("No session to update to stopped")
 
@@ -475,6 +531,309 @@ def ssm_get_list_command_status(command_id: str) -> SocaResponse:
         )
 
 
+_TERMINAL_BROKER_SESSION_STATES = {"DELETING", "DELETED"}
+
+# How long a desktop must have been in 'running' before the reboot-recovery
+# sweep below will act on it. A session that reached 'running' seconds ago can
+# legitimately have no broker record yet (the promotion and the broker's own
+# bookkeeping are not atomic), whereas a desktop wedged by a reboot stays
+# wedged indefinitely -- so the wait removes the only false positive this
+# sweep can produce and costs the user nothing. Overridable via
+# /dcv/reboot_recovery_grace_seconds for an operator who needs to tune it
+# without editing source on the controller.
+_REBOOT_RECOVERY_GRACE_SECONDS = 180
+
+
+def _reboot_recovery_grace_seconds() -> int:
+    _resp = SocaConfig(key="/dcv/reboot_recovery_grace_seconds").get_value(
+        default=str(_REBOOT_RECOVERY_GRACE_SECONDS), allow_unknown_key=True
+    )
+    _raw = _resp.message if _resp.success else _REBOOT_RECOVERY_GRACE_SECONDS
+    _cast = SocaCastEngine(data=_raw).cast_as(expected_type=int)
+    if _cast.success is not True or _cast.message is None or _cast.message < 0:
+        logger.warning(
+            f"/dcv/reboot_recovery_grace_seconds={_raw!r} is not a non-negative "
+            f"integer; using {_REBOOT_RECOVERY_GRACE_SECONDS}"
+        )
+        return _REBOOT_RECOVERY_GRACE_SECONDS
+    return _cast.message
+
+
+def live_broker_session_keys(describe_sessions_body: dict) -> set:
+    """
+    Every key (Name and Id) under which the broker currently holds a NON-terminal
+    session record. A session uuid absent from this set has no session the user
+    could connect to, whatever the database says.
+
+    Both keys are collected because a session created by the broker carries
+    Name=<session uuid> while one created locally on the host carries
+    Id=<session uuid>.
+    """
+    _keys = set()
+    for _bs in (describe_sessions_body or {}).get("Sessions") or []:
+        if (_bs.get("State") or "").upper() in _TERMINAL_BROKER_SESSION_STATES:
+            continue
+        for _k in (_bs.get("Name"), _bs.get("Id")):
+            if _k:
+                _keys.add(_k)
+    return _keys
+
+
+def broker_record_matches_session(
+    *, broker_view: dict, session, server_ids: dict
+) -> bool:
+    """
+    Whether a broker session record belongs to the desktop whose uuid it carries.
+
+    A session uuid is the key a record is matched on, and the broker reports
+    every registered server's sessions, so a record can carry a desktop's uuid
+    while running on another host under another owner. The record is this
+    desktop's only when it sits on the DCV server registered for its instance
+    and carries its owner.
+
+    Pure given its arguments: `server_ids` is the instance-to-server map read
+    from describeServers.
+    """
+    from utils.dcv_broker_client import (
+        broker_session_on_server,
+        broker_session_owner_matches,
+    )
+
+    _instance_id = getattr(session, "instance_id", None)
+    if not _instance_id:
+        return False
+    if not broker_session_owner_matches(
+        session=broker_view, owner=getattr(session, "session_owner", "")
+    ):
+        return False
+    return broker_session_on_server(
+        session=broker_view,
+        server_id=(server_ids or {}).get(_instance_id),
+        instance_id=_instance_id,
+    )
+
+
+def desktop_broker_session_keys(
+    describe_sessions_body: dict, describe_servers_body: dict, sessions: list
+) -> set:
+    """
+    The subset of live_broker_session_keys that each desktop actually owns.
+
+    A key held by a record on another server, or under another owner, is not a
+    session the desktop's user can connect to, so counting it as one leaves a
+    desktop with no session of its own unrepaired.
+    """
+    from utils.dcv_broker_client import broker_server_ids_by_instance
+
+    _live = live_broker_session_keys(describe_sessions_body=describe_sessions_body)
+    if not _live:
+        return set()
+    _by_uuid = {}
+    for _session in sessions or []:
+        _uuid = getattr(_session, "session_uuid", None)
+        if _uuid:
+            _by_uuid[_uuid] = _session
+    _server_ids = broker_server_ids_by_instance(
+        describe_servers_body=describe_servers_body
+    )
+    _keys = set()
+    for _bs in (describe_sessions_body or {}).get("Sessions") or []:
+        for _k in (_bs.get("Name"), _bs.get("Id")):
+            if not _k or _k in _keys or _k not in _live:
+                continue
+            _session = _by_uuid.get(_k)
+            if _session is None:
+                continue
+            if broker_record_matches_session(
+                broker_view=_bs, session=_session, server_ids=_server_ids
+            ):
+                _keys.add(_k)
+    return _keys
+
+
+def available_broker_instance_ids(describe_servers_body: dict) -> set:
+    """
+    EC2 instance ids whose DCV server is registered with the broker and
+    AVAILABLE, read from the broker-native live Host.Aws.EC2InstanceId (never
+    the SM agent's baked `instance` tag -- see
+    DcvBrokerClient.find_server_id_by_instance for why that one goes stale).
+    """
+    _ids = set()
+    for _srv in (describe_servers_body or {}).get("Servers") or []:
+        if _srv.get("Availability") != "AVAILABLE":
+            continue
+        _host_aws = (_srv.get("Host") or {}).get("Aws") or {}
+        _iid = _host_aws.get("EC2InstanceId")
+        if _iid:
+            _ids.add(_iid)
+    return _ids
+
+
+def reboot_recovery_candidates(
+    sessions: list,
+    live_broker_keys: set,
+    available_instance_ids: set,
+    instance_ids_by_state: dict,
+    now: datetime,
+    grace_seconds: int,
+) -> list:
+    """
+    Select the 'running' desktops that have lost their broker session and need
+    it re-created.
+
+    Pure given its arguments: every fact it decides on is passed in, so a test
+    cannot agree with the code by repeating the code's own lookups.
+
+    A session is selected when ALL of the following hold:
+
+      * the database says 'running' -- the state the WebUI renders as
+        connectable, and the state no other component reconciles once the
+        broker owns session placement (process_chunk excludes 'running' from
+        validate_dcv_session, and session_error_watcher.process_chunk defers
+        session health to this watcher's broker check),
+      * its EC2 instance is 'running' (a stopping/stopped/terminated instance
+        belongs to the stop/terminate paths, not here),
+      * the broker holds no live session under that uuid -- there is nothing to
+        connect to,
+      * the instance's DCV server IS registered and AVAILABLE with the broker.
+        This is what separates a desktop that rebooted and needs a new session
+        from one that is still booting, and it means a broker that answered
+        describeSessions with a short list cannot push a healthy desktop back
+        to 'pending' unless its server is simultaneously reporting in,
+      * it has been 'running' for at least grace_seconds.
+    """
+    _selected = []
+    for _session in sessions:
+        if (getattr(_session, "session_state", "") or "").lower() != "running":
+            continue
+        _instance_id = getattr(_session, "instance_id", None)
+        if not _instance_id:
+            continue
+        if ((instance_ids_by_state or {}).get(_instance_id) or "").lower() != "running":
+            continue
+        if getattr(_session, "session_uuid", None) in (live_broker_keys or set()):
+            continue
+        if _instance_id not in (available_instance_ids or set()):
+            continue
+        _changed_at = getattr(_session, "session_state_latest_change_time", None)
+        if _changed_at is None:
+            continue
+        if _changed_at.tzinfo is None:
+            _changed_at = _changed_at.replace(tzinfo=timezone.utc)
+        if (now - _changed_at) < timedelta(seconds=grace_seconds):
+            continue
+        _selected.append(_session)
+    return _selected
+
+
+def recover_rebooted_sessions(
+    sessions: list, instance_ids_by_state: dict, db_scoped_session: Session
+) -> int:
+    """
+    Re-register the broker session of a desktop that was rebooted from inside
+    the guest (Start > Restart, or an unattended Windows Update reboot).
+
+    An in-guest reboot never stops the instance, so no resume path runs and the
+    database row keeps saying 'running'. DCV sessions do not survive a reboot,
+    and the broker owns session placement -- so the desktop comes back healthy,
+    domain-joined and with its DCV server re-registered, but with no session,
+    and the WebUI reports "failed to connect to server" for as long as the row
+    says 'running'.
+
+    The repair is the same two-field reset that start_virtual_desktop.py's
+    resume handler and schedule_management.py's scheduled start already apply,
+    and that the manual stop/start workaround relies on: drop the stale broker
+    handle in authentication_token and put the session back to 'pending'.
+    update_ec2_info() then re-creates the broker session on its retry-until-
+    ready schedule, and _validate_dcv_sessions_via_broker promotes the row back
+    to 'running' once the broker reports READY.
+
+    Returns the number of sessions reset. Best-effort: a broker read that fails
+    makes this a no-op for the cycle rather than an error.
+    """
+    # A cluster with no broker has nowhere to re-place a session, and
+    # session_error_watcher runs its own SSM health check over running
+    # desktops there instead.
+    if not is_high_scale_enabled():
+        return 0
+    # Pre-filter before touching the broker so a cluster with nothing to
+    # recover costs no extra broker round-trip.
+    _candidates = [
+        _s
+        for _s in sessions
+        if (getattr(_s, "session_state", "") or "").lower() == "running"
+        and getattr(_s, "instance_id", None)
+        and ((instance_ids_by_state or {}).get(_s.instance_id) or "").lower()
+        == "running"
+    ]
+    if not _candidates:
+        return 0
+
+    from utils.dcv_broker_client import DcvBrokerClient
+
+    _broker = DcvBrokerClient()
+    _describe_sessions = _broker.describe_sessions()
+    if not _describe_sessions.success:
+        logger.warning(
+            f"reboot recovery: broker.describe_sessions failed "
+            f"({_describe_sessions.message}); skipping this cycle"
+        )
+        return 0
+    # Read before the missing-session filter because the filter needs it: a key
+    # is this desktop's only when its record runs on the desktop's own server.
+    _describe_servers = _broker.describe_servers()
+    if not _describe_servers.success:
+        logger.warning(
+            f"reboot recovery: broker.describe_servers failed "
+            f"({_describe_servers.message}); skipping this cycle"
+        )
+        return 0
+
+    _live_keys = desktop_broker_session_keys(
+        describe_sessions_body=_describe_sessions.message,
+        describe_servers_body=_describe_servers.message,
+        sessions=_candidates,
+    )
+    _missing = [_s for _s in _candidates if _s.session_uuid not in _live_keys]
+    if not _missing:
+        return 0
+
+    _to_reset = reboot_recovery_candidates(
+        sessions=_missing,
+        live_broker_keys=_live_keys,
+        available_instance_ids=available_broker_instance_ids(
+            describe_servers_body=_describe_servers.message
+        ),
+        instance_ids_by_state=instance_ids_by_state,
+        now=datetime.now(timezone.utc),
+        grace_seconds=_reboot_recovery_grace_seconds(),
+    )
+    if not _to_reset:
+        return 0
+
+    for _session in _to_reset:
+        logger.warning(
+            f"reboot recovery: session {_session.session_uuid} "
+            f"({_session.instance_id}) says 'running' but the broker holds no "
+            f"session for it while its DCV server is registered and AVAILABLE "
+            f"-- the guest was rebooted. Clearing the stale broker handle and "
+            f"resetting to 'pending' so update_ec2_info re-creates the session."
+        )
+        _session.authentication_token = None
+        _session.session_state = "pending"
+        _session.session_state_latest_change_time = datetime.now(timezone.utc)
+    try:
+        db_scoped_session.commit()
+    except Exception as _err:
+        db_scoped_session.rollback()
+        logger.critical(
+            f"reboot recovery: unable to commit the reset for "
+            f"{[_s.session_uuid for _s in _to_reset]}: {_err}"
+        )
+        return 0
+    return len(_to_reset)
+
+
 def _validate_dcv_sessions_via_broker(
     sessions: list, db_scoped_session: Session
 ) -> SocaResponse:
@@ -508,6 +867,24 @@ def _validate_dcv_sessions_via_broker(
                 success=False,
                 message=f"broker.describe_sessions failed: {_describe.message}",
             )
+
+        # Needed to tell a record on this desktop's own DCV server from one
+        # another registered server published under the same session uuid.
+        _describe_servers = _broker.describe_servers()
+        if not _describe_servers.success:
+            logger.warning(
+                f"broker.describe_servers failed: {_describe_servers.message}; "
+                f"skipping this cycle (will retry next minute)"
+            )
+            return SocaResponse(
+                success=False,
+                message=f"broker.describe_servers failed: {_describe_servers.message}",
+            )
+        from utils.dcv_broker_client import broker_server_ids_by_instance
+
+        _server_ids = broker_server_ids_by_instance(
+            describe_servers_body=_describe_servers.message
+        )
 
         _broker_sessions = (_describe.message or {}).get("Sessions") or []
         # The broker's describeSessions list can carry more than one
@@ -552,6 +929,19 @@ def _validate_dcv_sessions_via_broker(
                 )
                 continue
 
+            if not broker_record_matches_session(
+                broker_view=_broker_view,
+                session=_session,
+                server_ids=_server_ids,
+            ):
+                logger.warning(
+                    f"broker session for {_session.session_uuid} runs on server "
+                    f"{(_broker_view.get('Server') or {}).get('Id')!r} under owner "
+                    f"{_broker_view.get('Owner')!r}, which is not this desktop's "
+                    f"own server and owner; leaving in current state"
+                )
+                continue
+
             _state = (_broker_view.get("State") or "").upper()
             if _state in _healthy_states:
                 logger.info(
@@ -568,7 +958,8 @@ def _validate_dcv_sessions_via_broker(
                     f"DCV Session {_session.session_uuid} reported by broker in "
                     f"terminal state {_state}; self-healing by clearing stale "
                     f"authentication_token and resetting to pending so "
-                    f"ensure_broker_session re-registers on next cycle"
+                    f"update_ec2_info re-registers it with the broker on the "
+                    f"next cycle"
                 )
                 _session.authentication_token = None
                 update_virtual_desktop_state(
@@ -856,6 +1247,81 @@ def encrypt(message: base64) -> SocaResponse:
         return SocaResponse(success=False, message=err)
 
 
+def _dcv_authentication_token(
+    base_os: str, instance_id: str, session_token: str, session_user: str
+) -> SocaResponse:
+    """The single-VDI authentication token, as stored and served. Same-file helper."""
+    _encrypted = encrypt(
+        message=json.dumps(
+            {
+                "system": base_os,
+                "instance_id": instance_id,
+                "session_token": session_token,
+                "session_user": session_user,
+            }
+        )
+    )
+    if _encrypted.get("success") is False:
+        return _encrypted
+    return SocaResponse(
+        success=True,
+        message=base64.b64encode(_encrypted.get("message")).decode("utf-8"),
+    )
+
+
+def _refresh_dcv_authentication_tokens(
+    sessions: list, db_scoped_session: Session
+) -> int:
+    """Re-mint single-VDI tokens past half their lifetime. Same-file helper.
+
+    The authenticator refuses a token older than its TTL, so a live session
+    needs a current one in the DB for Connect and the .dcv download to serve.
+    """
+    if is_high_scale_enabled():
+        return 0
+
+    from api.v1.dcv.authenticator import authentication_token_ttl_seconds
+
+    _refresh_after = max(1, authentication_token_ttl_seconds().get("message") // 2)
+    _now = time.time()
+    _refreshed = 0
+    _cipher = None
+    for _session in sessions:
+        if not _session.authentication_token or not _session.instance_id:
+            continue
+        if not _session.session_token or not _session.session_owner:
+            continue
+        try:
+            if _cipher is None:
+                _cipher = Fernet(config.Config.DCV_TOKEN_SYMMETRIC_KEY)
+            _issued_at = _cipher.extract_timestamp(
+                base64.b64decode(_session.authentication_token)
+            )
+        except Exception as _age_err:
+            logger.warning(
+                f"Unable to read the authentication token age for {_session.session_uuid=}: {_age_err}"
+            )
+            continue
+        if _now - _issued_at < _refresh_after:
+            continue
+        _token = _dcv_authentication_token(
+            base_os=_session.instance_base_os,
+            instance_id=_session.instance_id,
+            session_token=_session.session_token,
+            session_user=_session.session_owner,
+        )
+        if _token.get("success") is False:
+            logger.error(
+                f"Unable to refresh the authentication token for {_session.session_uuid=} due to {_token.get('message')}"
+            )
+            continue
+        _session.authentication_token = _token.get("message")
+        _refreshed += 1
+    if _refreshed:
+        db_scoped_session.commit()
+    return _refreshed
+
+
 def update_ec2_info(
     sessions: VirtualDesktopSessions, cluster_id: str, db_scoped_session: Session
 ) -> None:
@@ -969,8 +1435,12 @@ def update_ec2_info(
                                 # restart between create + DB commit, or
                                 # broker reports SERVER_FULL because our
                                 # session is the one filling it), reuse it.
-                                _existing = _broker_client.find_session_by_name(
-                                    _session.session_uuid
+                                _existing = (
+                                    _broker_client.find_session_for_desktop(
+                                        name=_session.session_uuid,
+                                        owner=_session.session_owner,
+                                        instance_id=_host_instance_id,
+                                    )
                                 )
                                 # Ignore terminal-state broker records. A
                                 # DELETED/DELETING session lingers in
@@ -1109,18 +1579,13 @@ def update_ec2_info(
                                 # auth-token-verifier points at
                                 # /api/dcv/authenticator). Generate a Fernet
                                 # token containing the session metadata.
-                                _authentication_data = json.dumps(
-                                    {
-                                        "system": _session.instance_base_os,
-                                        "instance_id": _host_instance_id,
-                                        "session_token": _session.session_token,
-                                        "session_user": _session.session_owner,
-                                    }
-                                )
                                 try:
                                     if (
-                                        generate_auth_token := encrypt(
-                                            message=_authentication_data
+                                        generate_auth_token := _dcv_authentication_token(
+                                            base_os=_session.instance_base_os,
+                                            instance_id=_host_instance_id,
+                                            session_token=_session.session_token,
+                                            session_user=_session.session_owner,
                                         )
                                     ).get("success") is False:
                                         logger.error(
@@ -1128,11 +1593,8 @@ def update_ec2_info(
                                         )
                                         continue
                                     else:
-                                        session_authentication_token = base64.b64encode(
-                                            generate_auth_token.get("message")
-                                        ).decode("utf-8")
                                         _session.authentication_token = (
-                                            session_authentication_token
+                                            generate_auth_token.get("message")
                                         )
                                 except Exception as err:
                                     logger.error(
@@ -1291,6 +1753,11 @@ def _describe_all_stack_statuses() -> SocaResponse:
         )
 
 
+# How long a failed-placement error card (no stack, no instance) is kept before
+# the inactive-instance reap retires it. Matches the interrupted-card hard TTL.
+_FAILED_PLACEMENT_CARD_TTL = timedelta(hours=24)
+
+
 def delete_inactive_instances(
     sessions: VirtualDesktopSessions,
     instance_ids_state: dict,
@@ -1355,6 +1822,31 @@ def delete_inactive_instances(
             _stack_status = _stack_statuses.get(_stack_name, "STACK_UNKNOWN")
 
             logger.info(f"CloudFormation Stack {_stack_name} status: {_stack_status}")
+
+            # Failed async placement: the session went placing -> error before
+            # any stack or instance existed, so "no stack" here is expected, not
+            # a sign the stack was deleted. Reaping it on the next tick made the
+            # card and its timeline vanish within seconds of the failure, which
+            # is exactly when the user needs them to see why. Hold the card for
+            # _FAILED_PLACEMENT_CARD_TTL; the user can dismiss it sooner (delete
+            # handles a session with no instance and no stack).
+            if (
+                _stack_status == "STACK_UNKNOWN"
+                and _session.session_state == "error"
+                and not _session_instance_id
+            ):
+                _failed_at = _session.session_state_latest_change_time
+                if _failed_at is not None and _failed_at.tzinfo is None:
+                    _failed_at = _failed_at.replace(tzinfo=timezone.utc)
+                if _failed_at is not None and (
+                    datetime.now(timezone.utc) - _failed_at
+                ) < _FAILED_PLACEMENT_CARD_TTL:
+                    logger.info(
+                        f"Session {_session_uuid} failed placement (no stack ever "
+                        f"created); holding the error card until "
+                        f"{_failed_at + _FAILED_PLACEMENT_CARD_TTL}"
+                    )
+                    continue
 
             if _stack_status in [
                 "STACK_UNKNOWN",
@@ -1447,6 +1939,189 @@ def delete_inactive_instances(
                 continue
 
 
+def stamp_hibernated_on_stop(
+    sessions: VirtualDesktopSessions, db_scoped_session: Session
+) -> bool:
+    """Record, for sessions transitioning to stopped, whether EC2 accepted the
+    stop as a hibernation.
+
+    Hibernation INTENT is not hibernation: EC2 performs an ordinary shutdown
+    when an instance enabled for hibernation cannot hibernate (an unconfigured
+    guest, for instance), so support_hibernation=True does not mean a stop
+    hibernated. The state transition reason is the closest signal available
+    here -- it says hibernation was asked for and EC2 did not refuse it.
+
+    It does NOT prove a RAM image was written: a stalled image write keeps this
+    reason code through EC2's force-stop and then cold-boots. See
+    EC2_HIBERNATED_STATE_REASON for the measured case. So is_hibernated means
+    "EC2 accepted a hibernation stop", which is what the reaper exemption and
+    the WebUI tile are keyed off -- the strongest signal available at this
+    point, not a guarantee.
+
+    Called on the transition only, so this costs one describe_instances for a
+    handful of instances on the cycle a desktop stops, and nothing on every
+    other cycle.
+
+    A read failure must leave is_hibernated ALONE rather than writing False,
+    and that is not a mild preference. This helper runs only on the cycle a
+    desktop transitions, so a False written here is permanent: the desktop
+    loses its _sessions_to_reap exemption, and the reaper deletes the stack
+    and the root volume holding the RAM image. That exemption is the only
+    thing standing between a preserved session and deletion, so a
+    wrongly-stamped False costs the user their session, not merely an
+    exemption.
+
+    Returns whether the caller may advance these sessions to "stopped".
+
+    False means the stamp was resolved but could NOT be persisted, and the
+    caller must leave the state alone so the next cycle retries. The flip to
+    "stopped" is what makes this unrepeatable: it is the reason these sessions
+    appear in the caller's transition set, so while they stay unflipped the
+    stamp is attempted again, and once flipped it never is. Committing nothing
+    and flipping anyway is the one combination that loses a known-good answer
+    for good.
+
+    A failure to READ is deliberately NOT treated the same way, and the
+    asymmetry is the point. A commit failure means the answer is known and the
+    write failed, which the next cycle is likely to get through. A read
+    failure means the answer is unknown, and refusing to advance would not
+    make it knowable -- it would wedge the desktop out of "stopped" for as
+    long as EC2 keeps refusing, with the row no more correct than before. Those
+    paths keep their existing behaviour: leave the row alone, log, and let the
+    caller proceed. Resolving an unread stamp on a later cycle needs the
+    watcher to revisit stopped sessions at all, which is a change to its state
+    machine rather than to this helper.
+    """
+    _instance_ids = [s.instance_id for s in sessions if s.instance_id]
+    if not _instance_ids:
+        # Nothing to stamp, so nothing can be lost by advancing.
+        return True
+
+    # Two sets, deliberately. _read_ids is "EC2 answered for this instance";
+    # _hibernated_ids is "and the answer was a hibernation stop". Without the
+    # first, an instance EC2 never answered for is indistinguishable from one
+    # it answered "not hibernated" for, and gets stamped False -- see the
+    # docstring for why that is unrecoverable.
+    _read_ids = set()
+    _hibernated_ids = set()
+
+    try:
+        # _client() carries the get_boto success guard and raises rather than
+        # handing back a None client, so a credential or region failure names
+        # its real cause instead of an opaque AttributeError. Reaching past it
+        # to get_boto().message is what this helper exists to prevent.
+        _ec2 = _client("ec2")
+    except Exception as err:
+        logger.error(
+            f"Unable to build an ec2 client ({err}); leaving is_hibernated "
+            f"unchanged for {_instance_ids}"
+        )
+        # A READ failure, not a write failure: see the docstring for why this
+        # still advances rather than wedging the desktop out of "stopped".
+        return True
+
+    def _harvest(_resp):
+        """Record every instance the response actually described."""
+        for _reservation in _resp.get("Reservations") or []:
+            for _instance in _reservation.get("Instances") or []:
+                _iid = _instance.get("InstanceId")
+                if not _iid:
+                    continue
+                _read_ids.add(_iid)
+                _reason = (_instance.get("StateReason") or {}).get("Code")
+                if _reason == EC2_HIBERNATED_STATE_REASON:
+                    _hibernated_ids.add(_iid)
+
+    # Bounded by the caller's transition set; chunked for the API limit.
+    for _i in range(0, len(_instance_ids), 50):
+        _batch = _instance_ids[_i : _i + 50]
+        try:
+            _harvest(_ec2.describe_instances(InstanceIds=_batch))
+            continue
+        except Exception as err:
+            # ANY batch failure isolates, not just InvalidInstanceID.NotFound.
+            # A stamp is written on one cycle only and never revisited, so an
+            # abandoned batch costs up to 50 desktops their reaper exemption
+            # permanently -- and a throttle lands on whichever instances happen
+            # to share the batch, which is arbitrary. Retrying per instance
+            # turns "50 sessions lost" into "the ones that individually fail",
+            # usually one. It costs at most 50 extra describes on the one cycle
+            # a desktop stops, which is cheap against deleting a RAM image.
+            _code = (
+                err.response.get("Error", {}).get("Code")
+                if isinstance(err, ClientError)
+                else type(err).__name__
+            )
+            logger.warning(
+                f"Batch describe of {len(_batch)} instances failed ({_code}); "
+                f"isolating them individually to salvage the rest"
+            )
+        for _iid in _batch:
+            try:
+                _harvest(_ec2.describe_instances(InstanceIds=[_iid]))
+            except ClientError as _inner:
+                if (
+                    _inner.response.get("Error", {}).get("Code")
+                    == "InvalidInstanceID.NotFound"
+                ):
+                    # Gone from EC2, so there is no RAM image to preserve and
+                    # no exemption to grant. "Read, not hibernated" is the
+                    # correct answer here, not "unknown".
+                    logger.warning(
+                        f"Instance {_iid} no longer exists; recording it as "
+                        f"not hibernated"
+                    )
+                    _read_ids.add(_iid)
+                else:
+                    logger.error(
+                        f"Unable to read {_iid}: {_inner}; leaving "
+                        f"is_hibernated unchanged"
+                    )
+            except Exception as _inner:
+                logger.error(
+                    f"Unable to read {_iid}: {_inner}; leaving is_hibernated "
+                    f"unchanged"
+                )
+
+    _unread = sorted(_i for _i in _instance_ids if _i not in _read_ids)
+    if _unread:
+        logger.critical(
+            f"EC2 did not answer for {_unread}, so their is_hibernated is left "
+            f"unchanged on the one cycle that sets it. A hibernated desktop "
+            f"among them carries no reaper exemption, so its RAM image is at "
+            f"risk if the stopped-session reaper is enabled."
+        )
+
+    _changed = False
+    for _session in sessions:
+        if _session.instance_id not in _read_ids:
+            # Not "not hibernated" -- unknown. Leave the row alone.
+            continue
+        _is_hibernated = _session.instance_id in _hibernated_ids
+        if _session.is_hibernated != _is_hibernated:
+            _session.is_hibernated = _is_hibernated
+            _changed = True
+            logger.info(
+                f"Session {_session.id} {_session.session_uuid=} is_hibernated="
+                f"{_is_hibernated} (instance {_session.instance_id})"
+            )
+    if not _changed:
+        # Every row already held the right value, so there is nothing a
+        # rollback could have discarded.
+        return True
+    try:
+        db_scoped_session.commit()
+    except Exception as err:
+        db_scoped_session.rollback()
+        logger.critical(
+            f"Unable to commit is_hibernated updates: {err}. Leaving these "
+            f"sessions out of 'stopped' so the next cycle retries the stamp; "
+            f"advancing them now would discard it permanently."
+        )
+        return False
+    return True
+
+
 def update_virtual_desktop_state(
     sessions: VirtualDesktopSessions, new_state: str, db_scoped_session: Session
 ):
@@ -1458,6 +2133,18 @@ def update_virtual_desktop_state(
             if _session.session_state != new_state:
                 _session.session_state = new_state
                 _session.session_state_latest_change_time = datetime.now(timezone.utc)
+                if new_state == "running":
+                    # Resuming consumes the RAM image, so the desktop is no
+                    # longer hibernated and the reaper exemption no longer
+                    # applies. Cleared here rather than at start time because a
+                    # start that fails leaves the image intact.
+                    _session.is_hibernated = False
+                    # Whoever stopped it has had their decision honored up to
+                    # this point; the desktop is back and the schedule governs
+                    # it again. Same reason for clearing it here: a start that
+                    # fails leaves the desktop stopped and their decision
+                    # standing.
+                    _session.stopped_by = None
                 try:
                     db_scoped_session.commit()
                     logger.info(
@@ -1657,10 +2344,10 @@ def _sweep_zombie_available_members():
             # relying on the API (or an IAM condition) to refuse it.
             #
             # Membership is read from the ASG-managed aws:autoscaling:groupName
-            # tag, which EC2 removes on detach -- verified on edh-stor2: the
-            # detached desktop i-03b9cf883f1c82870 carries no aws:autoscaling:*
-            # tag while the InService member i-02b5a90f70012164e carries
-            # groupName. describe_auto_scaling_instances would be the obvious
+            # tag, which EC2 removes on detach -- verified live: a detached
+            # desktop carries no aws:autoscaling:* tag while an InService
+            # member carries groupName. describe_auto_scaling_instances would
+            # be the obvious
             # check and is NOT used: the controller role holds no
             # autoscaling:Describe* (simulate-principal-policy returns
             # implicitDeny), and EDH does not do stack updates, so an
@@ -1774,9 +2461,11 @@ def _bind_warm_reservations():
     try:
         from helpers.vdi_pool_allocator import (
             _ledger_table_name,
+            _abandon_failed_claim,
             _bind_claimed_instance,
             _create_broker_session,
             broker_ready_instance_ids,
+            _BIND_RETRY_DELAY_SECONDS,
         )
         from boto3.dynamodb.conditions import Attr, Key
     except Exception as _imp_err:
@@ -1821,7 +2510,10 @@ def _bind_warm_reservations():
 
     _reserved.sort(key=lambda _r: str(_r.get("reserved_at") or ""))
     _bound = 0
+    _abandoned = False
     for _resv in _reserved:
+        if _abandoned:
+            break
         _pid = _resv.get("pk")
         _suuid = _resv.get("session_uuid")
         if not _pid or not _suuid:
@@ -1915,22 +2607,44 @@ def _bind_warm_reservations():
             # to promote this member, and binding consumes it -- so the
             # decrement returns the group to its configured size rather than
             # shrinking it. "Keep pool at depth" is still honoured: the warm
-            # pool rebuilds its own reserve independently (observed on
-            # edh-stor2, "Launching a new EC2 instance into warm pool" fires 3s
-            # after the promotion). Leaving desired raised instead launches a
+            # pool rebuilds its own reserve independently (observed live,
+            # "Launching a new EC2 instance into warm pool" fires 3s after the
+            # promotion). Leaving desired raised instead launches a
             # COLD hot member that nobody receives and the next reconcile
             # terminates -- measured at ~6 minutes of a c8i-flex.xlarge for
             # nothing before this was added.
-            _bind_claimed_instance(
-                _iid,
-                _asg_name,
-                _suuid,
-                _resv.get("claimed_by") or _session.session_owner,
-                _session.instance_base_os,
-                _session.session_name,
-                _pid,
-                True,
-            )
+            _bind_kwargs = {
+                "instance_id": _iid,
+                "asg_name": _asg_name,
+                "session_uuid": _suuid,
+                "owner": _resv.get("claimed_by") or _session.session_owner,
+                "base_os": _session.instance_base_os,
+                "session_name": _session.session_name,
+                "pool_id": _pid,
+                "decrement_desired": True,
+            }
+            _bind_ok = _bind_claimed_instance(**_bind_kwargs)
+            if _bind_ok is not True:
+                # The tag write fails almost only on throttling, so retry once.
+                time.sleep(_BIND_RETRY_DELAY_SECONDS)
+                _bind_ok = _bind_claimed_instance(**_bind_kwargs)
+            if _bind_ok is not True:
+                # The member kept edh:pool_id, so it must not reach this user.
+                # Stop the pass: throttling hits every member, and walking on
+                # would terminate the pool one instance at a time.
+                _abandon_failed_claim(
+                    table=_table,
+                    pool_id=_pid,
+                    instance_id=_iid,
+                    broker_session_id=_broker_session_id,
+                    owner=_resv.get("claimed_by") or _session.session_owner,
+                )
+                logger.warning(
+                    f"warm bind: abandoned {_iid} for {_suuid}; it could not retire "
+                    f"its pool identity. The reservation stands for the next cycle."
+                )
+                _abandoned = True
+                break
 
             # Point the session at its member. It was written `placing` with no
             # instance_id (exactly as the cold path does), so this is the first
@@ -2155,13 +2869,13 @@ def virtual_desktops_session_state_watcher(app: Flask):
         except Exception as _revert_err:
             logger.warning(f"Resume-From revert pass failed (non-fatal): {_revert_err}")
 
-        # Get all current active VDI (exclude 'placing' — no EC2 instance yet)
+        # Get all current active VDI (exclude 'placing' -- no EC2 instance yet)
         # --- Placing-state promotion + timeout backstop ---
         # The /session-event endpoint is instance-attested, so it structurally
         # cannot accept the executor's 'placed'/'placement_failed' events (no
         # instance exists yet at placement time). We therefore drive the
         # placing-state transitions HERE, from the durable event store:
-        #   session-ready  -> running   (bootstrap finished — Connect appears)
+        #   session-ready  -> running   (bootstrap finished -- Connect appears)
         #   placed         -> pending   (stack created; bootstrapping)
         #   none after 5m  -> error     (placement pipeline never responded)
         _placing_timeout_min = 5
@@ -2178,8 +2892,11 @@ def virtual_desktops_session_state_watcher(app: Flask):
         for _s in _placing:
             try:
                 from utils.dcv_event_store import recent_events as _recent_events
+                _events = list(
+                    _recent_events(scope=f"dcv#{_s.session_uuid}", limit=50)
+                )
                 _seen = {(_e.get("payload") or {}).get("event_type")
-                         for _e in _recent_events(f"dcv#{_s.session_uuid}", limit=50)}
+                         for _e in _events}
             except Exception as _ev_err:
                 logger.warning(f"placing guard event read failed for {_s.session_uuid}: {_ev_err}")
                 continue
@@ -2204,6 +2921,26 @@ def virtual_desktops_session_state_watcher(app: Flask):
                 _s.session_state = "pending"
                 _s.session_state_latest_change_time = _now
                 _placing_changed = True
+                # Backstop for the placed-type write-back. /session-event
+                # normally applies this, but that POST can be lost; the durable
+                # event store carries the same field, so apply it here too
+                # rather than leaving the row describing the REQUESTED type
+                # after a priority walk landed on a different one.
+                _placed_type = next(
+                    (
+                        (_e.get("payload") or {}).get("instance_type")
+                        for _e in _events
+                        if (_e.get("payload") or {}).get("event_type") == "placed"
+                        and (_e.get("payload") or {}).get("instance_type")
+                    ),
+                    None,
+                )
+                if _placed_type and _placed_type != _s.instance_type:
+                    logger.info(
+                        f"Session {_s.session_uuid}: instance_type "
+                        f"{_s.instance_type} -> {_placed_type} (placed, watcher backstop)"
+                    )
+                    _s.instance_type = _placed_type
                 logger.info(f"Promoted placing->pending (placed) for {_s.session_uuid}")
                 continue
             # Broker-state backstop (Option 1): pool hot-claimed sessions never
@@ -2213,7 +2950,13 @@ def virtual_desktops_session_state_watcher(app: Flask):
             # rescues any cold VDI whose events were lost.
             try:
                 from utils.dcv_broker_client import DcvBrokerClient
-                _broker_session = DcvBrokerClient().find_session_by_name(_s.session_uuid)
+                # No instance id yet means no server to attribute a record to,
+                # and nothing to promote to running.
+                _broker_session = DcvBrokerClient().find_session_for_desktop(
+                    name=_s.session_uuid,
+                    owner=_s.session_owner,
+                    instance_id=_s.instance_id,
+                )
                 if _broker_session and str(_broker_session.get("State", "")).upper() == "READY":
                     _s.session_state = "running"
                     _s.session_state_latest_change_time = _now
@@ -2223,7 +2966,7 @@ def virtual_desktops_session_state_watcher(app: Flask):
             except Exception as _broker_err:
                 logger.debug(f"Broker backstop check failed for {_s.session_uuid}: {_broker_err}")
             # Backstop: only when the pipeline never responded AND we're past
-            # the grace window (genuine Lambda death — no placed/ready event).
+            # the grace window (genuine Lambda death -- no placed/ready event).
             #
             # A warm-claim session is exempt while its reservation is still
             # outstanding. _placing_timeout_min is 5, and a warm promotion is
@@ -2257,7 +3000,7 @@ def virtual_desktops_session_state_watcher(app: Flask):
             ):
                 continue
             # Atomic single-fire across concurrent watcher workers (conditional
-            # PutItem); without this the guard fired 2–3x in the same instant.
+            # PutItem); without this the guard fired 2-3x in the same instant.
             try:
                 from utils.dcv_event_store import record_nonce_or_reject as _nonce
                 if not _nonce(_s.session_uuid, "placement_timeout", "backstop"):

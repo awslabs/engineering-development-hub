@@ -18,6 +18,14 @@ Precedence for each field:
 A per-stack or per-project override slots in between the first two steps
 when one exists; nothing supplies it today.
 
+Hibernation is additive on top of whatever minimum the rules below produce:
+when a launch has hibernation enabled, EC2 reserves space on the root volume
+at launch to hold the RAM image, and that space is not available to the OS or
+the user. effective_min_size() takes hibernation_ram_gib for that reason --
+the volume carries the normal minimum PLUS the instance's RAM. Nothing else in
+this module knows about hibernation; helpers/vdi_hibernation.py decides
+whether a launch has it.
+
 Per-type rules (AWS EBS limits):
 
     gp2  size only. EBS rejects Iops and Throughput for gp2, so they are
@@ -237,12 +245,19 @@ def effective_min_size(
     ami_min: Any = None,
     params: Optional[Dict[str, Any]] = None,
     settings: Optional[Dict[str, Any]] = None,
+    hibernation_ram_gib: Any = None,
 ) -> SocaResponse:
     """SocaResponse(message=GiB): smallest root size allowed for a launch.
 
     The software stack's own minimum when it is above 0; at 0 the stack uses
     the per-OS cluster minimum (/configuration/dcv/root_volume/min_size_*).
     The AMI root snapshot size is always a floor on top of either.
+
+    `hibernation_ram_gib` is ADDITIVE rather than a competing floor: when
+    hibernation is enabled, EC2 allocates space on the root volume at launch
+    to hold the RAM image, and that space is not available for the OS or the
+    user's data. So the volume has to carry the normal minimum PLUS the RAM.
+    Pass 0 or None when hibernation is off.
     """
     if settings is None:
         settings = load_root_volume_settings(params=params)
@@ -252,7 +267,10 @@ def effective_min_size(
         _cluster_min = _as_int(settings.get(_key), f"{KEY_PREFIX}/{_key}")
         _stack_min = _cluster_min.message if _cluster_min.success else _FALLBACK[_key]
     _ami_min = _int_or_zero(ami_min, "AMI root snapshot size")
-    return SocaResponse(success=True, message=max(_stack_min, _ami_min))
+    _hibernation_min = _int_or_zero(hibernation_ram_gib, "hibernation RAM size")
+    return SocaResponse(
+        success=True, message=max(_stack_min, _ami_min) + max(_hibernation_min, 0)
+    )
 
 
 def root_size_defaults(
@@ -286,6 +304,8 @@ def resolve_vdi_root_volume(
     params: Optional[Dict[str, Any]] = None,
     settings: Optional[Dict[str, Any]] = None,
     min_size: Optional[int] = None,
+    min_size_reason: Optional[str] = None,
+    raise_requested_to_min: bool = False,
 ) -> SocaResponse:
     """Return SocaResponse(message=RootVolume) or an error SocaResponse.
 
@@ -293,8 +313,19 @@ def resolve_vdi_root_volume(
     size); None or "" means "use the cluster default for this OS".
     `min_size` is the smallest size allowed for this launch, normally from
     effective_min_size().message (stack minimum, or the cluster minimum when the stack
-    is 0, and the AMI root snapshot size). A default below it
+    is 0, the AMI root snapshot size, and the RAM image when hibernation is
+    enabled). A default below it
     is raised to it; an explicit request below it is rejected.
+    `min_size_reason` names what set that minimum, for the rejection message.
+    Without it the message says "for this software stack", which is wrong when
+    hibernation raised the floor -- the user needs to be told a smaller volume
+    is reachable by turning hibernation off.
+    `raise_requested_to_min` raises an EXPLICIT request below the minimum
+    instead of rejecting it. The launch path sets it when the minimum was
+    raised by a hibernation the user did not ask for: the VDI form always
+    submits its pre-filled size, so that size arrives as an explicit request
+    and rejecting it would fail every WebUI launch while the
+    AutoEnableHibernation flag is on.
     `settings` bypasses config reads entirely and exists for tests.
     """
     if settings is None:
@@ -325,13 +356,15 @@ def resolve_vdi_root_volume(
 
     _min = _int_or_zero(min_size, "min_size")
     if _min and _size < _min:
-        if not _use_default:
+        _because = min_size_reason or "for this software stack"
+        if not _use_default and not raise_requested_to_min:
             return SocaError.GENERIC_ERROR(
                 helper=f"Root volume size {_size} GiB is below the {_min} GiB minimum "
-                f"for this software stack"
+                f"{_because}"
             )
         logger.info(
-            f"Default root volume size {_size} GiB is below the {_min} GiB minimum, using {_min} GiB"
+            f"Root volume size {_size} GiB is below the {_min} GiB minimum "
+            f"({_because}), using {_min} GiB"
         )
         _size = _min
 

@@ -1,7 +1,28 @@
 {% with messages = get_flashed_messages(with_categories=true) %}
     {% if messages %}
         {% for category, message in messages %}
-            {% if category == "success" %}
+            {% if category == "temp_password" %}
+            <div class="alert alert-success alert-dismissible fade show" role="alert">
+                {{ _("Temporary password:") }}
+                <button type="button" class="btn btn-sm btn-outline-secondary edh-temp-password-copy" onclick="edhCopyTempPassword(this)" aria-label="{{ _("Copy") }}"><i class="fa-regular fa-copy"></i></button>
+                <code class="edh-temp-password" style="filter: blur(6px); user-select: none;">{{ message }}</code>
+                <button type="button" class="btn btn-sm btn-primary edh-temp-password-toggle" data-show="{{ _("Show") }}" data-hide="{{ _("Hide") }}" onclick="edhToggleTempPassword(this)">{{ _("Show") }}</button>
+                <button type="button" class="close" data-bs-dismiss="alert" aria-label="{{ _("Close") }}"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <script>
+                function edhCopyTempPassword(btn) {
+                    navigator.clipboard.writeText(btn.parentElement.querySelector(".edh-temp-password").textContent);
+                }
+                function edhToggleTempPassword(btn) {
+                    const _value = btn.parentElement.querySelector(".edh-temp-password");
+                    const _reveal = _value.style.filter !== "none";
+                    _value.style.filter = _reveal ? "none" : "blur(6px)";
+                    _value.style.userSelect = _reveal ? "auto" : "none";
+                    btn.textContent = _reveal ? btn.dataset.hide : btn.dataset.show;
+                }
+            </script>
+
+            {% elif category == "success" %}
             <div class="alert alert-success alert-dismissible fade show" role="alert">
                 {{ message }}
                 <button type="button" class="close" data-bs-dismiss="alert" aria-label="{{ _("Close") }}"><i class="fa-solid fa-xmark"></i></button>

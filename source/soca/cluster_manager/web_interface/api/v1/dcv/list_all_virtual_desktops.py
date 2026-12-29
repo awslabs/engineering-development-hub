@@ -53,7 +53,7 @@ class ListAllVirtualDesktops(Resource):
               minLength: 1
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication (must be admin)
+            description: EDH username for authentication (must be admin)
             example: "admin.user"
           - name: X-EDH-TOKEN
             in: header
@@ -62,7 +62,7 @@ class ListAllVirtualDesktops(Resource):
               type: string
               minLength: 1
               maxLength: 256
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "abc123token456"
         responses:
           '200':
@@ -199,7 +199,7 @@ class ListAllVirtualDesktops(Resource):
                       example: 500
                     message:
                       type: string
-                      example: "Unable to retrieve SOCA Parameters"
+                      example: "Unable to retrieve EDH Parameters"
         """
         parser = reqparse.RequestParser()
         args = parser.parse_args()
@@ -239,10 +239,15 @@ class ListAllVirtualDesktops(Resource):
         _get_soca_parameters = SocaConfig(key="/").get_value(return_as=dict)
         if _get_soca_parameters.get("success") is False:
             return SocaError.GENERIC_ERROR(
-                helper=f"Unable to retrieve SOCA Parameters: {_get_soca_parameters.get('message')}"
+                helper=f"Unable to retrieve EDH Parameters: {_get_soca_parameters.get('message')}"
             ).as_flask()
         else:
             _soca_parameters = _get_soca_parameters.get("message")
+
+        # group id -> display name, for the whole request.
+        import utils.capacity_group_service as _cg_svc
+
+        _capacity_group_names = {}
 
         for (
             session_info,
@@ -254,6 +259,12 @@ class ListAllVirtualDesktops(Resource):
             profile_name,
         ) in _all_dcv_sessions.all():
             try:
+                _launch_group = _cg_svc.describe_launch(
+                    placement_context=session_info.placement_context,
+                    name_cache=_capacity_group_names,
+                    landed_type=session_info.instance_type,
+                    landed_is_spot=bool(session_info.is_spot),
+                ).message
                 _session_data = {
                     "id": session_info.id,
                     "is_active": session_info.is_active,
@@ -277,8 +288,18 @@ class ListAllVirtualDesktops(Resource):
                     "instance_private_ip": session_info.instance_private_ip,
                     "instance_id": session_info.instance_id,
                     "instance_type": session_info.instance_type,
+                    # Capacity group launches: which group chose the list, the
+                    # priorities the walk passed over, and the one that served.
+                    # The session row alone cannot answer this -- the `placed`
+                    # event overwrites instance_type with what placed, so the
+                    # order it walked survives only in placement_context.
+                    "capacity_group_name": _launch_group["group_name"],
+                    "not_served": _launch_group["not_served"],
+                    "landed_priority": _launch_group["landed_priority"],
+                    "candidate_count": _launch_group["candidate_count"],
                     "instance_base_os": session_info.instance_base_os,
                     "support_hibernation": session_info.support_hibernation,
+                    "is_hibernated": session_info.is_hibernated,
                     "ami_arch": ami_arch,
                     "ami_id": ami_id,
                     "vdi_profile": f"{profile_name} (id: {profile_id})",

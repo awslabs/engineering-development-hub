@@ -14,7 +14,7 @@ the operator can keep it side-by-side with the dashboard.
 
 <head>
     {% include 'common/header.html' %}
-    <title>{{ _("Session Path") }} — {{ session_uuid[:8] }} — {{ cluster_id }}</title>
+    <title>{{ _("Session Path") }} - {{ session_uuid[:8] }} - {{ cluster_id }}</title>
     <style>
         body { background: var(--bg, #f5f6f8); }
         .step-card {
@@ -102,12 +102,12 @@ the operator can keep it side-by-side with the dashboard.
         <div id="sessionPathBody"></div>
     </div>
 
-    <script type="application/json" id="sessionPathData">{{ snapshot_json | safe }}</script>
+    <script type="application/json" id="sessionPathData">{{ snapshot_json | replace('&', '\\u0026') | replace('<', '\\u003c') | replace('>', '\\u003e') | safe }}</script>
 
     <script src="{{ url_for('static', filename='vendor/chart-js/chart.umd.js') }}"></script>
     <script>
         // Same renderer as the modal (kept in sync via dcv_overview.html
-        // — when editing the breadcrumb shape, edit BOTH places).
+        // - when editing the breadcrumb shape, edit BOTH places).
         // Window-isolated copy so this page works without the parent
         // dashboard JS loaded.
         const _DATA = JSON.parse(document.getElementById('sessionPathData').textContent || '{}');

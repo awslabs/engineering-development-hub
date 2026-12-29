@@ -1,0 +1,103 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Begin - Private temporary files. Added via common.sh.j2
+#
+# The bootstrap runs as root and /tmp is world-writable, so any name an
+# unprivileged user can predict there is a name they can pre-create as a
+# symlink; a root redirect or write then follows it (CWE-377). These helpers
+# keep bootstrap temporaries in a directory only root can write to, so the
+# protection does not depend on the name being unguessable.
+#
+#   edh_temp_file          a fresh file, mode 600
+#   edh_temp_dir           a fresh directory, mode 700
+#   edh_state_path <name>  a PREDICTABLE path for state a later call in the
+#                          same bootstrap reads back. Randomising one of these
+#                          breaks the caller, so only the directory protects it
+#
+# Base: EDH_BOOTSTRAP_ASSETS_FOLDER (/root/edh_bootstrap_<instance>, protected
+# by /root being 0700) when the bootstrap exported it, otherwise /run/edh,
+# which is root-owned on every systemd distribution EDH supports. mktemp is
+# given a full path template rather than -t, so a TMPDIR inherited from the
+# environment cannot redirect the result.
+#
+# Each returns non-zero and logs instead of aborting. Callers read the path
+# through $(...), which runs a subshell, so aborting inside one of these would
+# end that subshell and leave the caller running with an empty path. EVERY
+# CALL SITE MUST TEST THE STATUS; what to do about a failure belongs to the
+# caller, which is fatal in a bootstrap step and a warning in a function
+# documented not to abort. The diagnostics below go to stderr, so they survive
+# the subshell even though the path does not.
+
+function edh_temp_base () {
+  local BASE
+  if [[ -n "${EDH_BOOTSTRAP_ASSETS_FOLDER:-}" ]] && [[ -d "${EDH_BOOTSTRAP_ASSETS_FOLDER}" ]]; then
+    BASE="${EDH_BOOTSTRAP_ASSETS_FOLDER}/tmp"
+  else
+    BASE="/run/edh"
+  fi
+
+  # A symlink here would defeat the point: both candidate parents are
+  # root-only, so one can be present only if root put it there.
+  if [[ -L "${BASE}" ]]; then
+    log_error "edh_temp_base: ${BASE} is a symlink; refusing to use it for bootstrap temporary files"
+    return 1
+  fi
+
+  # /run is root-only, but a tmpfiles.d entry from another package can create
+  # /run/edh owned by a service user, who could then plant symlinks inside it
+  # for the per-file writes below to follow. Same check the Apptainer cache
+  # root performs.
+  if [[ -e "${BASE}" ]] && [[ "$(stat -c '%U' "${BASE}" 2>/dev/null)" != "root" ]]; then
+    log_error "edh_temp_base: ${BASE} exists and is not owned by root; refusing to use it for bootstrap temporary files"
+    return 1
+  fi
+
+  if ! mkdir -p "${BASE}" 2>/dev/null; then
+    log_error "edh_temp_base: unable to create ${BASE}"
+    return 1
+  fi
+  chmod 700 "${BASE}" 2>/dev/null
+
+  echo "${BASE}"
+}
+
+function edh_temp_file () {
+  local BASE
+  BASE=$(edh_temp_base) || return 1
+  local TEMP_PATH
+  if ! TEMP_PATH=$(mktemp "${BASE}/edh.XXXXXXXXXX"); then
+    log_error "edh_temp_file: mktemp failed under ${BASE}"
+    return 1
+  fi
+  chmod 600 "${TEMP_PATH}"
+  echo "${TEMP_PATH}"
+}
+
+function edh_temp_dir () {
+  local BASE
+  BASE=$(edh_temp_base) || return 1
+  local TEMP_PATH
+  if ! TEMP_PATH=$(mktemp -d "${BASE}/edh.XXXXXXXXXX"); then
+    log_error "edh_temp_dir: mktemp -d failed under ${BASE}"
+    return 1
+  fi
+  chmod 700 "${TEMP_PATH}"
+  echo "${TEMP_PATH}"
+}
+
+function edh_state_path () {
+  local NAME="${1:-}"
+  if [[ -z "${NAME}" ]]; then
+    log_error "edh_state_path requires a name"
+    return 1
+  fi
+  if [[ "${NAME}" == */* ]]; then
+    log_error "edh_state_path name must not contain a path separator: ${NAME}"
+    return 1
+  fi
+  local BASE
+  BASE=$(edh_temp_base) || return 1
+  echo "${BASE}/${NAME}"
+}
+# End - Private temporary files

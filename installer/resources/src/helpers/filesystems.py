@@ -9,11 +9,14 @@ All variables will be retrieved dynamically
 """
 
 from aws_cdk import (
+    Aws,
     Tags,
     CfnDeletionPolicy,
     aws_efs as efs,
     aws_ec2 as ec2,
     aws_fsx as fsx,
+    aws_iam as iam,
+    custom_resources as cr,
     CfnTag,
 )
 
@@ -24,8 +27,12 @@ from helpers import (
     security_groups as security_groups_helper,
     secretsmanager as secretsmanager_helper,
     ec2 as ec2_helper,
+    directory_domain as directory_domain_helper,
+    fsx_endpoints as fsx_endpoints_helper,
 )
 import logging
+
+from helpers import fsx_pricing
 
 
 # Note: cdk_construct.py is called via `cdk` CLI and not via install_soca.py, so we can't inherit the default logger and must create a new one
@@ -33,6 +40,182 @@ import logging
 # Filesystem/storage construction (uses helpers/storage.get_filesystem_dns)
 
 logger = logging.getLogger("soca_logger")
+
+
+_FSX_ONTAP_BUILDABLE = fsx_pricing.FSX_ONTAP_BUILDABLE
+_FSX_ONTAP_PRICING_NAMES = fsx_pricing.FSX_ONTAP_PRICING_NAMES
+AUTO_DEPLOYMENT_TYPE = fsx_pricing.AUTO_DEPLOYMENT_TYPE
+AUTO_MAZ_DEPLOYMENT_TYPE = fsx_pricing.AUTO_MAZ_DEPLOYMENT_TYPE
+AUTO_SAZ_DEPLOYMENT_TYPE = fsx_pricing.AUTO_SAZ_DEPLOYMENT_TYPE
+AUTO_DEPLOYMENT_TYPES = fsx_pricing.AUTO_DEPLOYMENT_TYPES
+ontap_is_multi_az = fsx_pricing.ontap_is_multi_az
+ontap_auto_family = fsx_pricing.ontap_auto_family
+ontap_deployment_preference = fsx_pricing.ontap_deployment_preference
+
+
+def _die(message: str) -> None:
+    logger.fatal(message)
+    sys.exit(1)
+
+
+def resolve_ontap_deployment_type(*, configured, region, probe):
+    _configured = str(configured or "").upper() or AUTO_DEPLOYMENT_TYPE
+    _auto_family = ontap_auto_family(_configured)
+
+    if not _auto_family and _configured not in _FSX_ONTAP_PRICING_NAMES:
+        _die(
+            f"Config.storage.<fs>.fsx_ontap.deployment_type must be one of "
+            f"{sorted(AUTO_DEPLOYMENT_TYPES)} or "
+            f"{sorted(_FSX_ONTAP_PRICING_NAMES)}, got {_configured}"
+        )
+
+    if not probe:
+        if _auto_family:
+            _fallback = (
+                fsx_pricing.ONTAP_FALLBACK_MULTI_AZ
+                if _auto_family == "MULTI_AZ"
+                else fsx_pricing.ONTAP_FALLBACK_SINGLE_AZ
+            )
+            logger.warning(
+                f"Pricing API unavailable for {region}; using {_fallback} unverified"
+            )
+            return _fallback, "auto-fallback (unverified)"
+        logger.warning(
+            f"Pricing API unavailable; using {_configured} in {region} unverified"
+        )
+        return _configured, "configured (unverified)"
+
+    _ontap_options = probe.get(region, {}).get("ONTAP", [])
+
+    if _auto_family:
+        _multi_az = _auto_family == "MULTI_AZ"
+        _preference = ontap_deployment_preference(
+            _ontap_options, multi_az=_multi_az
+        )
+        if not _preference:
+            _family = "Multi-AZ" if _multi_az else "Single-AZ"
+            _die(
+                f"No {_family} FSx/ONTAP type in {region}; offered: "
+                f"{sorted(_ontap_options) or 'none'}"
+            )
+        return _preference[0], _configured.lower()
+
+    if _FSX_ONTAP_PRICING_NAMES[_configured] not in _ontap_options:
+        _die(
+            f"Config.storage.<fs>.fsx_ontap.deployment_type {_configured} "
+            f"({_FSX_ONTAP_PRICING_NAMES[_configured]}) is not offered in "
+            f"{region}; offered: {sorted(_ontap_options) or 'none'}"
+        )
+
+    return _configured, "configured"
+
+
+def resolve_ontap_throughput(*, configured_throughput, deployment_type):
+    _spec = _FSX_ONTAP_BUILDABLE.get(deployment_type)
+    if not _spec:
+        _die(f"No throughput values for {deployment_type}")
+
+    if not configured_throughput:
+        return _spec["default_throughput"]
+
+    if configured_throughput not in _spec["throughputs"]:
+        _die(
+            f"Invalid throughput_capacity {configured_throughput} for "
+            f"{deployment_type}. Accepted values: {list(_spec['throughputs'])}"
+        )
+
+    return configured_throughput
+
+
+FSX_ROUTE_TABLE_TAG_KEY = "AmazonFSx"
+FSX_ROUTE_TABLE_TAG_VALUE = "ManagedByAmazonFSx"
+
+
+def _tag_route_tables_for_fsx(
+    scope,
+    *,
+    fs_key: str,
+    route_table_ids: list,
+    user_specified_variables=None,
+):
+    """
+    Tag the route tables a Multi-AZ ONTAP filesystem is given.
+
+    FSx authorizes its own route changes on those tables by this tag, and adds
+    it itself only when the filesystem is created through the console or the
+    API. Created through CloudFormation it does not, and the filesystem becomes
+    unreachable. Returns the construct so the filesystem can depend on it.
+    """
+    if not route_table_ids:
+        return None
+
+    # No on_delete: the tag is removed only by removing the filesystem that
+    # needs it, and a route table can carry more than one.
+    _tagger = cr.AwsCustomResource(
+        scope,
+        f"FSxOntap{fs_key.capitalize()}RouteTableTag",
+        install_latest_aws_sdk=False,
+        on_create=cr.AwsSdkCall(
+            service="EC2",
+            action="createTags",
+            parameters={
+                "Resources": route_table_ids,
+                "Tags": [
+                    {
+                        "Key": FSX_ROUTE_TABLE_TAG_KEY,
+                        "Value": FSX_ROUTE_TABLE_TAG_VALUE,
+                    }
+                ],
+            },
+            physical_resource_id=cr.PhysicalResourceId.of(
+                f"{user_specified_variables.cluster_id}-{fs_key}-fsx-route-table-tag"
+            ),
+        ),
+        policy=cr.AwsCustomResourcePolicy.from_statements(
+            [
+                iam.PolicyStatement(
+                    actions=["ec2:CreateTags"],
+                    effect=iam.Effect.ALLOW,
+                    resources=[
+                        f"arn:{Aws.PARTITION}:ec2:{Aws.REGION}:{Aws.ACCOUNT_ID}:route-table/{_route_table_id}"
+                        for _route_table_id in route_table_ids
+                    ],
+                )
+            ]
+        ),
+    )
+
+    logger.info(
+        f"FSx/ONTAP {fs_key}: tagging route tables {route_table_ids} "
+        f"{FSX_ROUTE_TABLE_TAG_KEY}={FSX_ROUTE_TABLE_TAG_VALUE}"
+    )
+    return _tagger
+
+
+def ontap_service_account_secret_arns(*, get_config_key) -> list:
+    """
+    Per-filesystem ONTAP join service-account secret ARNs from Config.storage.
+    Read from iam_roles(), which runs before storage() builds the filesystems.
+    """
+    _arns: list = []
+    _fs_list: dict = get_config_key(
+        key_name="Config.storage", required=False, expected_type=dict
+    )
+
+    for _fs_key in _fs_list:
+        if not isinstance(_fs_list.get(_fs_key), dict):
+            continue
+
+        _arn: str = get_config_key(
+            key_name=f"Config.storage.{_fs_key}.fsx_ontap.service_account_secret_arn",
+            expected_type=str,
+            required=False,
+            default="",
+        )
+        if _arn and _arn not in _arns:
+            _arns.append(_arn)
+
+    return _arns
 
 
 def storage(
@@ -152,6 +335,233 @@ def storage(
     )
 
 
+def _vpc_ip_inventory(
+    scope,
+    *,
+    user_specified_variables=None,
+    get_vpc_ip_inventory=None,
+) -> dict:
+    """VPC address inventory for this install, read once and cached."""
+    _cached: dict = scope.soca_resources.get("vpc_ip_inventory", {})
+    if _cached:
+        return _cached
+
+    if get_vpc_ip_inventory is None:
+        logger.fatal(
+            "FSx/ONTAP in an existing VPC requires get_vpc_ip_inventory"
+        )
+        sys.exit(1)
+
+    _inventory: dict = get_vpc_ip_inventory(vpc_id=user_specified_variables.vpc_id)
+    scope.soca_resources["vpc_ip_inventory"] = _inventory
+    return _inventory
+
+
+def _ontap_network_type(
+    scope,
+    *,
+    fs_key: str,
+    subnet_ids: list,
+    user_specified_variables=None,
+    get_vpc_ip_inventory=None,
+):
+    """NetworkType for this filesystem.
+
+    FSx requires an Amazon-provided IPv6 CIDR on the subnets a dual-stack
+    filesystem is created in. EDH assigns one to the subnets of a VPC it
+    creates, so only an existing VPC can be short, and that is fatal: a cluster
+    configured for IPv6 must not quietly get an IPv4-only filesystem.
+    """
+    _network_type = fsx_endpoints_helper.network_type(
+        ipv6_enabled=scope.is_networking_af_enabled(address_family="ipv6")
+    )
+
+    if not _network_type or not user_specified_variables.vpc_id:
+        return _network_type
+
+    _ipv6_by_subnet: dict = _vpc_ip_inventory(
+        scope,
+        user_specified_variables=user_specified_variables,
+        get_vpc_ip_inventory=get_vpc_ip_inventory,
+    ).get("subnet_ipv6_cidrs", {})
+
+    _missing: list = [
+        _subnet_id
+        for _subnet_id in subnet_ids
+        if not _ipv6_by_subnet.get(_subnet_id)
+    ]
+
+    if _missing:
+        logger.fatal(
+            f"Config.feature_flags.Networking.EnableIPv6 is set, so FSx/ONTAP "
+            f"{fs_key} must be dual-stack, but {_missing} have no associated IPv6 "
+            "CIDR and FSx requires one on every subnet a dual-stack filesystem "
+            "uses. Assign an Amazon-provided IPv6 CIDR to the VPC and to these "
+            "subnets, or disable Config.feature_flags.Networking.EnableIPv6."
+        )
+        sys.exit(1)
+
+    return _network_type
+
+
+def _resolve_fsx_endpoint_range(
+    scope,
+    *,
+    fs_key: str,
+    config_key: str,
+    service_label: str,
+    shared_attribute: str,
+    reservation_key: str,
+    avoid_attribute: str,
+    get_config_key=None,
+    user_specified_variables=None,
+    get_vpc_ip_inventory=None,
+):
+    _requested: str = get_config_key(
+        key_name=config_key,
+        expected_type=str,
+        required=False,
+        default="",
+    )
+
+    _shared: tuple = getattr(scope, shared_attribute, ())
+    if not _requested and _shared:
+        logger.info(
+            f"{service_label} {fs_key}: using endpoint range {_shared[0]} already "
+            f"resolved for this cluster ({_shared[1]})"
+        )
+        return _shared[0]
+
+    _vpc_cidrs: list = []
+    _subnet_cidrs: list = []
+
+    if user_specified_variables.vpc_id:
+        _inventory: dict = _vpc_ip_inventory(
+            scope,
+            user_specified_variables=user_specified_variables,
+            get_vpc_ip_inventory=get_vpc_ip_inventory,
+        )
+        _vpc_cidrs = _inventory.get("vpc_cidrs", [])
+        _subnet_cidrs = _inventory.get("subnet_cidrs", [])
+        _avoid: tuple = getattr(scope, avoid_attribute, ())
+        if _avoid:
+            _subnet_cidrs = [*_subnet_cidrs, _avoid[0]]
+    else:
+        # Subnet CIDRs are CDK tokens at synth time, so the only safe value in a
+        # new VPC is the block network.py reserved out of the carve.
+        _vpc_cidrs = [user_specified_variables.vpc_cidr]
+        if not _requested:
+            _requested = scope.soca_resources.get(reservation_key, "")
+        if not _requested:
+            logger.fatal(
+                f"{config_key} is unset and no endpoint block could be reserved in "
+                f"{user_specified_variables.vpc_cidr}. Use a larger Config.network "
+                f"VPC CIDR, set {config_key} to a CIDR outside every subnet this "
+                f"install will create, or set it to {fsx_endpoints_helper.AWS_DEFAULT} "
+                "to accept a floating range from 198.19.0.0/16 that peered and "
+                "on-premises networks cannot reach."
+            )
+            sys.exit(1)
+
+    try:
+        _range, _provenance = fsx_endpoints_helper.resolve_endpoint_range(
+            requested=_requested,
+            vpc_cidrs=_vpc_cidrs,
+            subnet_cidrs=_subnet_cidrs,
+        )
+    except (
+        ValueError,
+        fsx_endpoints_helper.EndpointRangeUnavailable,
+    ) as _err:
+        logger.fatal(f"{config_key}: {_err}")
+        sys.exit(1)
+
+    if _range is None:
+        logger.warning(
+            f"{service_label} {fs_key} endpoint range left to FSx ({_provenance}). A "
+            "range outside the VPC CIDR is not reachable from peered or on-premises "
+            "networks and cannot be changed after creation."
+        )
+        return None
+
+    logger.info(f"{service_label} {fs_key} endpoint range {_range} ({_provenance})")
+    setattr(scope, shared_attribute, (_range, _provenance))
+    return _range
+
+
+def _resolve_ontap_endpoint_range(
+    scope,
+    *,
+    fs_key: str,
+    get_config_key=None,
+    user_specified_variables=None,
+    get_vpc_ip_inventory=None,
+):
+    return _resolve_fsx_endpoint_range(
+        scope,
+        fs_key=fs_key,
+        config_key=f"Config.storage.{fs_key}.fsx_ontap.endpoint_ip_address_range",
+        service_label="FSx/ONTAP",
+        shared_attribute="soca_filesystems_ontap_endpoint_range",
+        reservation_key="ontap_endpoint_reservation",
+        avoid_attribute="soca_filesystems_openzfs_endpoint_range",
+        get_config_key=get_config_key,
+        user_specified_variables=user_specified_variables,
+        get_vpc_ip_inventory=get_vpc_ip_inventory,
+    )
+
+
+def _resolve_openzfs_endpoint_range(
+    scope,
+    *,
+    fs_key: str,
+    get_config_key=None,
+    user_specified_variables=None,
+    get_vpc_ip_inventory=None,
+):
+    return _resolve_fsx_endpoint_range(
+        scope,
+        fs_key=fs_key,
+        config_key=f"Config.storage.{fs_key}.fsx_openzfs.endpoint_ip_address_range",
+        service_label="FSx/OpenZFS",
+        shared_attribute="soca_filesystems_openzfs_endpoint_range",
+        reservation_key="openzfs_endpoint_reservation",
+        avoid_attribute="soca_filesystems_ontap_endpoint_range",
+        get_config_key=get_config_key,
+        user_specified_variables=user_specified_variables,
+        get_vpc_ip_inventory=get_vpc_ip_inventory,
+    )
+
+
+def _build_ontap_configuration_property(
+    *,
+    deployment_type,
+    throughput_capacity,
+    automatic_backup_retention_days,
+    daily_automatic_backup_start_time,
+    fsx_admin_password,
+    preferred_subnet_id=None,
+    route_table_ids=None,
+    endpoint_ip_address_range=None,
+):
+    _kwargs: dict = {
+        "deployment_type": deployment_type,
+        "throughput_capacity": throughput_capacity,
+        "automatic_backup_retention_days": automatic_backup_retention_days,
+        "daily_automatic_backup_start_time": daily_automatic_backup_start_time,
+        "fsx_admin_password": fsx_admin_password,
+    }
+    if ontap_is_multi_az(deployment_type):
+        _kwargs.update(
+            {
+                "preferred_subnet_id": preferred_subnet_id,
+                "route_table_ids": route_table_ids,
+                "endpoint_ip_address_range": endpoint_ip_address_range,
+            }
+        )
+    return fsx.CfnFileSystem.OntapConfigurationProperty(**_kwargs)
+
+
 def _storage_build_fsx_ontap_filesystem(
     scope,
     fs_key: str,
@@ -160,47 +570,44 @@ def _storage_build_fsx_ontap_filesystem(
     get_kms_key_id=None,
     user_specified_variables=None,
     get_subnet_route_table_by_subnet_id=None,
+    get_vpc_ip_inventory=None,
 ):
     """
     Build an FSx/ONTAP filesystem.
     """
     logger.debug(f"_storage_build_fsx_ontap_filesystem called for {fs_key}")
 
-    _deployment_type: str = get_config_key(
+    _configured_deployment_type: str = get_config_key(
         key_name=f"Config.storage.{fs_key}.fsx_ontap.deployment_type",
         expected_type=str,
         required=False,
-        default="MULTI_AZ_2",
+        default=fsx_endpoints_helper.DEFAULT_DEPLOYMENT_TYPE,
     ).upper()
 
-    # Determine the regions that various FSx types are supported
     _fsx_regional_capability: dict = scope.get_fsx_deployment_options_by_region(
         region=user_specified_variables.region
     )
 
-    _throughput_capacity: int = get_config_key(
-        key_name=f"Config.storage.{fs_key}.fsx_ontap.throughput_capacity",
-        expected_type=int,
-        required=False,
-        default=256,
+    _deployment_type, _deployment_type_source = resolve_ontap_deployment_type(
+        configured=_configured_deployment_type,
+        region=user_specified_variables.region,
+        probe=_fsx_regional_capability,
+    )
+    logger.info(
+        f"FSx/ONTAP {fs_key}: {_deployment_type} "
+        f"({_deployment_type_source}) in {user_specified_variables.region}"
     )
 
-    _allowed_throughput_capacity = {
-        "MULTI_AZ_1": [128, 256, 512, 1024, 2048, 4096],
-        "MULTI_AZ_2": [384, 768, 1536, 3072, 6144],
-        "SINGLE_AZ_1": [128, 256, 512, 1024, 2048, 4096],
-        # "SINGLE_AZ_2": Too many options, will let CLoudFormation returns the error based on HA pair
-    }
+    _is_multi_az: bool = ontap_is_multi_az(_deployment_type)
 
-    if _deployment_type in _allowed_throughput_capacity:
-        if (
-            _throughput_capacity
-            not in _allowed_throughput_capacity[_deployment_type]
-        ):
-            logger.fatal(
-                f"Invalid throughput_capacity {_throughput_capacity} for {_deployment_type}. Accepted value: {_allowed_throughput_capacity[_deployment_type]}"
-            )
-            sys.exit(1)
+    _throughput_capacity: int = resolve_ontap_throughput(
+        configured_throughput=get_config_key(
+            key_name=f"Config.storage.{fs_key}.fsx_ontap.throughput_capacity",
+            expected_type=int,
+            required=False,
+        ),
+        deployment_type=_deployment_type,
+    )
 
     _storage_capacity: int = get_config_key(
         key_name=f"Config.storage.{fs_key}.fsx_ontap.storage_capacity",
@@ -208,34 +615,6 @@ def _storage_build_fsx_ontap_filesystem(
         required=False,
         default=1024,
     )
-
-    # Is the desired deployment type supported in the region?
-    # Note that the Pricing API uses underscore (_) while the CFN string uses dashes (-)
-    # So we need to convert the CFN string to underscore
-    # There is also a case difference between the service names to accomodate
-    # So we make an extra copy of the string that we plan to mutate
-    _dep_type_lookup: str = _deployment_type.replace("_", "-").upper()
-
-    if _deployment_type == "MULTI_AZ_1":
-        _dep_type_lookup = "Multi-AZ"
-    elif _deployment_type == "MULTI_AZ_2":
-        _dep_type_lookup = "Multi-AZ-2"
-    elif _deployment_type == "SINGLE_AZ_1":
-        _dep_type_lookup = "Single-AZ_2N"
-    elif _deployment_type == "SINGLE_AZ_2":
-        _dep_type_lookup = "Single-AZ_2N-2"
-
-    logger.debug(
-        f"Checking if deployment type {_deployment_type} ({_dep_type_lookup=}) is supported in region {user_specified_variables.region}"
-    )
-
-    if _dep_type_lookup not in _fsx_regional_capability.get(
-        user_specified_variables.region, {}
-    ).get("ONTAP", []):
-        logger.fatal(
-            f"Config.storage.{fs_key}.fsx_ontap.deployment_type {_deployment_type} ({_dep_type_lookup=}) is not supported in region {user_specified_variables.region}"
-        )
-        sys.exit(1)
 
     _automatic_backup_retention_days: int = get_config_key(
         key_name=f"Config.storage.{fs_key}.fsx_ontap.automatic_backup_retention_days",
@@ -257,31 +636,74 @@ def _storage_build_fsx_ontap_filesystem(
         required=True,
     )
 
+    # Derived rather than required, so a fresh install needs no value and two
+    # clusters cannot take the same name in one directory. The derivation and
+    # its length ceiling live in directory_domain so the installer wizard can
+    # show the same value it is about to use.
+    _default_netbios_name: str = directory_domain_helper.default_svm_netbios_name(
+        cluster_id=user_specified_variables.cluster_id, fs_key=fs_key
+    )
+
     _netbios_name: str = get_config_key(
         key_name=f"Config.storage.{fs_key}.fsx_ontap.netbios_name",
         expected_type=str,
-        required=True,
+        required=False,
+        default=_default_netbios_name,
     ).upper()
 
-    if len(_netbios_name) > 15:
+    if len(_netbios_name) > directory_domain_helper.NETBIOS_MAX_LENGTH:
         logger.fatal(
-            f"Config.storage.{fs_key}.fsx_ontap.netbios_name must be 15 characters or less"
+            f"Config.storage.{fs_key}.fsx_ontap.netbios_name must be "
+            f"{directory_domain_helper.NETBIOS_MAX_LENGTH} characters or less"
         )
         sys.exit(1)
+
+    # Only AWS Managed AD has the delegated FSx administrators group. Domain
+    # Admins exists in every AD domain and is what FSx itself applies when the
+    # field is omitted.
+    if (
+        scope.directory_service_resource_setup.get("provider")
+        == "aws_ds_managed_activedirectory"
+    ):
+        _default_administrators_group = "AWS Delegated FSx Administrators"
+    else:
+        _default_administrators_group = "Domain Admins"
 
     _file_system_administrators_group: str = get_config_key(
         key_name=f"Config.storage.{fs_key}.fsx_ontap.file_system_administrators_group",
         expected_type=str,
-        default="AWS Delegated FSx Administrators",
+        default=_default_administrators_group,
         required=False,
     ).upper()
+
+    # Only AWS Managed AD has a derivable computer container. Any other
+    # provider leaves this empty, which keeps it out of the filesystem's SSM
+    # tree so the bootstrap falls back to computer_ou/storage then
+    # computer_ou/default.
+    if (
+        scope.directory_service_resource_setup.get("provider")
+        == "aws_ds_managed_activedirectory"
+    ):
+        _default_organizational_unit = f"OU=Computers, OU={scope.directory_service_resource_setup.get('short_name')},{scope.directory_service_resource_setup.get('domain_base')}"
+    else:
+        _default_organizational_unit = ""
 
     _organizational_unit_distinguished_name: str = get_config_key(
         key_name=f"Config.storage.{fs_key}.fsx_ontap.organizational_unit_distinguished_name",
         expected_type=str,
-        default=f"OU=Computers, OU={scope.directory_service_resource_setup.get('short_name')},{scope.directory_service_resource_setup.get('domain_base')}",
+        default=_default_organizational_unit,
         required=False,
     ).upper()
+
+    # A secret of the same shape as the directory service account, for a
+    # dedicated FSx join account. Unset: the SVM joins with the directory-wide
+    # service account.
+    _service_account_secret_arn: str = get_config_key(
+        key_name=f"Config.storage.{fs_key}.fsx_ontap.service_account_secret_arn",
+        expected_type=str,
+        default="",
+        required=False,
+    )
 
     _secret_name = (
         f"/edh/{user_specified_variables.cluster_id}/FSxOntapAdminPassword{fs_key}"
@@ -334,15 +756,17 @@ def _storage_build_fsx_ontap_filesystem(
                 sys.exit(1)
 
         # Now that we have built up _fsx_ontap_source_subnets, we need to populate the route table info
-        _rt_dict: dict = get_subnet_route_table_by_subnet_id(
-            subnet_ids=list(_fsx_ontap_source_subnets.keys())
-        )
-
-        if not _rt_dict:
-            logger.fatal(
-                f"FSx/ONTAP - Unable to lookup route tables for {_fsx_ontap_source_subnets=}"
+        _rt_dict: dict = {}
+        if _is_multi_az:
+            _rt_dict = get_subnet_route_table_by_subnet_id(
+                subnet_ids=list(_fsx_ontap_source_subnets.keys())
             )
-            sys.exit(1)
+
+            if not _rt_dict:
+                logger.fatal(
+                    f"FSx/ONTAP - Unable to lookup route tables for {_fsx_ontap_source_subnets=}"
+                )
+                sys.exit(1)
 
         for _sn_id in _rt_dict:
             _rt_id: str = _rt_dict.get(_sn_id, "")
@@ -393,6 +817,9 @@ def _storage_build_fsx_ontap_filesystem(
 
             logger.debug(f"FSx/ONTAP - Adding VPC subnet {_subnet}")
             _vpc_subnets_id.append(_subnet)
+
+            if not _is_multi_az:
+                continue
 
             _route_id = _fsx_ontap_source_subnets.get(_subnet, {}).get(
                 "route_table_id", ""
@@ -482,38 +909,70 @@ def _storage_build_fsx_ontap_filesystem(
                     description=f"{_sg_peer} {_port}",
                 )
 
-    if _deployment_type in ["MULTI_AZ_1", "MULTI_AZ_2"]:
-        _ontap_configuration_property = fsx.CfnFileSystem.OntapConfigurationProperty(
-            preferred_subnet_id=_vpc_subnets_id[0],
+    if not _vpc_subnets_id:
+        _die(f"FSx/ONTAP {_deployment_type} requires at least one private subnet")
+
+    _subnet_ids: list = _vpc_subnets_id[: 2 if _is_multi_az else 1]
+
+    if _is_multi_az and len(_vpc_subnets_id) < 2:
+        _die(f"FSx/ONTAP {_deployment_type} requires two private subnets")
+
+    _endpoint_ip_address_range = None
+    if _is_multi_az:
+        _endpoint_ip_address_range = _resolve_ontap_endpoint_range(
+            scope,
+            fs_key=fs_key,
+            get_config_key=get_config_key,
+            user_specified_variables=user_specified_variables,
+            get_vpc_ip_inventory=get_vpc_ip_inventory,
+        )
+
+    # Multi-AZ only: Single-AZ is given no route tables and manages no routes.
+    _route_table_tagger = None
+    if _is_multi_az:
+        _route_table_tagger = _tag_route_tables_for_fsx(
+            scope,
+            fs_key=fs_key,
             route_table_ids=_route_table_ids,
-            deployment_type=_deployment_type,
-            throughput_capacity=_throughput_capacity,
-            automatic_backup_retention_days=_automatic_backup_retention_days,
-            daily_automatic_backup_start_time=_daily_automatic_backup_start_time,
-            fsx_admin_password=secretsmanager_helper.resolve_secret_as_str(
-                secret_construct=_fsx_admin_password, password_key="password"
-            ),
+            user_specified_variables=user_specified_variables,
         )
-    elif _deployment_type in ["SINGLE_AZ_1", "SINGLE_AZ_2"]:
-        # TODO: implement SINGLE_AZ ONTAP configuration
-        logger.fatal(
-            f"Config.storage.{fs_key}.fsx_ontap.deployment_type {_deployment_type} is not yet implemented"
-        )
-        sys.exit(1)
-    else:
-        logger.fatal(
-            f"Ontap {_deployment_type=} must be SINGLE_AZ_1, SINGLE_AZ_2, MULTI_AZ_1 or MULTI_AZ_2 "
-        )
-        sys.exit(1)
+
+    _ontap_configuration_property = _build_ontap_configuration_property(
+        deployment_type=_deployment_type,
+        throughput_capacity=_throughput_capacity,
+        automatic_backup_retention_days=_automatic_backup_retention_days,
+        daily_automatic_backup_start_time=_daily_automatic_backup_start_time,
+        fsx_admin_password=secretsmanager_helper.resolve_secret_as_str(
+            secret_construct=_fsx_admin_password, password_key="password"
+        ),
+        preferred_subnet_id=_vpc_subnets_id[0],
+        route_table_ids=_route_table_ids,
+        endpoint_ip_address_range=_endpoint_ip_address_range,
+    )
 
     # Define the FSx for ONTAP filesystem
+    _network_type = _ontap_network_type(
+        scope,
+        fs_key=fs_key,
+        subnet_ids=_subnet_ids,
+        user_specified_variables=user_specified_variables,
+        get_vpc_ip_inventory=get_vpc_ip_inventory,
+    )
+
+    if _network_type:
+        logger.info(
+            f"FSx/ONTAP {fs_key} network type {_network_type}. FSx selects the IPv6 "
+            "endpoint range from the VPC IPv6 CIDRs."
+        )
+
     _ontap_filesystem = fsx.CfnFileSystem(
         scope,
         f"FSxOntap{fs_key.capitalize()}",
-        subnet_ids=_vpc_subnets_id[:2],  # 2 subnets max
+        subnet_ids=_subnet_ids,
         file_system_type="ONTAP",
         kms_key_id=_kms_key_id if _kms_key_id else "alias/aws/fsx",
         storage_capacity=_storage_capacity,
+        network_type=_network_type,
         ontap_configuration=_ontap_configuration_property,
         security_group_ids=[
             scope.soca_resources[f"fs_{fs_key}_sg"].security_group_id
@@ -530,6 +989,10 @@ def _storage_build_fsx_ontap_filesystem(
             {"key": "edh:FsxAdminSecretName", "value": _secret_name},
         ],
     )
+
+    # The tag has to be on the route tables before FSx adds its routes.
+    if _route_table_tagger is not None:
+        _ontap_filesystem.node.add_dependency(_route_table_tagger)
 
     # Create the SVM
     if not scope.directory_service_resource_setup.get("domain_controller_ips", []):
@@ -561,6 +1024,7 @@ def _storage_build_fsx_ontap_filesystem(
         "svm_netbios_name": _netbios_name,
         "svm_organizational_unit": _organizational_unit_distinguished_name,
         "svm_file_system_administrators_group": _file_system_administrators_group,
+        "svm_service_account_secret_arn": _service_account_secret_arn,
     }
 
     if scope.directory_service_resource_setup.get("use_existing_directory") is False:
@@ -588,6 +1052,323 @@ def _storage_build_fsx_ontap_filesystem(
     )
 
     return str(_volume.attr_volume_id)
+
+
+_OPENZFS_DEPLOYMENT_TYPES = fsx_pricing.OPENZFS_DEPLOYMENT_TYPES
+
+
+def _openzfs_configuration_property(
+    *,
+    deployment_type,
+    throughput_capacity,
+    automatic_backup_retention_days,
+    daily_automatic_backup_start_time,
+    preferred_subnet_id=None,
+    route_table_ids=None,
+    endpoint_ip_address_range=None,
+):
+    _kwargs: dict = {
+        "deployment_type": deployment_type,
+        "throughput_capacity": throughput_capacity,
+        "automatic_backup_retention_days": automatic_backup_retention_days,
+        "daily_automatic_backup_start_time": daily_automatic_backup_start_time,
+        "root_volume_configuration": fsx.CfnFileSystem.RootVolumeConfigurationProperty(
+            nfs_exports=[
+                fsx.CfnFileSystem.NfsExportsProperty(
+                    client_configurations=[
+                        fsx.CfnFileSystem.ClientConfigurationsProperty(
+                            clients="*",
+                            options=["rw", "crossmnt"],
+                        )
+                    ]
+                )
+            ]
+        ),
+    }
+    if _OPENZFS_DEPLOYMENT_TYPES[deployment_type]["multi_az"]:
+        _kwargs.update(
+            {
+                "preferred_subnet_id": preferred_subnet_id,
+                "route_table_ids": route_table_ids,
+                "endpoint_ip_address_range": endpoint_ip_address_range,
+            }
+        )
+    return fsx.CfnFileSystem.OpenZFSConfigurationProperty(**_kwargs)
+
+
+def resolve_openzfs_deployment_type(*, configured, region, probe):
+    _configured = (
+        str(configured or "").upper()
+        or fsx_pricing.OPENZFS_DEFAULT_DEPLOYMENT_TYPE
+    )
+    _auto_family = fsx_pricing.openzfs_auto_family(_configured)
+
+    if _auto_family:
+        if not probe:
+            _fallback = (
+                fsx_pricing.OPENZFS_FALLBACK_MULTI_AZ
+                if _auto_family == "MULTI_AZ"
+                else fsx_pricing.OPENZFS_FALLBACK_SINGLE_AZ
+            )
+            logger.warning(
+                f"Pricing API unavailable for {region}; using {_fallback} unverified"
+            )
+            return _fallback, "auto-fallback (unverified)"
+
+        _options = probe.get(region, {}).get("OpenZFS", [])
+        _preference = fsx_pricing.openzfs_deployment_preference(
+            _options, multi_az=_auto_family == "MULTI_AZ"
+        )
+        if not _preference:
+            _family = "Multi-AZ" if _auto_family == "MULTI_AZ" else "Single-AZ"
+            _die(
+                f"No {_family} FSx/OpenZFS type in {region}; offered: "
+                f"{sorted(_options) or 'none'}"
+            )
+        return _preference[0], _configured.lower()
+
+    if _configured not in _OPENZFS_DEPLOYMENT_TYPES:
+        _die(
+            f"Config.storage.<fs>.fsx_openzfs.deployment_type must be one of "
+            f"{sorted(_OPENZFS_DEPLOYMENT_TYPES)}, got {_configured}"
+        )
+
+    return _configured, "configured"
+
+
+def _openzfs_subnet_targets(
+    scope,
+    *,
+    user_specified_variables=None,
+    get_subnet_route_table_by_subnet_id=None,
+    multi_az=False,
+):
+    _source: dict = {}
+
+    if user_specified_variables.private_subnets is not None:
+        for _sn in user_specified_variables.private_subnets:
+            _sn_id = _sn.split(",")[0]
+            _source.setdefault(_sn_id, {"subnet_id": _sn_id})
+
+        if multi_az:
+            _rt_dict = get_subnet_route_table_by_subnet_id(
+                subnet_ids=list(_source.keys())
+            )
+            if not _rt_dict:
+                _die(f"FSx/OpenZFS - Unable to lookup route tables for {_source=}")
+            for _sn_id in _source:
+                _rt_id = _rt_dict.get(_sn_id, "")
+                if not _rt_id:
+                    _die(
+                        f"FSx/OpenZFS - Unable to lookup route table for subnet {_sn_id}"
+                    )
+                _source[_sn_id]["route_table_id"] = _rt_id
+    else:
+        for _sn in (
+            scope.soca_resources["vpc"]
+            .select_subnets(
+                subnet_type=ec2_helper.private_subnet_type(
+                    scope.soca_resources["vpc"]
+                )
+            )
+            .subnets
+        ):
+            _source[_sn.subnet_id] = {
+                "subnet_id": _sn.subnet_id,
+                "route_table_id": _sn.route_table.route_table_id,
+            }
+
+    _subnet_ids = list(_source)
+    _route_table_ids: list = []
+    if multi_az:
+        for _info in _source.values():
+            _rt_id = _info.get("route_table_id", "")
+            if _rt_id and _rt_id not in _route_table_ids:
+                _route_table_ids.append(_rt_id)
+
+    return _subnet_ids, _route_table_ids
+
+
+def _storage_build_fsx_openzfs_filesystem(
+    scope,
+    fs_key: str,
+    *,
+    get_config_key=None,
+    get_kms_key_id=None,
+    user_specified_variables=None,
+    get_subnet_route_table_by_subnet_id=None,
+    get_vpc_ip_inventory=None,
+):
+    logger.debug(f"_storage_build_fsx_openzfs_filesystem called for {fs_key}")
+
+    _configured_deployment_type: str = get_config_key(
+        key_name=f"Config.storage.{fs_key}.fsx_openzfs.deployment_type",
+        expected_type=str,
+        required=False,
+        default=fsx_pricing.OPENZFS_DEFAULT_DEPLOYMENT_TYPE,
+    ).upper()
+
+    _probe: dict = {}
+    if fsx_pricing.openzfs_auto_family(_configured_deployment_type):
+        _probe = scope.get_fsx_deployment_options_by_region(
+            region=user_specified_variables.region
+        )
+
+    _deployment_type, _deployment_type_source = resolve_openzfs_deployment_type(
+        configured=_configured_deployment_type,
+        region=user_specified_variables.region,
+        probe=_probe,
+    )
+    logger.info(
+        f"FSx/OpenZFS {fs_key}: {_deployment_type} "
+        f"({_deployment_type_source}) in {user_specified_variables.region}"
+    )
+
+    if _deployment_type not in _OPENZFS_DEPLOYMENT_TYPES:
+        _die(
+            f"Config.storage.{fs_key}.fsx_openzfs.deployment_type must be one "
+            f"of {sorted(_OPENZFS_DEPLOYMENT_TYPES)}, got {_deployment_type}"
+        )
+
+    _spec = _OPENZFS_DEPLOYMENT_TYPES[_deployment_type]
+    _throughput_capacity: int = get_config_key(
+        key_name=f"Config.storage.{fs_key}.fsx_openzfs.throughput_capacity",
+        expected_type=int,
+        required=False,
+        default=0,
+    )
+    if not _throughput_capacity:
+        _throughput_capacity = _spec["default_throughput"]
+    elif _throughput_capacity not in _spec["throughputs"]:
+        _die(
+            f"Invalid throughput_capacity {_throughput_capacity} for "
+            f"{_deployment_type}. Accepted values: {list(_spec['throughputs'])}"
+        )
+
+    _storage_capacity: int = get_config_key(
+        key_name=f"Config.storage.{fs_key}.fsx_openzfs.storage_capacity",
+        expected_type=int,
+        required=False,
+        default=64,
+    )
+    if _storage_capacity < 64:
+        _die(
+            f"Config.storage.{fs_key}.fsx_openzfs.storage_capacity must be at "
+            f"least 64 GiB"
+        )
+
+    _automatic_backup_retention_days: int = get_config_key(
+        key_name=f"Config.storage.{fs_key}.fsx_openzfs.automatic_backup_retention_days",
+        expected_type=int,
+        required=False,
+        default=7,
+    )
+    _daily_automatic_backup_start_time: str = get_config_key(
+        key_name=f"Config.storage.{fs_key}.fsx_openzfs.daily_automatic_backup_start_time",
+        expected_type=str,
+        required=False,
+        default="03:00",
+    )
+
+    _multi_az = _spec["multi_az"]
+    _subnet_ids, _route_table_ids = _openzfs_subnet_targets(
+        scope,
+        user_specified_variables=user_specified_variables,
+        get_subnet_route_table_by_subnet_id=get_subnet_route_table_by_subnet_id,
+        multi_az=_multi_az,
+    )
+
+    if _multi_az and len(_subnet_ids) < 2:
+        _die("FSx/OpenZFS MULTI_AZ_1 requires two private subnets")
+    if not _subnet_ids:
+        _die(f"FSx/OpenZFS - no private subnets available for {fs_key}")
+
+    _subnet_ids = _subnet_ids[: 2 if _multi_az else 1]
+
+    _kms_key_id = get_kms_key_id(
+        config_key_names=[
+            f"Config.storage.{fs_key}.kms_key_id",
+            "Config.storage.kms_key_id",
+        ],
+        allow_global_default=True,
+    )
+
+    scope.soca_resources[f"fs_{fs_key}_sg"] = (
+        security_groups_helper.create_security_groups(
+            scope=scope,
+            construct_id=f"FSxOpenZfs{fs_key.capitalize()}SecurityGroup",
+            vpc=scope.soca_resources["vpc"],
+            allow_all_outbound=True,
+            allow_all_ipv6_outbound=True,
+            description=f"FSx/OpenZFS {fs_key.capitalize()} Security Group",
+        )
+    )
+    Tags.of(scope.soca_resources[f"fs_{fs_key}_sg"]).add(
+        key="Name",
+        value=f"{user_specified_variables.cluster_id}-OpenZFS{fs_key.capitalize()}SG",
+    )
+
+    for _sg_peer in [
+        "compute_node_sg",
+        "vdi_node_sg",
+        "controller_sg",
+        "login_node_sg",
+        "target_node_sg",
+    ]:
+        security_groups_helper.create_ingress_rule(
+            security_group=scope.soca_resources[f"fs_{fs_key}_sg"],
+            peer=ec2.Peer.security_group_id(
+                scope.soca_resources[_sg_peer].security_group_id
+            ),
+            connection=ec2.Port.tcp(2049),
+            description=f"Allow NFS from {_sg_peer}",
+        )
+
+    _openzfs_configuration = _openzfs_configuration_property(
+        deployment_type=_deployment_type,
+        throughput_capacity=_throughput_capacity,
+        automatic_backup_retention_days=_automatic_backup_retention_days,
+        daily_automatic_backup_start_time=_daily_automatic_backup_start_time,
+        preferred_subnet_id=_subnet_ids[0],
+        route_table_ids=_route_table_ids,
+        endpoint_ip_address_range=(
+            _resolve_openzfs_endpoint_range(
+                scope,
+                fs_key=fs_key,
+                get_config_key=get_config_key,
+                user_specified_variables=user_specified_variables,
+                get_vpc_ip_inventory=get_vpc_ip_inventory,
+            )
+            if _multi_az
+            else None
+        ),
+    )
+
+    _openzfs_filesystem = fsx.CfnFileSystem(
+        scope,
+        f"FSxOpenZfs{fs_key.capitalize()}",
+        file_system_type="OPENZFS",
+        subnet_ids=_subnet_ids,
+        storage_capacity=_storage_capacity,
+        storage_type="SSD",
+        kms_key_id=_kms_key_id if _kms_key_id else "alias/aws/fsx",
+        open_zfs_configuration=_openzfs_configuration,
+        security_group_ids=[
+            scope.soca_resources[f"fs_{fs_key}_sg"].security_group_id
+        ],
+        tags=[
+            {
+                "key": "Name",
+                "value": f"{user_specified_variables.cluster_id}-{fs_key.capitalize()}",
+            },
+            {
+                "key": "edh:BackupPlan",
+                "value": user_specified_variables.cluster_id,
+            },
+        ],
+    )
+
+    return str(_openzfs_filesystem.ref)
 
 
 def _storage_build_fsx_lustre_filesystem(

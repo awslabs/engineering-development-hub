@@ -34,6 +34,14 @@ import logging
 
 logger = logging.getLogger("soca_logger")
 
+# Parameter subpaths under /edh/<cluster>/configuration that the DcvPlacement
+# Lambda is granted ssm:GetParameter on. Every subpath it reads must be covered
+# here; tests/vdi_placement asserts the two agree.
+DCV_PLACEMENT_SSM_SUBPATHS = (
+    "dcv/placement/*",
+    "FeatureFlags/EnableCapacityReservation",
+)
+
 
 def vdi_launch_history(
     scope,
@@ -92,6 +100,61 @@ def vdi_launch_history(
 
     logger.debug(
         f"VDI launch history table configured: {_table.table_name}"
+    )
+
+    # --- Placement history: domain-neutral, not VDI-specific ---------------
+    #
+    # What an ordered list of instance candidates actually did: which one
+    # served the request, which were asked and refused, and in which AZ.
+    # A VDI capacity group is one subject; an HPC queue is another, and it
+    # needs no change here beyond writing its own domain. Hence the name:
+    # burying this in a vdi-* table would make every later caller look like
+    # a virtual desktop.
+    #
+    # Same shape as the launch-history table above (pk/sk + TTL) because the
+    # access pattern is the same: one partition per subject, Query the recent
+    # slice, expire the rest.
+    _placement_table = dynamodb.Table(
+        scope,
+        "PlacementHistoryTable",
+        table_name=f"{_cluster_id}-placement-history",
+        partition_key=dynamodb.Attribute(
+            name="pk", type=dynamodb.AttributeType.STRING
+        ),
+        sort_key=dynamodb.Attribute(
+            name="sk", type=dynamodb.AttributeType.STRING
+        ),
+        billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+        time_to_live_attribute="expires_at",
+        removal_policy=RemovalPolicy.DESTROY,
+        point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
+            point_in_time_recovery_enabled=False
+        ),
+    )
+    scope.soca_resources["placement_history_table"] = _placement_table
+
+    if _controller_role is not None:
+        _controller_role.attach_inline_policy(
+            iam.Policy(
+                scope,
+                "PlacementHistoryTableAccess",
+                statements=[
+                    iam.PolicyStatement(
+                        sid="PlacementHistoryReadWrite",
+                        actions=[
+                            "dynamodb:PutItem",
+                            "dynamodb:Query",
+                            "dynamodb:GetItem",
+                            "dynamodb:DescribeTable",
+                        ],
+                        resources=[_placement_table.table_arn],
+                    )
+                ],
+            )
+        )
+
+    logger.debug(
+        f"Placement history table configured: {_placement_table.table_name}"
     )
 
     # --- Notification Fabric: DDB event log + nonce dedup ---
@@ -258,7 +321,8 @@ def vdi_launch_history(
                 actions=["ssm:GetParameter"],
                 resources=[
                     f"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:"
-                    f"parameter/edh/{_cluster_id}/configuration/dcv/placement/*"
+                    f"parameter/edh/{_cluster_id}/configuration/{_subpath}"
+                    for _subpath in DCV_PLACEMENT_SSM_SUBPATHS
                 ],
             ),
         ],
@@ -328,6 +392,11 @@ def vdi_launch_history(
                 sid="SNSPublish",
                 actions=["sns:Publish"],
                 resources=[f"arn:{Aws.PARTITION}:sns:{scope.region}:{scope.account}:{_cluster_id}-*"],
+            ),
+            iam.PolicyStatement(
+                sid="KmsViaSnsForCfnEvents",
+                actions=["kms:Decrypt", "kms:GenerateDataKey*"],
+                resources=["*"]           
             ),
             iam.PolicyStatement(
                 sid="LambdaInvoke",
@@ -411,7 +480,8 @@ def vdi_launch_history(
         retry_attempts=0,
         vpc=scope.soca_resources["vpc"],
         vpc_subnets=ec2_helper.private_subnet_type_selection(
-            scope.soca_resources["vpc"]
+            scope.soca_resources["vpc"],
+            user_specified_variables=user_specified_variables,
         ),
         security_groups=[scope.soca_resources["dcv_event_relay_lambda_sg"]],
     )

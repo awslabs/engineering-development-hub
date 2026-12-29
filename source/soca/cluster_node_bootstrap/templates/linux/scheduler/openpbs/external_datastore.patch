@@ -1,0 +1,336 @@
+diff --git a/src/include/pbs_internal.h b/src/include/pbs_internal.h
+index ea9c91c1..36777f28 100644
+--- a/src/include/pbs_internal.h
++++ b/src/include/pbs_internal.h
+@@ -258,6 +258,9 @@ struct pbs_config
+ #ifdef WIN32
+ 	char *pbs_conf_remote_viewer; /* Remote viewer client executable for PBS GUI jobs, along with launch options */
+ #endif
++	int pbs_data_service_retry_secs;	/* reconnect budget for external dataservice, 0 = off */
++	int pbs_data_service_slow_ms;		/* log statements at or above this latency, 0 = off */
++	int pbs_data_service_stats_secs;	/* latency summary interval, 0 = off */
+ };
+ 
+ extern struct pbs_config pbs_conf;
+@@ -284,6 +287,9 @@ extern struct pbs_config pbs_conf;
+ #define PBS_CONF_MOM_SERVICE_PORT	     "PBS_MOM_SERVICE_PORT"
+ #define PBS_CONF_MANAGER_SERVICE_PORT	     "PBS_MANAGER_SERVICE_PORT"
+ #define PBS_CONF_DATA_SERVICE_PORT           "PBS_DATA_SERVICE_PORT"
++#define PBS_CONF_DATA_SERVICE_RETRY_SECS     "PBS_DATA_SERVICE_RETRY_SECS"
++#define PBS_CONF_DATA_SERVICE_SLOW_MS        "PBS_DATA_SERVICE_SLOW_MS"
++#define PBS_CONF_DATA_SERVICE_STATS_SECS     "PBS_DATA_SERVICE_STATS_SECS"
+ #define PBS_CONF_DATA_SERVICE_HOST           "PBS_DATA_SERVICE_HOST"
+ #define PBS_CONF_USE_COMPRESSION     	     "PBS_USE_COMPRESSION"
+ #define PBS_CONF_USE_MCAST		     "PBS_USE_MCAST"
+diff --git a/src/lib/Libdb/pgsql/db_common.c b/src/lib/Libdb/pgsql/db_common.c
+index 09d9c01a..52208682 100644
+--- a/src/lib/Libdb/pgsql/db_common.c
++++ b/src/lib/Libdb/pgsql/db_common.c
+@@ -56,6 +56,7 @@
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <errno.h>
++#include <time.h>
+ #include <arpa/inet.h>
+ #include "ticket.h"
+ #include "log.h"
+@@ -74,6 +75,11 @@ static char *get_dataservice_password(char *user, char *errmsg, int len);
+ static char *db_escape_str(void *conn, char *str);
+ static char *get_db_connect_string(char *host, int timeout, int *err_code, char *errmsg, int len);
+ static int db_prepare_sqls(void *conn);
++static int db_cmd_run(void *conn, char *stmt, int num_vars);
++static int db_query_run(void *conn, char *stmt, int num_vars, PGresult **res);
++static int db_execute_str_run(void *conn, char *sql);
++static void db_lat_record(char *stmt, double ms, int rc);
++static double db_now_ms(void);
+ static int db_cursor_next(void *conn, void *state, pbs_db_obj_info_t *obj);
+ 
+ extern char *pbs_get_dataservice_usr(char *, int);
+@@ -351,6 +357,78 @@ db_prepare_sqls(void *conn)
+ 	return 0;
+ }
+ 
++static struct {
++	time_t start;
++	long n;
++	long fail;
++	long reconnects;
++	double sum_ms;
++	double max_ms;
++	long b5, b50, b500, bslow;
++} db_lat;
++
++static double db_reconnect_ms;
++
++/*
++ * Opt-in reconnect for an external datastore: PBS_DATA_SERVICE_RETRY_SECS > 0.
++ * Only a lost connection is retried; any SQL error still returns -1 unchanged.
++ */
++static int
++db_conn_lost(void *conn)
++{
++	return pbs_conf.pbs_data_service_host != NULL &&
++	       pbs_conf.pbs_data_service_retry_secs > 0 &&
++	       PQstatus((PGconn *) conn) == CONNECTION_BAD;
++}
++
++static int
++db_reconnect(void *conn)
++{
++	time_t deadline = time(NULL) + pbs_conf.pbs_data_service_retry_secs;
++	double t0 = db_now_ms();
++	int delay = 1;
++
++	log_eventf(PBSEVENT_SYSTEM | PBSEVENT_FORCE, PBS_EVENTCLASS_SERVER, LOG_WARNING, __func__,
++		   "PBS dataservice connection lost; retrying for up to %d seconds",
++		   pbs_conf.pbs_data_service_retry_secs);
++	while (time(NULL) < deadline) {
++		PQreset((PGconn *) conn);
++		if (PQstatus((PGconn *) conn) == CONNECTION_OK && db_prepare_sqls(conn) == 0) {
++			db_reconnect_ms += db_now_ms() - t0;
++			log_eventf(PBSEVENT_SYSTEM | PBSEVENT_FORCE, PBS_EVENTCLASS_SERVER, LOG_WARNING, __func__,
++				   "PBS dataservice reconnected after %.0f ms", db_now_ms() - t0);
++			db_lat.reconnects++;
++			return 0;
++		}
++		sleep(delay);
++		if (delay < 5)
++			delay++;
++	}
++	db_reconnect_ms += db_now_ms() - t0;
++	log_eventf(PBSEVENT_SYSTEM | PBSEVENT_FORCE, PBS_EVENTCLASS_SERVER, LOG_ERR, __func__,
++		   "PBS dataservice reconnect failed after %.0f ms", db_now_ms() - t0);
++	return -1;
++}
++
++/*
++ * Result of a statement re-sent after a lost connection whose first attempt
++ * may have committed: a duplicate key on INSERT or no rows on DELETE means
++ * the first attempt took effect.
++ */
++static int
++db_retry_took_effect(PGresult *res, char *stmt)
++{
++	char *state;
++	char *rows;
++
++	if (PQresultStatus(res) != PGRES_COMMAND_OK) {
++		state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
++		return state != NULL && strcmp(state, "23505") == 0;
++	}
++	rows = PQcmdTuples(res);
++	return strstr(stmt, "delete") != NULL && (rows == NULL || strtol(rows, NULL, 10) <= 0);
++}
++
+ /**
+  * @brief
+  *	Execute a direct sql string on the open database connection
+@@ -364,8 +442,8 @@ db_prepare_sqls(void *conn)
+  * @retval	 1  - Execution succeeded but statement did not return any rows
+  *
+  */
+-int
+-db_execute_str(void *conn, char *sql)
++static int
++db_execute_str_run(void *conn, char *sql)
+ {
+ 	PGresult *res;
+ 	char *rows_affected = NULL;
+@@ -999,8 +1077,8 @@ db_prepare_stmt(void *conn, char *stmt, char *sql, int num_vars)
+  *
+  *
+  */
+-int
+-db_cmd(void *conn, char *stmt, int num_vars)
++static int
++db_cmd_run(void *conn, char *stmt, int num_vars)
+ {
+ 	PGresult *res;
+ 	char *rows_affected = NULL;
+@@ -1009,6 +1087,17 @@ db_cmd(void *conn, char *stmt, int num_vars)
+ 			     conn_data->paramValues,
+ 			     conn_data->paramLengths,
+ 			     conn_data->paramFormats, 0);
++	if (PQresultStatus(res) != PGRES_COMMAND_OK && db_conn_lost(conn) && db_reconnect(conn) == 0) {
++		PQclear(res);
++		res = PQexecPrepared((PGconn *) conn, stmt, num_vars,
++				     conn_data->paramValues,
++				     conn_data->paramLengths,
++				     conn_data->paramFormats, 0);
++		if (db_retry_took_effect(res, stmt)) {
++			PQclear(res);
++			return 0;
++		}
++	}
+ 	if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+ 		char *sql_error = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+ 		db_set_error(conn, &errmsg_cache, "Execution of Prepared statement", stmt, sql_error);
+@@ -1045,13 +1134,19 @@ db_cmd(void *conn, char *stmt, int num_vars)
+  * @retval	 1 - Execution succeeded but statement did not return any rows
+  *
+  */
+-int
+-db_query(void *conn, char *stmt, int num_vars, PGresult **res)
++static int
++db_query_run(void *conn, char *stmt, int num_vars, PGresult **res)
+ {
+ 	int conn_result_format = 1;
+ 	*res = PQexecPrepared((PGconn *) conn, stmt, num_vars,
+ 			      conn_data->paramValues, conn_data->paramLengths,
+ 			      conn_data->paramFormats, conn_result_format);
++	if (PQresultStatus(*res) != PGRES_TUPLES_OK && db_conn_lost(conn) && db_reconnect(conn) == 0) {
++		PQclear(*res);
++		*res = PQexecPrepared((PGconn *) conn, stmt, num_vars,
++				      conn_data->paramValues, conn_data->paramLengths,
++				      conn_data->paramFormats, conn_result_format);
++	}
+ 
+ 	if (PQresultStatus(*res) != PGRES_TUPLES_OK) {
+ 		char *sql_error = PQresultErrorField(*res, PG_DIAG_SQLSTATE);
+@@ -1192,6 +1287,7 @@ get_db_connect_string(char *host, int timeout, int *err_code, char *errmsg, int
+ 	char *q;
+ 	char template1[] = "hostaddr = '%s' port = %d dbname = '%s' user = '%s' password = '%s' connect_timeout = %d";
+ 	char template2[] = "port = %d dbname = '%s' user = '%s' password = '%s' connect_timeout = %d";
++	char template3[] = "host = '%s' port = %d dbname = '%s' user = '%s' password = '%s' connect_timeout = %d target_session_attrs = read-write keepalives = 1 keepalives_idle = 10 keepalives_interval = 5 keepalives_count = 3 tcp_user_timeout = 15000";
+ 
+ 	usr = pbs_get_dataservice_usr(errmsg, len);
+ 	if (usr == NULL) {
+@@ -1217,8 +1313,8 @@ get_db_connect_string(char *host, int timeout, int *err_code, char *errmsg, int
+ 
+ 	escape_passwd(pquoted, p, pquoted_len);
+ 
+-	svr_conn_info = malloc(MAX(sizeof(template1), sizeof(template2)) +
+-			       ((host) ? IPV4_STR_LEN : 0) + /* length of IPv4 only if host is not NULL */
++	svr_conn_info = malloc(MAX(sizeof(template1), sizeof(template2)) + sizeof(template3) +
++			       ((host) ? strlen(host) + IPV4_STR_LEN : 0) +
+ 			       5 +			     /* possible length of port */
+ 			       strlen(PBS_DATA_SERVICE_STORE_NAME) +
+ 			       strlen(usr) + /* NULL checked earlier */
+@@ -1232,7 +1328,17 @@ get_db_connect_string(char *host, int timeout, int *err_code, char *errmsg, int
+ 		return NULL;
+ 	}
+ 
+-	if (host == NULL) {
++	if (host != NULL && pbs_conf.pbs_data_service_host != NULL && pbs_conf.pbs_data_service_retry_secs > 0) {
++		/* by name, so a reconnect follows the DNS of a failed-over writer */
++		sprintf(svr_conn_info,
++			template3,
++			host,
++			pbs_conf.pbs_data_service_port,
++			PBS_DATA_SERVICE_STORE_NAME,
++			usr,
++			pquoted,
++			(timeout > 0) ? timeout : 10);
++	} else if (host == NULL) {
+ 		sprintf(svr_conn_info,
+ 			template2,
+ 			pbs_conf.pbs_data_service_port,
+@@ -1394,3 +1500,88 @@ db_ntohll(unsigned long long x)
+ 	 */
+ 	return (unsigned long long) (((unsigned long long) ntohl((x) &0xffffffff)) << 32) | ntohl(((unsigned long long) (x)) >> 32);
+ }
++
++/*
++ * Statement latency, opt-in: PBS_DATA_SERVICE_SLOW_MS logs each statement at or
++ * above the threshold; PBS_DATA_SERVICE_STATS_SECS logs a summary per interval.
++ */
++static double
++db_now_ms(void)
++{
++	struct timespec ts;
++
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return ts.tv_sec * 1000.0 + ts.tv_nsec / 1000000.0;
++}
++
++static void
++db_lat_record(char *stmt, double ms, int rc)
++{
++	time_t now;
++
++	if (pbs_conf.pbs_data_service_slow_ms <= 0 && pbs_conf.pbs_data_service_stats_secs <= 0)
++		return;
++	if (pbs_conf.pbs_data_service_slow_ms > 0 && ms >= pbs_conf.pbs_data_service_slow_ms)
++		log_eventf(PBSEVENT_SYSTEM, PBS_EVENTCLASS_SERVER, LOG_WARNING, "db_latency",
++			   "slow statement %s %.1f ms rc=%d", stmt, ms, rc);
++	if (pbs_conf.pbs_data_service_stats_secs <= 0)
++		return;
++	now = time(NULL);
++	if (db_lat.start == 0)
++		db_lat.start = now;
++	db_lat.n++;
++	if (rc == -1)
++		db_lat.fail++;
++	db_lat.sum_ms += ms;
++	if (ms > db_lat.max_ms)
++		db_lat.max_ms = ms;
++	if (ms < 5)
++		db_lat.b5++;
++	else if (ms < 50)
++		db_lat.b50++;
++	else if (ms < 500)
++		db_lat.b500++;
++	else
++		db_lat.bslow++;
++	if (now - db_lat.start >= pbs_conf.pbs_data_service_stats_secs) {
++		log_eventf(PBSEVENT_SYSTEM, PBS_EVENTCLASS_SERVER, LOG_INFO, "db_latency",
++			   "stats %lds n=%ld avg=%.2fms max=%.1fms <5ms=%ld <50ms=%ld <500ms=%ld >=500ms=%ld fail=%ld reconnects=%ld",
++			   (long) (now - db_lat.start), db_lat.n, db_lat.sum_ms / db_lat.n, db_lat.max_ms,
++			   db_lat.b5, db_lat.b50, db_lat.b500, db_lat.bslow, db_lat.fail, db_lat.reconnects);
++		memset(&db_lat, 0, sizeof(db_lat));
++		db_lat.start = now;
++	}
++}
++
++int
++db_cmd(void *conn, char *stmt, int num_vars)
++{
++	double t0 = db_now_ms();
++	double r0 = db_reconnect_ms;
++	int rc = db_cmd_run(conn, stmt, num_vars);
++
++	db_lat_record(stmt, db_now_ms() - t0 - (db_reconnect_ms - r0), rc);
++	return rc;
++}
++
++int
++db_query(void *conn, char *stmt, int num_vars, PGresult **res)
++{
++	double t0 = db_now_ms();
++	double r0 = db_reconnect_ms;
++	int rc = db_query_run(conn, stmt, num_vars, res);
++
++	db_lat_record(stmt, db_now_ms() - t0 - (db_reconnect_ms - r0), rc);
++	return rc;
++}
++
++int
++db_execute_str(void *conn, char *sql)
++{
++	double t0 = db_now_ms();
++	double r0 = db_reconnect_ms;
++	int rc = db_execute_str_run(conn, sql);
++
++	db_lat_record("sql_string", db_now_ms() - t0 - (db_reconnect_ms - r0), rc);
++	return rc;
++}
+diff --git a/src/lib/Libifl/pbs_loadconf.c b/src/lib/Libifl/pbs_loadconf.c
+index 0a8805aa..dbf348ce 100644
+--- a/src/lib/Libifl/pbs_loadconf.c
++++ b/src/lib/Libifl/pbs_loadconf.c
+@@ -428,6 +428,15 @@ __pbs_loadconf(int reload)
+ 				if (sscanf(conf_value, "%u", &uvalue) == 1)
+ 					pbs_conf.pbs_data_service_port =
+ 						((uvalue <= 65535) ? uvalue : pbs_conf.pbs_data_service_port);
++			} else if (!strcmp(conf_name, PBS_CONF_DATA_SERVICE_RETRY_SECS)) {
++				if (sscanf(conf_value, "%u", &uvalue) == 1)
++					pbs_conf.pbs_data_service_retry_secs = (uvalue <= 3600) ? uvalue : 3600;
++			} else if (!strcmp(conf_name, PBS_CONF_DATA_SERVICE_SLOW_MS)) {
++				if (sscanf(conf_value, "%u", &uvalue) == 1)
++					pbs_conf.pbs_data_service_slow_ms = (uvalue <= 3600000) ? uvalue : 3600000;
++			} else if (!strcmp(conf_name, PBS_CONF_DATA_SERVICE_STATS_SECS)) {
++				if (sscanf(conf_value, "%u", &uvalue) == 1)
++					pbs_conf.pbs_data_service_stats_secs = (uvalue <= 86400) ? uvalue : 86400;
+ 			} else if (!strcmp(conf_name, PBS_CONF_DATA_SERVICE_HOST)) {
+ 				free(pbs_conf.pbs_data_service_host);
+ 				pbs_conf.pbs_data_service_host = strdup(conf_value);

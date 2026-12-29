@@ -1,0 +1,62 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Begin: System-wide cryptographic policy
+function configure_crypto_policy () {
+  local REQUESTED_POLICY="{{ context.get("/system/crypto_policy", "DEFAULT:PQ") }}"
+  local CURRENT_POLICY
+  local BASE_POLICY
+  local SUBPOLICY
+
+  if [[ -z "${REQUESTED_POLICY}" || "${REQUESTED_POLICY}" == "unmanaged" ]]; then
+    log_info "Crypto policy is unmanaged"
+    return 0
+  fi
+
+  # Amazon Linux 2 has no update-crypto-policies.
+  if ! command -v update-crypto-policies > /dev/null 2>&1; then
+    log_warning "update-crypto-policies is not present, leaving the distribution default in place. Requested ${REQUESTED_POLICY}"
+    return 0
+  fi
+
+  CURRENT_POLICY=$(update-crypto-policies --show 2>/dev/null)
+  if [[ "${CURRENT_POLICY}" == "${REQUESTED_POLICY}" ]]; then
+    log_info "System crypto policy is ${REQUESTED_POLICY}"
+    return 0
+  fi
+
+  # Setting a subpolicy whose .pmod is absent leaves the policy unchanged and
+  # still exits 0.
+  BASE_POLICY="${REQUESTED_POLICY%%:*}"
+  if [[ "${REQUESTED_POLICY}" == *":"* ]]; then
+    for SUBPOLICY in $(echo "${REQUESTED_POLICY#*:}" | tr ':' ' '); do
+      if [[ ! -f "/usr/share/crypto-policies/policies/modules/${SUBPOLICY}.pmod" ]]; then
+        log_warning "Crypto subpolicy ${SUBPOLICY} is not available, falling back to ${BASE_POLICY}"
+        REQUESTED_POLICY="${BASE_POLICY}"
+        break
+      fi
+    done
+  fi
+
+  if [[ "${CURRENT_POLICY}" == "${REQUESTED_POLICY}" ]]; then
+    log_info "System crypto policy is ${REQUESTED_POLICY}"
+    return 0
+  fi
+
+  log_info "Setting system crypto policy from ${CURRENT_POLICY} to ${REQUESTED_POLICY}"
+  if ! update-crypto-policies --set "${REQUESTED_POLICY}" > /dev/null 2>&1; then
+    log_warning "update-crypto-policies --set ${REQUESTED_POLICY} failed, leaving ${CURRENT_POLICY} in place"
+    return 0
+  fi
+
+  # Exit status alone is not enough: see the .pmod note above.
+  CURRENT_POLICY=$(update-crypto-policies --show 2>/dev/null)
+  if [[ "${CURRENT_POLICY}" != "${REQUESTED_POLICY}" ]]; then
+    log_warning "System crypto policy reads ${CURRENT_POLICY} after setting ${REQUESTED_POLICY}"
+    return 0
+  fi
+
+  log_info "System crypto policy is ${CURRENT_POLICY}"
+}
+configure_crypto_policy
+# End: System-wide cryptographic policy

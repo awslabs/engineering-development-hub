@@ -4,6 +4,12 @@
 # Begin: Install/Update AWS CLI v2
 function install_awscliv2 () {
   log_info "Installing AWSCLIv2"
+  # Every entrypoint sets EDH_BOOTSTRAP_ASSETS_FOLDER (/root/edh_bootstrap_<instance_id>)
+  # before including this template. Never stage anywhere else: fail instead.
+  if [[ -z "${EDH_BOOTSTRAP_ASSETS_FOLDER:-}" ]]; then
+    exit_fail "EDH_BOOTSTRAP_ASSETS_FOLDER is not set. Set it before including awscli.sh.j2"
+  fi
+  mkdir -p "${EDH_BOOTSTRAP_ASSETS_FOLDER}"
   pushd "${EDH_BOOTSTRAP_ASSETS_FOLDER}"
   if [[ $(uname -m) == "x86_64" ]]; then
     file_download --download-url="{{ context.get("/system/awscliv2/linux/x86_64") }}" --save-as="awscliv2.zip"

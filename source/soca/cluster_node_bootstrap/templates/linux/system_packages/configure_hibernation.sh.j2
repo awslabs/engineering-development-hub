@@ -1,0 +1,170 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+function configure_hibernation_smt {
+  # A hibernation image write cannot complete while CPUs are runtime-offlined,
+  # and templates/linux/disable_hyperthreading.sh.j2 offlines every thread
+  # sibling by writing /sys/devices/system/cpu/cpuN/online. EDH runs it from
+  # 03_setup_post_reboot.sh on every desktop launched without ht_support, so
+  # the boot the user is handed has half its CPUs offline.
+  #
+  # The write then stalls at `PM: Image saving progress: 0%`, the instance
+  # sits in `stopping` until EC2 force-stops it, and because EC2 still reports
+  # Client.UserInitiatedHibernate the failure only surfaces on the next start,
+  # as a cold boot with the session gone.
+  #
+  # Offlining a CPU remaps the block layer's per-queue state, and after that
+  # remap the writeback throttle's completion accounting never fires, so the
+  # image write and the writeback worker both wait forever. Captured with
+  # sysrq-w on a stalled host:
+  #
+  #   systemd-sleep   state:D  wbt_wait -> __rq_qos_throttle ->
+  #                            blk_mq_submit_bio -> hib_submit_io ->
+  #                            swap_write_page -> swsusp_write
+  #   kworker/u16:2   state:D  wbt_wait -> __rq_qos_throttle ->
+  #                            blk_mq_submit_bio   (writeback)
+  #
+  # Confirmed as the single cause: a host that had hibernated successfully
+  # fourteen times in a row stalled on the first attempt after nothing but
+  # disable_hyperthreading was run on it, and recovered on the next boot.
+  # Because the sysfs write does not persist, a reboot brings the siblings
+  # back, which is why a desktop fails its first pause and then hibernates in
+  # seconds for the rest of its life.
+  #
+  # Rather than change what disable_hyperthreading does for the scheduler,
+  # bring the siblings back for the duration of the image write and put them
+  # back as they were on resume. Not gated on a base OS: nothing here is
+  # specific to one, and the SMT topology is the same on every desktop EDH
+  # launches.
+  local SLEEP_HOOK="/usr/lib/systemd/system-sleep/00-edh-hibernation-smt.sh"
+
+  if [[ ! -d "/usr/lib/systemd/system-sleep" ]]; then
+    log_warning "Hibernation: /usr/lib/systemd/system-sleep is missing, cannot install the SMT hook. A hibernation image write will stall if the desktop has hyperthreading disabled."
+    return 0
+  fi
+
+  # No command substitution anywhere in the hook: it runs from systemd-sleep
+  # with a minimal environment, and plain parameter expansion is enough to turn
+  # /sys/devices/system/cpu/cpuN/online into N.
+  install -m 0755 /dev/stdin "${SLEEP_HOOK}" << 'EOF'
+#!/bin/bash
+# Installed by the EDH bootstrap. A hibernation image write cannot complete
+# while CPUs are runtime-offlined, and EDH offlines every thread sibling on the
+# boot it hands to the user. See configure_hibernation_smt in
+# templates/linux/system_packages/configure_hibernation.sh.j2 for the stack
+# trace and how it was confirmed.
+EDH_SMT_STATE_DIR=/run/edh-hibernation
+
+case "${2}" in
+  hibernate|hybrid-sleep|suspend-then-hibernate) ;;
+  *) exit 0 ;;
+esac
+
+case "${1}" in
+  pre)
+    mkdir -p "${EDH_SMT_STATE_DIR}"
+    # Record which CPUs were offline, then bring every one of them online for
+    # the image write. cpu0 has no `online` file on x86 and is skipped by the
+    # glob's own guard.
+    for EDH_SMT_F in /sys/devices/system/cpu/cpu[0-9]*/online; do
+      [[ -w "${EDH_SMT_F}" ]] || continue
+      EDH_SMT_CPU="${EDH_SMT_F#/sys/devices/system/cpu/cpu}"
+      EDH_SMT_CPU="${EDH_SMT_CPU%/online}"
+      cp "${EDH_SMT_F}" "${EDH_SMT_STATE_DIR}/online.${EDH_SMT_CPU}" 2> /dev/null || continue
+      echo 1 > "${EDH_SMT_F}" 2> /dev/null || true
+    done
+    # Let the block layer settle on the restored CPU set before the image
+    # write starts queueing against it.
+    sync
+    ;;
+  post)
+    # /run is tmpfs, so a successful resume restores these saved values along
+    # with the rest of RAM. After a cold boot the directory is empty and there
+    # is nothing to restore, which is correct: the sysfs write is not
+    # persistent, so a cold-booted desktop already has every sibling online.
+    for EDH_SMT_SAVED in "${EDH_SMT_STATE_DIR}"/online.*; do
+      [[ -f "${EDH_SMT_SAVED}" ]] || continue
+      EDH_SMT_CPU="${EDH_SMT_SAVED##*/online.}"
+      read -r EDH_SMT_WAS < "${EDH_SMT_SAVED}"
+      # Only re-offline what this hook actually onlined. A CPU that was online
+      # before is left alone.
+      if [[ "${EDH_SMT_WAS}" == "0" ]]; then
+        if [[ -w "/sys/devices/system/cpu/cpu${EDH_SMT_CPU}/online" ]]; then
+          echo 0 > "/sys/devices/system/cpu/cpu${EDH_SMT_CPU}/online" 2> /dev/null || true
+        fi
+      fi
+      rm -f "${EDH_SMT_SAVED}"
+    done
+    ;;
+esac
+
+exit 0
+EOF
+
+  if [[ ! -x "${SLEEP_HOOK}" ]]; then
+    log_warning "Hibernation: failed to install ${SLEEP_HOOK}. A hibernation image write will stall if the desktop has hyperthreading disabled."
+    return 0
+  fi
+  log_info "Hibernation: installed ${SLEEP_HOOK} to bring CPU thread siblings online for the image write"
+}
+
+{% if context.get("/job/BaseOS") in ("rhel8", "rocky8", "rhel9", "rocky9") %}
+function configure_hibernation_swap {
+  # ec2-hibinit-agent before 1.0.9-1 reads target-size-mb as the literal swap
+  # size and ignores percentage-of-ram, so the stock 4000 produces a 4 GB
+  # swapfile on any instance and hibernation silently degrades to an ordinary
+  # shutdown. Writing RAM into target-size-mb is correct on both the broken
+  # allocator (which uses it directly) and the fixed one (which takes the
+  # greater of the two), so this needs no version probe.
+  local HIBINIT_CONFIG="/etc/hibinit-config.cfg"
+  local MEMINFO="/proc/meminfo"
+
+  if [[ ! -f "${HIBINIT_CONFIG}" ]]; then
+    log_warning "Hibernation: ${HIBINIT_CONFIG} not found, leaving the agent at its packaged defaults. Hibernation may fall back to an ordinary shutdown."
+    return 0
+  fi
+
+  local RAM_MB
+  RAM_MB=$(awk '/^MemTotal:/ {printf "%d", ($2 + 1023) / 1024}' "${MEMINFO}")
+  if [[ ! "${RAM_MB}" =~ ^[0-9]+$ ]] || [[ "${RAM_MB}" -le 0 ]]; then
+    log_warning "Hibernation: could not read MemTotal from ${MEMINFO}, leaving ${HIBINIT_CONFIG} unchanged."
+    return 0
+  fi
+
+  # One awk pass handles all three shapes the file can be in: a live key, a
+  # commented-out key, and no key at all. sed is avoided deliberately -- the
+  # in-place flag and the append command are spelled differently on GNU and
+  # BSD, so a sed version of this cannot be exercised off a Linux host.
+  local HIBINIT_CONFIG_NEW="${HIBINIT_CONFIG}.edh.$$"
+  awk -v ram="${RAM_MB}" '
+    /^[ \t]*\[/ {
+      if (in_swap && !set) { print "target-size-mb = " ram; set = 1 }
+      in_swap = ($0 ~ /^[ \t]*\[swap\][ \t]*$/)
+      print
+      next
+    }
+    in_swap && $0 ~ /^[ \t]*#?[ \t]*target-size-mb[ \t]*=/ {
+      if (!set) { print "target-size-mb = " ram; set = 1 }
+      next
+    }
+    { print }
+    END { if (in_swap && !set) print "target-size-mb = " ram }
+  ' "${HIBINIT_CONFIG}" > "${HIBINIT_CONFIG_NEW}" && mv -f "${HIBINIT_CONFIG_NEW}" "${HIBINIT_CONFIG}"
+  rm -f "${HIBINIT_CONFIG_NEW}"
+
+  if ! grep -qE "^target-size-mb = ${RAM_MB}$" "${HIBINIT_CONFIG}"; then
+    log_warning "Hibernation: failed to set target-size-mb in ${HIBINIT_CONFIG} (no [swap] section?). The agent will size the swapfile from its packaged default."
+    return 0
+  fi
+  log_info "Hibernation: swap target set to ${RAM_MB} MB in ${HIBINIT_CONFIG}"
+
+  # The swapfile lives in the root filesystem, which is a different resource
+  # from the EBS volume the launch path sizes: a volume grown for hibernation
+  # still needs cloud-init to have grown the filesystem before the agent runs.
+  local ROOT_FREE_MB
+  ROOT_FREE_MB=$(df -Pm / 2>/dev/null | awk 'NR==2 {print $4}')
+  if [[ "${ROOT_FREE_MB}" =~ ^[0-9]+$ ]] && [[ "${ROOT_FREE_MB}" -lt "${RAM_MB}" ]]; then
+    log_warning "Hibernation: root filesystem has ${ROOT_FREE_MB} MB free but the swapfile needs ${RAM_MB} MB. The agent will not be able to allocate it and hibernation will fall back to an ordinary shutdown."
+  fi
+}
+{% endif %}

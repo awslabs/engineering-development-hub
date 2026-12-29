@@ -37,7 +37,15 @@ function log_status() {
   if ! declare -F edh_dcv_publish_event >/dev/null 2>&1; then
     return 0
   fi
-  local marker="/tmp/.edh_log_status.$$"
+  # A predictable name is safe here only because edh_state_path puts it in a
+  # root-only directory: the debounce has to find the same file on the next
+  # call, so randomising it would silently disable the rate limit.
+  local marker
+  if ! marker=$(edh_state_path "log_status.$$"); then
+    # Debounce unavailable: publish rather than drop the event.
+    edh_dcv_publish_event "bootstrap-status" "" "${sub_status}" || true
+    return 0
+  fi
   local now last
   now=$(date +%s)
   if [[ -f "${marker}" ]]; then

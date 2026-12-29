@@ -29,7 +29,7 @@ function Join-ActiveDirectory {
         $Region = Invoke-RestMethod -Headers @{ 'X-aws-ec2-metadata-token' = $IMDSToken } -Uri 'http://169.254.169.254/latest/meta-data/placement/region'
         aws ec2 create-tags --region $Region --resources $instanceId --tags "Key=edh:ADComputerName,Value=$UniqueName" | Out-Null
     } catch {
-        Log-Warning -Message "Failed to self-tag edh:ADComputerName -- AD cleanup will fall back to hash recompute"
+        Log-Warning -Message "Failed to self-tag edh:ADComputerName"
     }
 
     $rescueMarker = Join-Path $env:EDHBootstrapAssetsFolder 'ad_rescue_pending.flag'
@@ -61,7 +61,7 @@ function Join-ActiveDirectory {
             # The clean rejoin lives in 03 because the framework's post-reboot pass runs 03 (NOT
             # this script); 02/join is not re-invoked after the reboot. The box always comes up
             # working under its own unique object -- no orphaned VDI tile.
-            Log-Warning -Message "Host booted domain-joined as '$env:COMPUTERNAME' (expected unique name '$UniqueName') or its secure channel is broken -- this indicates a DIRTY AMI (captured while domain-joined; EC2Launch sysprep was skipped). Re-bake the AMI with EC2Launch 'Shutdown with Sysprep' to avoid this extra reboot. Abandoning the inherited AD object and rejoining clean as a new unique object."
+            Log-Warning -Message "Host booted domain-joined as '$env:COMPUTERNAME' (expected '$UniqueName') or its secure channel is broken. Abandoning the inherited AD object and rejoining as '$UniqueName'. Re-bake the AMI with EC2Launch 'Shutdown with Sysprep' to avoid the extra reboot."
             # Marker tells 03_setup_post_reboot to finish the clean rejoin after the reboot.
             # AD-auth unjoin (also deletes the shared object); fall back to a local WORKGROUP drop if the channel is broken.
             $dropped = $false
@@ -69,7 +69,7 @@ function Join-ActiveDirectory {
                 Remove-Computer -UnjoinDomainCredential $JoinCredentials -WorkgroupName "WORKGROUP" -Force -ErrorAction Stop
                 $dropped = $true
             } catch {
-                Log-Warning -Message "AD-auth unjoin failed ($($_.Exception.Message)); forcing local WORKGROUP drop (orphan reaped by ADComputerCleaner)"
+                Log-Warning -Message "AD-auth unjoin failed ($($_.Exception.Message)); forcing local WORKGROUP drop"
                 $cs = Get-WmiObject -Class Win32_ComputerSystem
                 $r = $cs.UnjoinDomainOrWorkgroup($null, $null, 0)
                 if ($r.ReturnValue -eq 0) { $cs.JoinDomainOrWorkgroup("WORKGROUP") | Out-Null; $dropped = $true }
@@ -77,7 +77,7 @@ function Join-ActiveDirectory {
             }
             if ($dropped) {
                 Set-Content -Path $rescueMarker -Value $UniqueName -Force
-                Log-Info -Message "Dropped to WORKGROUP; 03_setup_post_reboot will rejoin as $UniqueName after the reboot"
+                Log-Info -Message "Dropped to WORKGROUP; rejoining as $UniqueName after the reboot"
                 $script:requireReboot=$true
             } else {
                 Log-Warning -Message "Could not leave inherited domain membership; will retry rescue on next boot"
@@ -103,5 +103,95 @@ function Join-ActiveDirectory {
         }
     }
 }
+
+# Begin - OTP-authority join (D1/D10): no service-account secret on this node
+function Join-ActiveDirectoryOtp {
+    Log-Info -Message "Joining Active Directory via the OTP authority"
+    $QueueUrl = "{{ context.get('/configuration/UserDirectory/ad_otp_join/request_queue_url') }}"
+    $Table    = "{{ context.get('/configuration/UserDirectory/ad_otp_join/response_table') }}"
+    $DomainName = "{{ context.get('/configuration/UserDirectory/domain_name') }}"
+
+    # Informational only: the authority reads join_method and computer_ou from
+    # the body. target_node is absent because target nodes run admin-supplied
+    # user data and never reach this function.
+    $NodeType = "{{ context.get('/job/NodeType') }}"
+    switch ($NodeType) {
+        "dcv_node"     { $NodeType = "vdi" }
+        default        { }
+    }
+
+    $UniqueName = Get-SocaAdHostname -ClusterId "{{ context.get('/configuration/ClusterId') }}"
+    Log-Info -Message "Computed unique AD computer name: $UniqueName (current name: $env:COMPUTERNAME)"
+
+    $rescueMarker = Join-Path $env:EDHBootstrapAssetsFolder 'ad_rescue_pending.flag'
+    $ServerInAD = (Get-WmiObject -Class Win32_ComputerSystem).PartOfDomain
+    if ($ServerInAD) {
+        # Only skip on a legitimate reboot already joined under our OWN unique name with a
+        # healthy secure channel (idempotent re-run).
+        $secureChannelOk = $false
+        try { $secureChannelOk = Test-ComputerSecureChannel } catch { $secureChannelOk = $false }
+        if (($env:COMPUTERNAME -ieq $UniqueName) -and $secureChannelOk) {
+            Log-Info -Message "Already joined as $UniqueName with a healthy secure channel; nothing to do"
+            Send-SocaAdJoinComplete -QueueUrl $QueueUrl
+            return
+        }
+        # Dirty AMI (booted joined under a foreign/shared name, or broken channel). Under OTP the
+        # node has no admin credential, so we do a LOCAL-only unjoin to WORKGROUP (the stale/shared
+        # object is idempotently reset+reused by the authority), drop the rescue marker, and let
+        # 03_setup_post_reboot finish the OTP rejoin as $UniqueName after the reboot.
+        Log-Warning -Message "Host booted joined as '$env:COMPUTERNAME' (expected '$UniqueName') or its secure channel is broken. Local-unjoining to WORKGROUP; OTP-rejoining as $UniqueName after the reboot."
+        # No AD credential on this path, and it is reached precisely when the
+        # secure channel is broken, so Remove-Computer usually cannot reach a
+        # DC. Uncaught it would abort before the marker and the reboot flag,
+        # leaving the host joined under the shared name with no rescue.
+        $dropped = $false
+        try {
+            Remove-Computer -WorkgroupName "WORKGROUP" -Force -ErrorAction Stop
+            $dropped = $true
+        } catch {
+            Log-Warning -Message "Unjoin failed ($($_.Exception.Message)); forcing local WORKGROUP drop"
+            $cs = Get-WmiObject -Class Win32_ComputerSystem
+            $r = $cs.UnjoinDomainOrWorkgroup($null, $null, 0)
+            if ($r.ReturnValue -eq 0) { $cs.JoinDomainOrWorkgroup("WORKGROUP") | Out-Null; $dropped = $true }
+            else { Log-Warning -Message "Local force-drop failed (WMI $($r.ReturnValue))" }
+        }
+        if ($dropped) {
+            Set-Content -Path $rescueMarker -Value $UniqueName -Force
+            $script:requireReboot=$true
+        } else {
+            Log-Warning -Message "Could not leave the inherited domain membership; retrying the rescue on the next boot"
+        }
+        return
+    }
+
+    # Clean AMI (workgroup): request the OTP and join as the pre-created object.
+    if (Test-Path $rescueMarker) { Remove-Item $rescueMarker -Force -ErrorAction SilentlyContinue }
+    $otp = Request-SocaAdOtp -QueueUrl $QueueUrl -Table $Table -NodeType $NodeType
+    if (-not $otp) { Write-Error "OTP request failed; cannot join as $UniqueName"; return }
+    $UniqueName = $otp.Hostname   # authority owns identity (D9); byte-identical to local hash (D2)
+    Log-Info -Message "Authority assigned $UniqueName in $($otp.Ou)"
+
+    # Best-effort self-tag for ADComputerCleaner correlation (Lambda recomputes as fallback).
+    try {
+        $Region = Invoke-RestMethod -Headers @{ 'X-aws-ec2-metadata-token' = $IMDSToken } -Uri 'http://169.254.169.254/latest/meta-data/placement/region'
+        aws ec2 create-tags --region $Region --resources $instanceId --tags "Key=edh:ADComputerName,Value=$UniqueName" | Out-Null
+    } catch {
+        Log-Warning -Message "Failed to self-tag edh:ADComputerName"
+    }
+
+    if (Invoke-SocaOdjDomainJoin -OdjBlob $otp.OdjBlob) {
+        Log-Info -Message "ODJ domain join staged as $UniqueName, setting requireReboot to true"
+        $script:requireReboot=$true
+    } else {
+        Write-Error "Failed to ODJ-join the domain as $UniqueName"
+    }
+}
+# End - OTP-authority join
+
+{# join_method is absent on a self_join install. #}
+{% if context.get("/configuration/UserDirectory/join_method") == "odj" %}
+Join-ActiveDirectoryOtp
+{% else %}
 Join-ActiveDirectory
+{% endif %}
 # End - Join Windows host to Active Directory

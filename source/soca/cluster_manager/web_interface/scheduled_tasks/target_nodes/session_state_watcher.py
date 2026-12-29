@@ -60,11 +60,11 @@ def process_chunk(
         _get_soca_parameters = SocaConfig(key="/").get_value(return_as=dict)
         if _get_soca_parameters.get("success") is False:
             logger.critical(
-                f"Unable to retrieve SOCA Parameters: {_get_soca_parameters.get('message')}"
+                f"Unable to retrieve EDH Parameters: {_get_soca_parameters.get('message')}"
             )
             return SocaResponse(
                 success=False,
-                message=f"Unable to retrieve SOCA Parameters: {_get_soca_parameters.get('message')}",
+                message=f"Unable to retrieve EDH Parameters: {_get_soca_parameters.get('message')}",
             )
         else:
             _soca_parameters = _get_soca_parameters.get("message")

@@ -27,7 +27,6 @@ Safety limits (all configurable via config.Config):
 import json
 import logging
 import os
-import stat
 import threading
 import time
 from collections import defaultdict
@@ -44,11 +43,11 @@ from flask import (
 )
 from flask_babel import gettext as _
 from utils.config import SocaConfig
-from utils.validators import Validators, is_binary_file
+from utils.validators import Validators, is_binary_sample
 
 # Reuse the shared UID-to-file resolver in file_explorer so tail and any
 # future consumer (e.g. editor) authenticate file access identically.
-from views.file_explorer import resolve_file
+from views.file_explorer import _INODE_PROBE_DIR_FLAGS, open_authorized_uid
 
 logger = logging.getLogger("soca_logger")
 tail = Blueprint("tail", __name__, template_folder="templates")
@@ -120,6 +119,44 @@ def _tail_setting(key: str):
         return default
 
 
+def _is_binary_fd(fd: int, sample: int = 1024) -> bool:
+    """Classify an already-open descriptor without moving its offset."""
+    try:
+        _data = os.pread(fd, sample, 0)
+    except OSError:
+        return True
+    return is_binary_sample(data=_data)
+
+
+def _hold_parent_dir(real_path: str, fd: int):
+    """Hold the directory `real_path` lives in, bound to the inode `fd` already holds.
+
+    Returns (dir_fd, entry_name), the caller closing dir_fd, or (None, None) when the
+    directory cannot be held or no longer names that inode. Rotation is then checked
+    against the held descriptor instead of resolving the path again as root.
+    """
+    _parent = os.path.dirname(real_path)
+    _name = os.path.basename(real_path)
+    if not _parent or not _name:
+        return None, None
+    try:
+        _dir_fd = os.open(_parent, _INODE_PROBE_DIR_FLAGS)
+    except OSError as _err:
+        logger.warning("tail: unable to hold the directory of %s: %s", real_path, _err)
+        return None, None
+    try:
+        _held = os.fstat(fd)
+        _entry = os.stat(_name, dir_fd=_dir_fd, follow_symlinks=False)
+    except OSError as _err:
+        os.close(_dir_fd)
+        logger.warning("tail: unable to bind the directory of %s: %s", real_path, _err)
+        return None, None
+    if _entry.st_dev != _held.st_dev or _entry.st_ino != _held.st_ino:
+        os.close(_dir_fd)
+        return None, None
+    return _dir_fd, _name
+
+
 def _sse_error_response(message: str):
     """
     Build a one-shot SSE response carrying a single `error` event.
@@ -142,7 +179,7 @@ def _sse_error_response(message: str):
 # Concurrency tracking
 # ---------------------------------------------------------------------------
 # Simple in-process counters. Because uWSGI runs multiple processes, these
-# counts are per-process, not per-cluster. That's acceptable for a soft cap —
+# counts are per-process, not per-cluster. That is acceptable for a soft cap -
 # the real hard limits are the OS-level fd/thread limits. If we ever need a
 # cluster-wide limit we can back this by Redis/Elasticache (already used by
 # SOCA for other shared state), but that is out of scope for the MVP.
@@ -178,25 +215,23 @@ def _release_slot(user: str) -> None:
 # File resolution (shared by SSE + poll endpoints)
 # ---------------------------------------------------------------------------
 def _resolve_file(uid: str):
-    """
-    Thin wrapper around views.file_explorer.resolve_file() that layers the
-    tail-specific size cap on top of the shared UID -> file lookup.
+    """open_authorized_uid() plus the tail max_file_size limit.
 
-    The shared helper handles UID decrypt, ownership verification, read-
-    permission check and regular-file check. We then enforce the tail
-    "max_file_size" setting on the returned size with a user-facing
-    message that nudges the user toward download for oversized files.
-
-    Returns (info, None) on success or (None, error_message) on failure.
+    Returns (info, None), info carrying "fd" which the caller closes, or (None, error_message).
     """
-    file_info, err = resolve_file(uid)
-    if err:
-        return None, err
+    _opened = open_authorized_uid(uid=uid)
+    if not _opened.success:
+        return None, _opened.message
+    file_info = _opened.message
     max_file_size = _tail_setting("max_file_size")
     if file_info["size"] > max_file_size:
+        os.close(file_info["fd"])
         return None, _(
             "File is too large to tail (max {max_mb:.0f} MB). Use download instead."
         ).format(max_mb=max_file_size / 1024 / 1024)
+    if _is_binary_fd(fd=file_info["fd"]):
+        os.close(file_info["fd"])
+        return None, _("File appears to be binary and cannot be tailed")
     return file_info, None
 
 
@@ -213,19 +248,24 @@ def stream():
     if err:
         return _sse_error_response(err)
 
-    if is_binary_file(file_info["path"]):
-        return _sse_error_response(
-            _("File appears to be binary and cannot be tailed")
-        )
-
     current_user = session["user"]
     if not _acquire_slot(current_user):
+        os.close(file_info["fd"])
         return _sse_error_response(
             _("Too many active tail sessions. Close one and try again.")
         )
 
     file_path = file_info["path"]
+    real_path = file_info["real_path"]
     file_size = file_info["size"]
+    # Wrapped here so the descriptor cannot leak if the response is never streamed.
+    try:
+        fh = os.fdopen(file_info["fd"], "rb")
+    except OSError as _err:
+        os.close(file_info["fd"])
+        _release_slot(user=current_user)
+        logger.warning("tail: unable to stream %s: %s", file_path, _err)
+        return _sse_error_response(_("Unable to read file"))
 
     poll_interval = _tail_setting("poll_interval_ms") / 1000.0
     max_duration = _tail_setting("max_connection_seconds")
@@ -236,16 +276,11 @@ def stream():
     def generate():
         start_time = time.monotonic()
         last_activity = start_time
-        fh = None
+        dir_fd, entry_name = _hold_parent_dir(real_path=real_path, fd=fh.fileno())
         try:
-            # Atomic open; O_NOFOLLOW refuses a symlink swapped in after the permission check, O_NONBLOCK avoids a FIFO block (uwsgi runs as root).
-            _fd = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            if not stat.S_ISREG(os.fstat(_fd).st_mode):
-                os.close(_fd)
-                logger.warning("tail: refusing non-regular file at %s", file_path)
-                yield "event: error\ndata: " + json.dumps({"error": "Unable to read file"}) + "\n\n"
-                return
-            fh = os.fdopen(_fd, "rb")
+            # Streamed from the descriptor _resolve_file authorized; the path is never reopened,
+            # so no component of it can be redirected after the permission check.
+            #
             # Start from end - initial_bytes so the user sees recent context
             # (like `tail -c N`) rather than the whole history.
             start_offset = max(0, file_size - initial_bytes)
@@ -299,19 +334,13 @@ def stream():
                         "data: " + json.dumps({"text": text}) + "\n\n"
                     )
                 else:
-                    # No new data. Check for rotation/truncation.
+                    # No new data: truncation comes from the held descriptor, rotation from
+                    # the held directory. Every failure ends the stream the same way, so
+                    # nothing here answers whether another path exists.
+                    _rotated = False
                     try:
-                        st = os.stat(file_path)
-                        if st.st_ino != current_inode:
-                            yield (
-                                "event: rotated\n"
-                                "data: " + json.dumps({
-                                    "message": _("File rotated"),
-                                }) + "\n\n"
-                            )
-                            return
+                        st = os.fstat(fh.fileno())
                         if st.st_size < fh.tell():
-                            # Truncation: seek to 0 and tell client.
                             fh.seek(0)
                             yield (
                                 "event: truncated\n"
@@ -319,14 +348,26 @@ def stream():
                                     "message": _("File truncated"),
                                 }) + "\n\n"
                             )
+                        if dir_fd is not None:
+                            _entry = os.stat(
+                                entry_name, dir_fd=dir_fd, follow_symlinks=False
+                            )
+                            _rotated = (
+                                _entry.st_dev != st.st_dev
+                                or _entry.st_ino != st.st_ino
+                            )
                     except OSError as _err:
                         logger.warning(
-                            "tail: stat() failed during stream of %s: %s",
+                            "tail: stat failed during stream of %s: %s",
                             file_path, _err,
                         )
+                        _rotated = True
+                    if _rotated:
                         yield (
-                            "event: done\n"
-                            "data: " + json.dumps({"reason": "stat_error"}) + "\n\n"
+                            "event: rotated\n"
+                            "data: " + json.dumps({
+                                "message": _("File rotated"),
+                            }) + "\n\n"
                         )
                         return
 
@@ -353,9 +394,16 @@ def stream():
                     file_path, deliver_err,
                 )
         finally:
+            if dir_fd is not None:
+                try:
+                    os.close(dir_fd)
+                except OSError as close_err:
+                    logger.debug(
+                        "tail: closing the directory of %s failed: %s",
+                        file_path, close_err,
+                    )
             try:
-                if fh is not None:
-                    fh.close()
+                fh.close()
             except Exception as close_err:
                 # Close failures after a stream finishes are benign in
                 # practice (fd was already reclaimed by the OS on client
@@ -365,7 +413,7 @@ def stream():
                     "tail: fh.close() failed on %s: %s",
                     file_path, close_err,
                 )
-            _release_slot(current_user)
+            _release_slot(user=current_user)
 
     resp = Response(
         stream_with_context(generate()),
@@ -405,17 +453,11 @@ def poll():
         max_bytes = int(request.args.get("max_bytes", chunk_size))
     except ValueError:
         max_bytes = chunk_size
-    max_bytes = min(max_bytes, chunk_size)
+    max_bytes = max(1, min(max_bytes, chunk_size))
 
     file_info, err = _resolve_file(uid)
     if err:
         return jsonify(success=False, message=err), 400
-
-    if is_binary_file(file_info["path"]):
-        return jsonify(
-            success=False,
-            message=_("File appears to be binary and cannot be tailed"),
-        ), 400
 
     file_path = file_info["path"]
     file_size = file_info["size"]
@@ -429,14 +471,15 @@ def poll():
         # Probably truncated. Reset.
         offset = 0
 
+    # Read from the descriptor _resolve_file authorized; the path is never reopened here.
     try:
-        # Atomic open; O_NOFOLLOW refuses a symlink swapped in after the permission check, O_NONBLOCK avoids a FIFO block (uwsgi runs as root).
-        _fd = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        if not stat.S_ISREG(os.fstat(_fd).st_mode):
-            os.close(_fd)
-            logger.warning("tail: poll refusing non-regular file at %s", file_path)
-            return jsonify(success=False, message=_("Unable to read file")), 500
-        with os.fdopen(_fd, "rb") as fh:
+        _fh = os.fdopen(file_info["fd"], "rb")
+    except OSError as err:
+        os.close(file_info["fd"])
+        logger.warning("tail: poll read failed on %s: %s", file_path, err)
+        return jsonify(success=False, message=_("Unable to read file")), 500
+    try:
+        with _fh as fh:
             inode = os.fstat(fh.fileno()).st_ino
             fh.seek(offset)
             chunk = fh.read(max_bytes)
@@ -510,6 +553,8 @@ def view():
             display_name="",
             initial_error=err,
         )
+    # Nothing is read here, so the authorized descriptor is released immediately.
+    os.close(file_info["fd"])
 
     # Prefer the real filename if the caller didn't supply one.
     if not name:

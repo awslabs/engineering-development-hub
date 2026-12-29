@@ -3,6 +3,44 @@
 
 # Begin: Join Active Directory
 
+{# Shared by both sssd.conf writers below, so the two cannot disagree. #}
+{%- set _unix_home_root = (context.get("/configuration/UserDirectory/unix_home_root") or "/data/home") | string %}
+{%- set _unix_home_root = _unix_home_root.rstrip("/") or "/data/home" %}
+{%- set _unix_home_override = (context.get("/configuration/UserDirectory/unix_home_override") or "") | string %}
+{%- set _unix_home_source = (context.get("/configuration/UserDirectory/unix_home_source") or "cluster") | string %}
+{# unix_home_source decides whether to override, unix_home_override decides with what. #}
+{%- if _unix_home_source == "directory" %}
+{%- set _override_homedir = "" %}
+{%- else %}
+{%- set _override_homedir = _unix_home_override or (_unix_home_root ~ "/%u") %}
+{%- endif %}
+{%- set _ad_site = (context.get("/configuration/UserDirectory/ad_site") or "") | string %}
+
+# Shared by every node type: one admin sudo rule, in one file.
+_write_admin_sudoers() {
+  local _escaped_group="$1"
+  local _file="/etc/sudoers.d/edh-admins"
+  # sudo skips a sudoers.d filename containing a dot, so the live rule is
+  # never replaced by one that has not passed visudo.
+  local _staged="${_file}.staged"
+
+  if [[ -z "${_escaped_group}" ]]; then
+    log_warning "No admin group resolved, skipping ${_file}"
+    return 0
+  fi
+
+  printf '%%%s ALL=(ALL:ALL) NOPASSWD:ALL\n' "${_escaped_group}" > "${_staged}"
+  chmod 440 "${_staged}"
+
+  if ! visudo -c -f "${_staged}" >/dev/null 2>&1; then
+    log_warning "sudoers syntax check failed for the ${_escaped_group} rule, leaving ${_file} untouched"
+    rm -f "${_staged}"
+    return 1
+  fi
+
+  mv -f "${_staged}" "${_file}"
+  log_info "Wrote the admin sudo rule to ${_file}"
+}
 
 # Disable automatic node AD Domain Join (use local user synchronization instead) per node type:
 #   ephemeral HPC compute nodes:
@@ -31,12 +69,10 @@
     local LOCAL_SOCA_AD_SCRIPT="/opt/edh/{{ context.get("/configuration/ClusterId") }}/sync_ad_users_locally.sh"
     {% if context.get("/job/NodeType") == "pcs_node" %}
     local USERS_TO_SYNC=""  # PCS nodes are shared, long-lived capacity not tied to one job owner: sync ALL SOCA users.
+    {% elif context.get("/job/LongLived", False) %}
+    local USERS_TO_SYNC=""  # Shared, long-lived capacity not tied to one job owner: sync ALL SOCA users. Slow on large directories.
     {% else %}
-    if [[ "${EDH_JOB_QUEUE_IS_ALWAYSON}" == "1" ]]; then
-        local USERS_TO_SYNC=""  # sync all users in alwayson nodes; please note this can cause some slowness if you have a large number of users
-    else
-        local USERS_TO_SYNC="${EDH_JOB_OWNER}"  # Only sync job owner. Empty string would sync ALL SOCA users (slow on large directories).
-    fi
+    local USERS_TO_SYNC="${EDH_JOB_OWNER}"  # Only sync job owner. Empty string would sync ALL SOCA users (slow on large directories).
     {% endif %}
     log_info "Creating local user for ephemeral HPC due to no AD join. User info ${LOCAL_SOCA_AD_USERS}"
 
@@ -79,18 +115,96 @@ EOF
     if [[ -z "${_ADMIN_GROUP}" ]]; then
       log_warning "Admin group '${_ADMIN_GROUP_CN}' not found in /etc/group (not synced, or exceeds the 32-char group name limit); skipping sudoers drop-in"
     else
-      _ESCAPED_ADMIN_GROUP=$(echo "${_ADMIN_GROUP}" | sed 's/ /\\ /g')
-      _SUDOERS_ENTRY="%${_ESCAPED_ADMIN_GROUP} ALL=(ALL:ALL) NOPASSWD:ALL"
-      echo "${_SUDOERS_ENTRY}" > /etc/sudoers.d/edh-admins
-      chmod 440 /etc/sudoers.d/edh-admins
-      if ! visudo -c -f /etc/sudoers.d/edh-admins >/dev/null 2>&1; then
-        log_warning "sudoers syntax check failed for /etc/sudoers.d/edh-admins, removing"
-        rm -f /etc/sudoers.d/edh-admins
-      fi
+      _write_admin_sudoers "$(echo "${_ADMIN_GROUP}" | sed 's/ /\\ /g')"
     fi
   fi
 
 {% else %}
+{% if context.get("/job/BaseOS") in ["amazonlinux2027"] %}
+  # 'realm discover' resolves SRV through libresolv and bypasses nsswitch, while the join,
+  # adcli, sssd and Kerberos use getaddrinfo() and traverse it. A resolver that refuses the
+  # domain by policy therefore makes discovery succeed while everything downstream fails.
+  # systemd-resolved does this to .local (RFC 6762 reserves it for mDNS) and answers with a
+  # definitive error rather than UNAVAIL, so nsswitch never falls through to dns. Add any
+  # other base OS that shows this to the gate above.
+  _ad_resolver_can_resolve() { getent hosts "$1" >/dev/null 2>&1; }
+
+  # Tests an SRV TARGET, not just the bare domain: the SRV records point at DC hostnames
+  # which are themselves .<domain> names, and Kerberos resolves those through getaddrinfo()
+  # as well. A resolvable bare domain alone still fails the join.
+  _ad_resolver_ready() {
+    local _domain="$1" _tool _target
+    _tool=$(command -v dig || true)
+    if [[ -n "${_tool}" ]]; then
+      _target=$("${_tool}" +short SRV "_ldap._tcp.${_domain}" 2>/dev/null | awk 'NR==1{sub(/\.$/,"",$4); print $4}')
+      if [[ -n "${_target}" ]]; then
+        _ad_resolver_can_resolve "${_target}" || return 1
+      fi
+    fi
+    _ad_resolver_can_resolve "${_domain}"
+  }
+
+  # Returns 0 only when it CHANGED something, so the caller can retest without sleeping and
+  # a domain that already resolves cannot drive a sleepless loop.
+  _ad_fix_resolver_policy() {
+    local _domain="$1"
+    _ad_resolver_ready "${_domain}" && return 1   # nothing to fix
+
+    systemctl is-active --quiet systemd-resolved 2>/dev/null || return 1
+
+    # The routing domain must go on the LINK: a global one routes to global servers, and the
+    # DNS servers here are DHCP-set per-link, so a global drop-in alone is inert. resolvectl
+    # replaces the link's domain list, hence reading the existing ones back and restating.
+    local _link _existing _servers
+    _link=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    if [[ -z "${_link}" ]]; then
+      log_warning "Could not determine the default-route interface, cannot apply a per-link routing domain for ${_domain}"
+      return 1
+    fi
+
+    log_warning "${_domain} does not resolve through the system resolver. Adding a routing domain on ${_link}."
+    _existing=$(resolvectl domain "${_link}" 2>/dev/null | sed 's/^[^:]*: *//' | tr ' ' '\n' | grep -v "^~\?${_domain}$" | tr '\n' ' ')
+    resolvectl domain "${_link}" "~${_domain}" ${_existing} 2>/dev/null \
+      || log_warning "resolvectl domain failed on ${_link}"
+
+    # DNS= in the drop-in is what makes this survive the reboot before 03_setup_post_reboot
+    _servers=$(resolvectl status "${_link}" 2>/dev/null | awk -F': ' '/DNS Servers/{print $2; exit}')
+    mkdir -p /etc/systemd/resolved.conf.d
+    {
+      printf '# Managed by EDH. Route %s to the DNS servers instead of letting systemd-resolved\n' "${_domain}"
+      printf '# refuse it by policy. DNS= is required, a routing domain with no servers is inert.\n'
+      printf '[Resolve]\n'
+      [[ -n "${_servers}" ]] && printf 'DNS=%s\n' "${_servers}"
+      printf 'Domains=~%s\n' "${_domain}"
+    } > /etc/systemd/resolved.conf.d/10-edh-ad-domain.conf
+    systemctl restart systemd-resolved 2>/dev/null || log_warning "Unable to restart systemd-resolved"
+    sleep 2
+
+    # the restart drops runtime per-link settings
+    resolvectl domain "${_link}" "~${_domain}" ${_existing} 2>/dev/null || true
+
+    # /etc/nsswitch.conf is left alone: it is authselect managed on some distros
+    if _ad_resolver_ready "${_domain}"; then
+      log_info "${_domain} and its SRV targets now resolve through the system resolver"
+      return 0
+    fi
+    log_warning "Routing domain applied on ${_link} but ${_domain} still does not resolve through the system resolver"
+    return 1
+  }
+
+  # both: discovery proves the directory answers, the resolver check proves the join can
+  # actually resolve it. Gating on discovery alone logged "is reachable" then failed the join.
+  _ad_domain_ready() {
+    ${REALM} discover "$1" >/dev/null 2>&1 || return 1
+    _ad_resolver_ready "$1"
+  }
+{% else %}
+  # The resolver probe and its repair are only rendered for the base OSes that
+  # need them, so elsewhere discovery alone is the gate. Defined under the same
+  # name so every caller can ask one question.
+  _ad_domain_ready() { ${REALM} discover "$1" >/dev/null 2>&1; }
+{% endif %}
+
   function join_ad {
     log_info "Trying to join Active Directory ... "
 
@@ -130,84 +244,6 @@ EOF
     }
     _ad_emit_status "Active Directory: discovering ${DS_DOMAIN_NAME}"
 {% if context.get("/job/BaseOS") in ["amazonlinux2027"] %}
-    # 'realm discover' resolves SRV through libresolv and bypasses nsswitch, while the join,
-    # adcli, sssd and Kerberos use getaddrinfo() and traverse it. A resolver that refuses the
-    # domain by policy therefore makes discovery succeed while everything downstream fails.
-    # systemd-resolved does this to .local (RFC 6762 reserves it for mDNS) and answers with a
-    # definitive error rather than UNAVAIL, so nsswitch never falls through to dns. Add any
-    # other base OS that shows this to the gate above.
-    _ad_resolver_can_resolve() { getent hosts "$1" >/dev/null 2>&1; }
-
-    # Tests an SRV TARGET, not just the bare domain: the SRV records point at DC hostnames
-    # which are themselves .<domain> names, and Kerberos resolves those through getaddrinfo()
-    # as well. A resolvable bare domain alone still fails the join.
-    _ad_resolver_ready() {
-      local _domain="$1" _tool _target
-      _tool=$(command -v dig || true)
-      if [[ -n "${_tool}" ]]; then
-        _target=$("${_tool}" +short SRV "_ldap._tcp.${_domain}" 2>/dev/null | awk 'NR==1{sub(/\.$/,"",$4); print $4}')
-        if [[ -n "${_target}" ]]; then
-          _ad_resolver_can_resolve "${_target}" || return 1
-        fi
-      fi
-      _ad_resolver_can_resolve "${_domain}"
-    }
-
-    # Returns 0 only when it CHANGED something, so the caller can retest without sleeping and
-    # a domain that already resolves cannot drive a sleepless loop.
-    _ad_fix_resolver_policy() {
-      local _domain="$1"
-      _ad_resolver_ready "${_domain}" && return 1   # nothing to fix
-
-      systemctl is-active --quiet systemd-resolved 2>/dev/null || return 1
-
-      # The routing domain must go on the LINK: a global one routes to global servers, and the
-      # DNS servers here are DHCP-set per-link, so a global drop-in alone is inert. resolvectl
-      # replaces the link's domain list, hence reading the existing ones back and restating.
-      local _link _existing _servers
-      _link=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
-      if [[ -z "${_link}" ]]; then
-        log_warning "Could not determine the default-route interface, cannot apply a per-link routing domain for ${_domain}"
-        return 1
-      fi
-
-      log_warning "${_domain} does not resolve through the system resolver, which is what the AD join and Kerberos use. Adding a routing domain on ${_link}."
-      _existing=$(resolvectl domain "${_link}" 2>/dev/null | sed 's/^[^:]*: *//' | tr ' ' '\n' | grep -v "^~\?${_domain}$" | tr '\n' ' ')
-      resolvectl domain "${_link}" "~${_domain}" ${_existing} 2>/dev/null \
-        || log_warning "resolvectl domain failed on ${_link}"
-
-      # DNS= in the drop-in is what makes this survive the reboot before 03_setup_post_reboot
-      _servers=$(resolvectl status "${_link}" 2>/dev/null | awk -F': ' '/DNS Servers/{print $2; exit}')
-      mkdir -p /etc/systemd/resolved.conf.d
-      {
-        printf '# Managed by EDH. Route %s to the DNS servers instead of letting systemd-resolved\n' "${_domain}"
-        printf '# refuse it by policy. DNS= is required, a routing domain with no servers is inert.\n'
-        printf '[Resolve]\n'
-        [[ -n "${_servers}" ]] && printf 'DNS=%s\n' "${_servers}"
-        printf 'Domains=~%s\n' "${_domain}"
-      } > /etc/systemd/resolved.conf.d/10-edh-ad-domain.conf
-      systemctl restart systemd-resolved 2>/dev/null || log_warning "Unable to restart systemd-resolved"
-      sleep 2
-
-      # the restart drops runtime per-link settings
-      resolvectl domain "${_link}" "~${_domain}" ${_existing} 2>/dev/null || true
-
-      # /etc/nsswitch.conf is left alone: it is authselect managed on some distros
-      if _ad_resolver_ready "${_domain}"; then
-        log_info "${_domain} and its SRV targets now resolve through the system resolver"
-        return 0
-      fi
-      log_warning "Routing domain applied on ${_link} but ${_domain} still does not resolve through the system resolver"
-      return 1
-    }
-
-    # both: discovery proves the directory answers, the resolver check proves the join can
-    # actually resolve it. Gating on discovery alone logged "is reachable" then failed the join.
-    _ad_domain_ready() {
-      ${REALM} discover "$1" >/dev/null 2>&1 || return 1
-      _ad_resolver_ready "$1"
-    }
-
     _ad_fix_resolver_policy "${DS_DOMAIN_NAME}" || true
     local LOOP_VERIFY_AD_REACHABILITY=0
     while ! _ad_domain_ready "${DS_DOMAIN_NAME}"
@@ -218,7 +254,7 @@ EOF
           # to investigate records that are present and healthy
           if ${REALM} discover "${DS_DOMAIN_NAME}" >/dev/null 2>&1; then
             _ad_emit_status "AD unreachable: ${DS_DOMAIN_NAME} does not resolve via the system resolver"
-            exit_fail "${DS_DOMAIN_NAME} is discoverable over DNS but never resolved through the system resolver, so the AD join cannot succeed. The DNS records are likely fine. Check the resolver policy instead: 'getent hosts ${DS_DOMAIN_NAME}' and 'getent hosts' on an SRV target from 'dig +short SRV _ldap._tcp.${DS_DOMAIN_NAME}', against 'resolvectl query', plus 'resolvectl domain' (the routing domain must be on the LINK, not global) and the hosts line in /etc/nsswitch.conf. A .local domain is refused by systemd-resolved because RFC 6762 reserves .local for mDNS."
+            exit_fail "${DS_DOMAIN_NAME} is discoverable over DNS but does not resolve through the system resolver. Check: 'getent hosts ${DS_DOMAIN_NAME}', 'getent hosts' on an SRV target from 'dig +short SRV _ldap._tcp.${DS_DOMAIN_NAME}', 'resolvectl query', 'resolvectl domain' (the routing domain must be on the link, not global), and the hosts line in /etc/nsswitch.conf."
           fi
           _ad_emit_status "AD unreachable: ${DS_DOMAIN_NAME} after 30 attempts"
           exit_fail "${DS_DOMAIN_NAME} is not reachable after 30 attempts. If using AWS Directory Service, verify the Route 53 outbound endpoint and forwarding rule are active."
@@ -231,10 +267,14 @@ EOF
       done
 {% else %}
     local LOOP_VERIFY_AD_REACHABILITY=0
-    while ! ${REALM} discover "$DS_DOMAIN_NAME" && [[ ${LOOP_VERIFY_AD_REACHABILITY} -lt 30 ]]
+    while ! _ad_domain_ready "${DS_DOMAIN_NAME}"
       do
         ((LOOP_VERIFY_AD_REACHABILITY++))
-        log_info "${DS_DOMAIN_NAME} is not reachable from this host. If using AWS Directory Service, waiting for Route 53 outbound endpoint and rule to become active. Trying again in 2 minutes. Loop count is: ${LOOP_VERIFY_AD_REACHABILITY}/10"
+        if [[ ${LOOP_VERIFY_AD_REACHABILITY} -ge 30 ]]; then
+          _ad_emit_status "AD unreachable: ${DS_DOMAIN_NAME} after 30 attempts"
+          exit_fail "${DS_DOMAIN_NAME} is not reachable after 30 attempts. If using AWS Directory Service, verify the Route 53 outbound endpoint and forwarding rule are active."
+        fi
+        log_info "${DS_DOMAIN_NAME} is not reachable from this host. If using AWS Directory Service, waiting for Route 53 outbound endpoint and rule to become active. Trying again in 2 minutes. Loop count is: ${LOOP_VERIFY_AD_REACHABILITY}/30"
         _ad_emit_status "AD discover attempt ${LOOP_VERIFY_AD_REACHABILITY}/30 failed -- retrying in 180s"
         sleep 180
       done
@@ -246,13 +286,13 @@ EOF
     local AD_AUTOMATION_CACHED_LOCATION="/apps/edh/{{ context.get("/configuration/ClusterId") }}/shared/custom_automation/ad_automation"
     local AD_AUTOMATION_CACHED_USERNAME_LOCATION="${AD_AUTOMATION_CACHED_LOCATION}/join_domain_user.cache"
     local AD_AUTOMATION_CACHED_PASSWORD_LOCATION="${AD_AUTOMATION_CACHED_LOCATION}/join_domain.cache"
+    {% if context.get("/configuration/UserDirectory/join_method") != "odj" %}
     log_info "AD Cached Location is ${AD_AUTOMATION_CACHED_LOCATION}"
+    {% endif %}
 
     # Retrieve account with join permission if available, otherwise query SecretManager
     # to migrate to AD OTP
     {% if context.get("/job/NodeType") == "controller" %}
-      mkdir -p ${AD_AUTOMATION_CACHED_LOCATION}
-      chmod 600 ${AD_AUTOMATION_CACHED_LOCATION}
       log_info "Querying SecretsManager API to retrieve AD Service Account"
       local DS_DOMAIN_ADMIN_CREDENTIALS=$(get_secret "{{ context.get("/configuration/UserDirectory/service_account_secret_arn") }}")
       if [[ -z ${DS_DOMAIN_ADMIN_CREDENTIALS} ]]; then
@@ -260,11 +300,19 @@ EOF
       fi
       local DS_DOMAIN_ADMIN_USERNAME=$(echo ${DS_DOMAIN_ADMIN_CREDENTIALS} | jq -r ". | fromjson.username")
       local DS_DOMAIN_ADMIN_PASSWORD=$(echo ${DS_DOMAIN_ADMIN_CREDENTIALS} | jq -r ". | fromjson.password")
+      {% if context.get("/configuration/UserDirectory/join_method") != "odj" %}
+      {# Only self_join needs the credentials on shared storage: the other
+         nodes read them from there to create their own computer accounts.
+         Under odj no node role can read the secret and none of them join
+         that way, so nothing consumes the cache. #}
+      mkdir -p ${AD_AUTOMATION_CACHED_LOCATION}
+      chmod 600 ${AD_AUTOMATION_CACHED_LOCATION}
       echo -n "${DS_DOMAIN_ADMIN_USERNAME}" > ${AD_AUTOMATION_CACHED_USERNAME_LOCATION}
       echo -n "${DS_DOMAIN_ADMIN_PASSWORD}" > ${AD_AUTOMATION_CACHED_PASSWORD_LOCATION}
       chmod 600 ${AD_AUTOMATION_CACHED_USERNAME_LOCATION}
       chmod 600 ${AD_AUTOMATION_CACHED_PASSWORD_LOCATION}
       log_info "AD Domain User cached on filesystem via ${AD_AUTOMATION_CACHED_LOCATION}"
+      {% endif %}
 
     {% else %}
       log_info "Non SOCA controller host, fetching AD Service Account via ${AD_AUTOMATION_CACHED_LOCATION}"
@@ -322,34 +370,217 @@ EOF
     # fails (transient API throttle, missing permission), we still
     # proceed with the AD join because the Lambda also recomputes the
     # hash from instance metadata as a fallback.
-    log_info "Self-tagging instance with edh:ADComputerName=${SOCA_AD_HOSTNAME} for AD-cleanup correlation"
-    if ! aws ec2 create-tags \
+    log_info "Self-tagging instance with edh:ADComputerName=${SOCA_AD_HOSTNAME}"
+    if ! aws_cli ec2 create-tags \
             --region "${AWS_REGION}" \
             --resources "${AWS_INSTANCE_ID}" \
             --tags "Key=edh:ADComputerName,Value=${SOCA_AD_HOSTNAME}" \
             > /dev/null 2>&1
     then
-        log_warning "Failed to self-tag edh:ADComputerName -- AD cleanup will fall back to hash recompute"
+        log_warning "Failed to self-tag edh:ADComputerName"
     fi
     
-    #Note: When using a small CIDR range where IPs are frequently reused, you may encounter an issue where new EC2 instances cannot join the domain because the recycled IP is still tied to an existing AD computer object.
-    #You may see errors such as:
+    # servicePrincipalName values this join will create. AD enforces SPN
+    # uniqueness forest-wide and rejects a duplicate with 000021C7. adcli
+    # builds the list from two inputs and logs neither; the create is a single
+    # atomic ldap_add, so a rejection names only the attribute, not the value.
+    #
+    # realmd does not pass --host-fqdn, so adcli derives it: gethostname(),
+    # then getaddrinfo(AI_CANONNAME) when that has no dot. Mirrored here so the
+    # logged values are the ones actually sent.
+    _ad_host_fqdn() {
+      local _h _f
+      _h=$(hostname)
+      if [[ "${_h}" == *.* ]]; then
+        printf '%s|hostname' "${_h}"
+        return 0
+      fi
+      _f=$(python3 -c 'import socket,sys
+h=sys.argv[1]
+try:
+    print(socket.getaddrinfo(h,None,0,socket.SOCK_DGRAM,0,socket.AI_CANONNAME)[0][3])
+except Exception:
+    pass' "${_h}" 2>/dev/null)
+      if [[ -n "${_f}" ]]; then
+        printf '%s|getaddrinfo' "${_f}"
+        return 0
+      fi
+      _f=$(hostname -f 2>/dev/null)
+      if [[ -n "${_f}" ]]; then
+        printf '%s|hostname-f' "${_f}"
+        return 0
+      fi
+      _f=$(getent hosts "${_h}" 2>/dev/null | awk 'NR==1 { print $2 }')
+      if [[ -n "${_f}" ]]; then
+        printf '%s|getent' "${_f}"
+        return 0
+      fi
+      printf '%s|short-name-only' "${_h}"
+    }
 
-    #Insufficient permissions to modify computer account: CN=SOCA-B073E31845,OU=Computers,OU=redacted,DC=redacted,DC=local:
-    # 000021C7: AtrErr: DSID-03200E81, #1:
-    # 0: 000021C7: DSID-03200E81, problem 1005 (CONSTRAINT_ATT_TYPE), data 0, Att 90303 (servicePrincipalName)
+    # The FQDN this node presents to AD, set deliberately rather than inherited
+    # from EC2. The EC2 name is a function of the private IP and the region
+    # only, so host/ip-<ip>.<region>.compute.internal is identical on every
+    # instance that has ever held that IP in that region, while AD requires the
+    # value to be unique across the entire forest. ${SOCA_AD_HOSTNAME} is a
+    # SHA1 of cluster + region + instance id, so deriving the FQDN from it puts
+    # all four service principals in a namespace this cluster controls.
+    local AD_JOIN_FQDN="${SOCA_AD_HOSTNAME}.${DS_DOMAIN_NAME}"
+    local AD_HOST_FQDN=""
+    local AD_HOST_FQDN_SOURCE=""
+    local AD_SAVED_HOSTNAME=""
+    local -a AD_EXPECTED_SPNS=()
 
-    #adcli: joining domain redacted.local failed: Insufficient permissions to modify computer account:
-    #CN=SOCA-B073E31845,OU=Computers,OU=redacted,DC=redacted,DC=local:
-    # 000021C7: AtrErr: DSID-03200E81, #1:
-    # 0: 000021C7: DSID-03200E81, problem 1005 (CONSTRAINT_ATT_TYPE), data 0, Att 90303 (servicePrincipalName)
-    
-    # SOCA attempts to create a new AD object using a randomized hostname.
-    # Because of this, granting UPDATE permissions to the service account does not resolve the issue—the existing AD object associated with the IP uses a different name.
-    # To prevent this, configure SOCA_AD_HOSTNAME to disable hostname randomization and use a deterministic naming pattern instead. This ensures that when an IP is reused, the AD object name remains consistent and the update permissions apply correctly.
-    # Uncomment the line below to enable this behavior: the AD Object will be the SC-<private-ip>, example SC-133010119. Name will never be more than 15 chars.
-    
-    # SOCA_AD_HOSTNAME="SC-$(hostname -I | awk '{print $1}' | tr -d '.:' | tr '[:lower:]' '[:upper:]' | tail -c 12)"
+    # Transient by design: `hostname` sets the running kernel name and never
+    # writes /etc/hostname, so cloud-init is not contested and a reboot reverts
+    # on its own. A dotted name is also used verbatim by adcli, which calls
+    # getaddrinfo() only when the name has no dot, so the join needs no
+    # resolver lookup of the new name.
+    _ad_set_join_hostname() {
+      AD_SAVED_HOSTNAME=$(hostname)
+      if [[ "${AD_SAVED_HOSTNAME}" == "${AD_JOIN_FQDN}" ]]; then
+        AD_SAVED_HOSTNAME=""
+        return 0
+      fi
+      if ! hostname "${AD_JOIN_FQDN}" 2>/dev/null; then
+        log_warning "Could not set the transient hostname to ${AD_JOIN_FQDN}. The join will proceed under ${AD_SAVED_HOSTNAME}, so its service principals will be derived from the EC2 name and sssd will converge them at the next machine-account renewal."
+        AD_SAVED_HOSTNAME=""
+        return 1
+      fi
+      log_info "Transient hostname set to ${AD_JOIN_FQDN} for the duration of the join (previously ${AD_SAVED_HOSTNAME})"
+      return 0
+    }
+
+    # Idempotent. Armed as an EXIT trap while the name is changed so an
+    # exit_fail inside the join cannot leave the node under the AD-style name.
+    _ad_restore_hostname() {
+      [[ -z "${AD_SAVED_HOSTNAME}" ]] && return 0
+      if hostname "${AD_SAVED_HOSTNAME}" 2>/dev/null; then
+        log_info "Transient hostname restored to ${AD_SAVED_HOSTNAME}"
+      else
+        log_warning "Could not restore the transient hostname to ${AD_SAVED_HOSTNAME}"
+      fi
+      AD_SAVED_HOSTNAME=""
+    }
+
+    _ad_compute_expected_spns() {
+      local _probe _ad_svc _ad_spn
+      _probe=$(_ad_host_fqdn)
+      AD_HOST_FQDN="${_probe%%|*}"
+      AD_HOST_FQDN_SOURCE="${_probe##*|}"
+      AD_EXPECTED_SPNS=()
+      for _ad_svc in host RestrictedKrbHost; do
+        AD_EXPECTED_SPNS+=( "${_ad_svc}/${SOCA_AD_HOSTNAME}" )
+        if [[ -n "${AD_HOST_FQDN}" ]] && [[ "${AD_HOST_FQDN}" != "${SOCA_AD_HOSTNAME}" ]]; then
+          AD_EXPECTED_SPNS+=( "${_ad_svc}/${AD_HOST_FQDN}" )
+        fi
+      done
+      log_info "AD computer object : ${SOCA_AD_HOSTNAME}"
+      log_info "AD dNSHostName     : ${AD_HOST_FQDN} (via ${AD_HOST_FQDN_SOURCE})"
+      log_info "AD servicePrincipalName values this join will create:"
+      for _ad_spn in "${AD_EXPECTED_SPNS[@]}"; do
+        log_info "  ${_ad_spn}"
+      done
+    }
+
+    # Best-effort duplicate check against the forest-wide SPN index on the
+    # Global Catalog. Read access to servicePrincipalName is in AD's default
+    # domain ACL, so this needs no rights beyond the join account's own bind,
+    # and it NEVER gates the join: no GC record, a filtered 3268, or a denied
+    # read all log and continue. A hit names the conflicting object, which is
+    # the only thing that makes 000021C7 actionable from outside AD. A miss
+    # proves nothing -- the index replicates on its own schedule.
+    _ad_spn_duplicate_preflight() {
+      local _gc _spn _found=1 _searched=0
+      if ! command -v ldapsearch >/dev/null 2>&1; then
+        log_warning "ldapsearch is not installed; the servicePrincipalName duplicate pre-flight was NOT run"
+        return 0
+      fi
+      _gc=$(dig +short SRV "_gc._tcp.${DS_DOMAIN_NAME}" 2>/dev/null | awk 'NR==1 { sub(/\.$/,"",$4); print $4 }')
+      if [[ -z "${_gc}" ]]; then
+        log_warning "No _gc._tcp.${DS_DOMAIN_NAME} SRV record found; the servicePrincipalName duplicate pre-flight was NOT run"
+        return 0
+      fi
+
+      # ldaps://3269 before ldap://3268. The bind below carries the directory
+      # service account password, and a simple bind over ldap:// sends it
+      # unprotected; a DC that requires LDAP signing also refuses that bind
+      # outright, which would reduce this check to a skip on exactly the
+      # directories it exists for. Certificate validation stays on, so a global
+      # catalog the host does not trust falls through rather than being
+      # accepted silently.
+      #
+      # The endpoint is resolved once with a base-object probe rather than per
+      # SPN, so four lookups do not become eight bind attempts.
+      local _uris=("ldaps://${_gc}:3269" "ldap://${_gc}:3268")
+      local _uri _gc_uri="" _probe _probe_rc
+      for _uri in "${_uris[@]}"; do
+        # $? after this is ldapsearch's own status: it is the LAST command of
+        # the pipeline. Piping ldapsearch INTO grep, as an earlier revision
+        # did, makes its status unreachable because grep's replaces it.
+        _probe=$(printf '%s' "${DS_DOMAIN_ADMIN_PASSWORD}" \
+                   | ldapsearch -LLL -x -o nettimeout=15 \
+                       -H "${_uri}" \
+                       -D "${DS_DOMAIN_ADMIN_USERNAME}@${DS_DOMAIN_NAME}" -y /dev/stdin \
+                       -b "" -s base "(objectClass=*)" 1.1 2>&1)
+        _probe_rc=$?
+        if [[ ${_probe_rc} -eq 0 ]]; then
+          _gc_uri="${_uri}"
+          break
+        fi
+        log_info "Global Catalog bind over ${_uri} exited ${_probe_rc} ($(printf '%s' "${_probe}" | tr -d '\n' | cut -c1-200))"
+      done
+      if [[ -z "${_gc_uri}" ]]; then
+        log_warning "No Global Catalog endpoint answered (tried ${_uris[*]}); the servicePrincipalName duplicate pre-flight was NOT run. This is not evidence that the values below are free."
+        return 0
+      fi
+
+      log_info "Checking the forest-wide servicePrincipalName index on ${_gc_uri}"
+      local _attrs="dn sAMAccountName dNSHostName servicePrincipalName userAccountControl operatingSystem whenCreated whenChanged lastLogonTimestamp"
+      local _line _hits _rc
+      for _spn in "${AD_EXPECTED_SPNS[@]}"; do
+        _hits=$(printf '%s' "${DS_DOMAIN_ADMIN_PASSWORD}" \
+                 | ldapsearch -LLL -x -o nettimeout=15 -o ldif-wrap=no \
+                     -H "${_gc_uri}" \
+                     -D "${DS_DOMAIN_ADMIN_USERNAME}@${DS_DOMAIN_NAME}" -y /dev/stdin \
+                     -b "" -s sub "(servicePrincipalName=${_spn})" ${_attrs} 2>&1)
+        _rc=$?
+        if [[ ${_rc} -ne 0 ]]; then
+          # A search that did not run is not a search that found nothing, and
+          # must never be reported as one.
+          log_warning "The lookup for ${_spn} exited ${_rc}; that value was NOT checked ($(printf '%s' "${_hits}" | tr -d '\n' | cut -c1-200))"
+          continue
+        fi
+        _searched=1
+        # A matched entry, not merely output: a subtree search returns LDIF
+        # `ref:` continuation references that -LLL does not suppress, so a
+        # non-empty result is not proof that a holder exists. Treating output
+        # as proof would announce a conflict that does not exist and send the
+        # operator to their directory administrator for nothing.
+        if ! grep -q '^dn:' <<< "${_hits}"; then
+          continue
+        fi
+        _found=0
+        log_warning "servicePrincipalName ${_spn} is ALREADY held in this forest. Conflicting object(s) in full:"
+        while IFS= read -r _line; do
+          [[ -z "${_line}" ]] && continue
+          # Drop the continuation references so the dump is the object only.
+          [[ "${_line}" == ref:* ]] && continue
+          log_warning "    ${_line}"
+        done <<< "${_hits}"
+      done
+      if [[ ${_searched} -eq 0 ]]; then
+        log_warning "No servicePrincipalName could be checked against the Global Catalog; proceeding. This is not evidence that they are free."
+        return 0
+      fi
+      if [[ ${_found} -eq 0 ]]; then
+        log_warning "The AD join is expected to be rejected with 000021C7 (SPN not unique forest-wide). Ask your directory administrator to remove the duplicate value from the object(s) listed above, or to confirm the object is stale and delete it."
+        _ad_emit_status "AD: duplicate servicePrincipalName detected before join"
+        return 1
+      fi
+      log_info "No duplicate found for any of the values above. Note that this is a point-in-time read of a replicated index, not a guarantee."
+      return 0
+    }
 
     # Check if host is not already joined to AD
     if ${REALM} list | grep -q "configured: kerberos-member"; then
@@ -371,7 +602,7 @@ EOF
           log_info "Already joined to ${DS_DOMAIN_NAME} under this instance's own unique name ${SOCA_AD_HOSTNAME} with a valid keytab; skipping re-join."
           SKIP_AD_JOIN="true"
         else
-          log_warning "Host is joined under a foreign/inherited name ('${CURRENT_AD_NAME:-<none>}' != '${SOCA_AD_HOSTNAME}') or the keytab is stale -- likely a baked-joined AMI. Abandoning the inherited object and re-joining clean as ${SOCA_AD_HOSTNAME}."
+          log_warning "Host is joined under a foreign name ('${CURRENT_AD_NAME:-<none>}' != '${SOCA_AD_HOSTNAME}') or the keytab is stale. Abandoning the inherited object and re-joining as ${SOCA_AD_HOSTNAME}."
           echo "${DS_DOMAIN_ADMIN_PASSWORD}" | ${ADCLI} delete-computer -U "${DS_DOMAIN_ADMIN_USERNAME}" --stdin-password --domain="${DS_DOMAIN_NAME}" || true
           echo "${DS_DOMAIN_ADMIN_PASSWORD}" | ${REALM} leave --user "${DS_DOMAIN_ADMIN_USERNAME}" "${UPPER_DS_DOMAIN_NAME}" --verbose || true
           # SKIP_AD_JOIN stays "false" -> the join block below re-joins with a fresh unique name + new keytab
@@ -436,11 +667,49 @@ EOF
 
     # Join AD only if system is not already joined
     if [[ "${SKIP_AD_JOIN}" == "false" ]]; then
+      trap '_ad_restore_hostname' EXIT
+      _ad_set_join_hostname || true
+      _ad_compute_expected_spns
+      _ad_spn_duplicate_preflight || true
+
       local JOIN_AD_ATTEMPT=0
+      local JOIN_OUTPUT
+      local JOIN_RC
+      local _ad_spn
       log_info "Trying to join host to AD as ${SOCA_AD_HOSTNAME}"
       _ad_emit_status "AD: joining domain as ${SOCA_AD_HOSTNAME}"
-      while ! echo "${DS_DOMAIN_ADMIN_PASSWORD}" | ${REALM} "${REALM_JOIN_ARGS[@]}"
+      while true
       do
+        # Captured rather than streamed so the rejection code can be read. The
+        # assignment and the status read are separate statements: 'local X=$(cmd)'
+        # returns the status of the declaration, not of the command.
+        JOIN_OUTPUT=$(echo "${DS_DOMAIN_ADMIN_PASSWORD}" | ${REALM} "${REALM_JOIN_ARGS[@]}" 2>&1)
+        JOIN_RC=$?
+        printf '%s\n' "${JOIN_OUTPUT}"
+        if [[ ${JOIN_RC} -eq 0 ]]; then
+          break
+        fi
+
+        # 000021C7 / 000021C8 are forest-wide uniqueness rejections of a
+        # servicePrincipalName / userPrincipalName. They are deterministic:
+        # the value is taken until a directory administrator releases it, so
+        # retrying cannot clear them and the remaining attempts only delay the
+        # failure by up to ten minutes.
+        if [[ "${JOIN_OUTPUT}" == *000021C7* ]] || [[ "${JOIN_OUTPUT}" == *000021C8* ]]; then
+          local _ad_code="000021C7 (servicePrincipalName)"
+          if [[ "${JOIN_OUTPUT}" == *000021C8* ]]; then
+            _ad_code="000021C8 (userPrincipalName)"
+          fi
+          log_error "Active Directory rejected the computer account because a value is already in use elsewhere in the forest: ${_ad_code}."
+          log_error "The values this join tried to create were:"
+          for _ad_spn in "${AD_EXPECTED_SPNS[@]}"; do
+            log_error "    ${_ad_spn}"
+          done
+          log_error "Give this list to your directory administrator and ask for Directory Services event ID 2974 on the domain controller that processed this request. That event names the blocked value and the objects that already hold it. The join cannot succeed until the duplicate is released; no retry will clear it."
+          _ad_emit_status "AD join rejected: duplicate value in forest (${_ad_code})"
+          exit_fail "AD join rejected with ${_ad_code}: a value this node needs is already held by another object in the forest. Not retrying."
+        fi
+
         ((JOIN_AD_ATTEMPT++))
         local SLEEP_TIME=$(( RANDOM % 60 ))
         log_info "Realm join didn't complete successfully. Retrying in ${SLEEP_TIME} seconds... Loop count is: ${JOIN_AD_ATTEMPT}/10"
@@ -451,45 +720,54 @@ EOF
           exit_fail "Unable to join domain after 10 attempts"
         fi
       done
+      _ad_restore_hostname
+      trap - EXIT
       _ad_emit_status "AD join succeeded"
     fi
 
     log_info "Joined realm ${DS_DOMAIN_NAME} successfully"
-    log_info "Adding AD Admin Group Name to sudoers"
-    echo -e "
-  ## Add the \"${SOCA_DIRECTORY_ADMIN_GROUP_NAME}\" group from the ${DS_DOMAIN_NAME} domain.
-  %${ESCAPED_SOCA_DIRECTORY_ADMIN_GROUP_NAME} ALL=(ALL:ALL) ALL
-  " >> /etc/sudoers
+    _write_admin_sudoers "${ESCAPED_SOCA_DIRECTORY_ADMIN_GROUP_NAME}"
 
+    # ad_hostname is pinned, not left to sssd. Unset, sssd fills it from
+    # gethostname() and passes it to `adcli update` on its daily machine-account
+    # renewal, which rewrites servicePrincipalName with LDAP_MOD_REPLACE. That
+    # would undo the join-time FQDN within 24 hours and put the non-unique
+    # EC2-derived values back. Removing this line reintroduces that.
     log_info "Configuring SSSD to work with AD"
+    # sh_quote: autoescape is on, so a bare interpolation would HTML-escape.
+    local UNIX_HOME_ROOT={{ _unix_home_root | sh_quote }}
+    local UNIX_HOME_OVERRIDE={{ _override_homedir | sh_quote }}
+    local AD_SITE={{ _ad_site | sh_quote }}
     cp /etc/sssd/sssd.conf /etc/sssd/sssd.conf.original.$(date +%s)
     echo -e "[sssd]
 domains = ${DS_DOMAIN_NAME}
 config_file_version = 2
-services = nss, pam, sudo
+services = nss, pam
 
 [domain/${DS_DOMAIN_NAME}]
 access_provider = ad
 ad_domain = ${DS_DOMAIN_NAME}
+ad_hostname = ${AD_JOIN_FQDN}
+{% if _ad_site %}ad_site = ${AD_SITE}{% endif %}
 auth_provider = ad
 cache_credentials = True
 default_shell = /bin/bash
 entry_cache_timeout = 500
-fallback_homedir = /data/home/%u
+fallback_homedir = ${UNIX_HOME_ROOT}/%u
 id_provider = ad
 krb5_realm = ${UPPER_DS_DOMAIN_NAME}
 krb5_store_password_if_offline = True
 ldap_id_mapping = False
 ldap_sasl_authid = ${SOCA_AD_HOSTNAME}$
 ldap_schema = ad
-ldap_sudo_search_base = ${SOCA_DIRECTORY_ADMINS_SEARCH_BASE}
 ldap_tls_reqcert = never
+{% if _override_homedir %}override_homedir = ${UNIX_HOME_OVERRIDE}{% endif %}
 realmd_tags = manages-system joined-with-adcli
 use_fully_qualified_names = False
 {% if context.get('/job/NodeType') == "dcv_node" %}ad_gpo_map_interactive = +dcv{% endif %}
 
 [nss]
-homedir_substring = /data/home
+homedir_substring = ${UNIX_HOME_ROOT}
 
 [pam]
 
@@ -500,9 +778,315 @@ homedir_substring = /data/home
       chmod 600 /etc/sssd/sssd.conf
       systemctl enable sssd
       systemctl restart sssd
-      echo "sudoers: files sss" >> /etc/nsswitch.conf
+      grep -q "sudoers: files sss" /etc/nsswitch.conf || echo "sudoers: files sss" >> /etc/nsswitch.conf
   }
+
+  # ---- AD join via OTP authority (D1/D11) -----------------------------------
+  # No standing AD credentials on the node: the node requests a single-use OTP
+  # from the authority (SQS), which pre-creates the machine account and returns
+  # the authoritative name + OTP + DC in the node's own DDB row (read-scoped by
+  # LeadingKeys to the node's aws:userid). The node then consumes the OTP via
+  # `realm join --one-time-password`. Retires the service-account secret path.
+  _configure_sssd_otp() {
+    # $1=hostname  $2=domain  $3=upper-domain
+    #
+    # ad_hostname is pinned, as on the legacy path. Left unset, sssd fills it
+    # from gethostname() and hands it to `adcli update` on the daily
+    # machine-account renewal, which rewrites servicePrincipalName with
+    # LDAP_MOD_REPLACE. On this path the authority already created the object
+    # with a domain-qualified dNSHostName and HOST SPNs, so that renewal would
+    # replace them with the EC2-derived name within 24 hours -- a name shared
+    # by every instance that has ever held this private IP in this region,
+    # which AD rejects forest-wide with 000021C7.
+    local _H="$1" _D="$2" _U="$3"
+    local UNIX_HOME_ROOT={{ _unix_home_root | sh_quote }}
+    local UNIX_HOME_OVERRIDE={{ _override_homedir | sh_quote }}
+    local AD_SITE={{ _ad_site | sh_quote }}
+    cp /etc/sssd/sssd.conf /etc/sssd/sssd.conf.original.$(date +%s) 2>/dev/null || true
+    echo -e "[sssd]
+domains = ${_D}
+config_file_version = 2
+services = nss, pam
+
+[domain/${_D}]
+access_provider = ad
+ad_domain = ${_D}
+ad_hostname = ${_H}.${_D}
+{% if _ad_site %}ad_site = ${AD_SITE}{% endif %}
+auth_provider = ad
+cache_credentials = True
+default_shell = /bin/bash
+entry_cache_timeout = 500
+fallback_homedir = ${UNIX_HOME_ROOT}/%u
+id_provider = ad
+krb5_realm = ${_U}
+krb5_store_password_if_offline = True
+ldap_id_mapping = False
+ldap_sasl_authid = ${_H}$
+ldap_schema = ad
+ldap_tls_reqcert = never
+{% if _override_homedir %}override_homedir = ${UNIX_HOME_OVERRIDE}{% endif %}
+realmd_tags = manages-system joined-with-adcli
+use_fully_qualified_names = False
+{% if context.get('/job/NodeType') == "dcv_node" %}ad_gpo_map_interactive = +dcv{% endif %}
+
+[nss]
+homedir_substring = ${UNIX_HOME_ROOT}
+
+[pam]
+
+[autofs]
+
+[ssh]" > /etc/sssd/sssd.conf
+    chmod 600 /etc/sssd/sssd.conf
+    systemctl enable sssd
+    systemctl restart sssd
+    grep -q "sudoers: files sss" /etc/nsswitch.conf || echo "sudoers: files sss" >> /etc/nsswitch.conf
+  }
+
+  function join_ad_otp {
+    log_info "Joining Active Directory via the OTP authority"
+    if ! verify_package_installed adcli; then packages_install adcli; fi
+    if ! verify_package_installed realmd; then packages_install realmd; fi
+    {% include "templates/linux/patch_krb5.sh.j2" %}
+
+    local DS_DOMAIN_NAME="{{ context.get("/configuration/UserDirectory/domain_name") }}"
+    local UPPER_DS_DOMAIN_NAME="{{ context.get("/configuration/UserDirectory/domain_name") | upper }}"
+    local SOCA_DIRECTORY_ADMINS_SEARCH_BASE="{{ context.get("/configuration/UserDirectory/admins_search_base") | lower }}"
+    local SOCA_DIRECTORY_ADMIN_GROUP_NAME=$(echo ${SOCA_DIRECTORY_ADMINS_SEARCH_BASE} | awk -F'[,=]' '{print $2}')
+    local ESCAPED_SOCA_DIRECTORY_ADMIN_GROUP_NAME=$(echo ${SOCA_DIRECTORY_ADMIN_GROUP_NAME} | sed 's/ /\\ /g')
+    local ADCLI=$(command -v adcli)
+    local REALM=$(command -v realm)
+    local AWS_INSTANCE_ID=$(instance_id)
+    local AWS_REGION=$(instance_region)
+    local OTP_QUEUE_URL="{{ context.get("/configuration/UserDirectory/ad_otp_join/request_queue_url") }}"
+    local OTP_TABLE="{{ context.get("/configuration/UserDirectory/ad_otp_join/response_table") }}"
+
+    # Informational only: the authority reads join_method and computer_ou from
+    # the body, so this label appears in the request and in local logs.
+    # target_node is absent because target nodes run admin-supplied user data
+    # and never reach this function.
+    local NODE_TYPE="{{ context.get('/job/NodeType') }}"
+    case "${NODE_TYPE}" in
+      dcv_node) NODE_TYPE="vdi" ;;
+      compute_node) NODE_TYPE="compute" ;;
+      login_node) NODE_TYPE="login" ;;
+      pcs_node) NODE_TYPE="pcs" ;;
+      *) : ;;
+    esac
+
+    _ad_emit_status() {
+      command -v edh_dcv_publish_event >/dev/null 2>&1 || return 0
+      edh_dcv_publish_event "bootstrap-status" "" "$1" || true
+    }
+
+    # AD reachability (Route53 outbound endpoint may still be warming). Exhausting
+    # the attempts is fatal: continuing sends an OTP request that can only fail at
+    # the response poll, five minutes later, as a missing credential.
+    _ad_emit_status "AD (OTP): discovering ${DS_DOMAIN_NAME}"
+    local LOOP=0
+{% if context.get("/job/BaseOS") in ["amazonlinux2027"] %}
+    _ad_fix_resolver_policy "${DS_DOMAIN_NAME}" || true
+{% endif %}
+    # Not bare discover: that resolves SRV through libresolv and bypasses
+    # nsswitch, so it succeeds on a host whose resolver refuses the domain,
+    # and the join five minutes later is what fails.
+    until _ad_domain_ready "${DS_DOMAIN_NAME}"; do
+      ((LOOP++))
+      if [[ ${LOOP} -ge 30 ]]; then
+        _ad_emit_status "AD unreachable: ${DS_DOMAIN_NAME} after 30 attempts"
+        exit_fail "${DS_DOMAIN_NAME} did not become usable after 30 attempts. If using AWS Directory Service, verify the Route 53 outbound endpoint and forwarding rule are active. Discovery can also succeed while the system resolver refuses the domain, so check 'getent hosts ${DS_DOMAIN_NAME}' and an SRV target from 'dig +short SRV _ldap._tcp.${DS_DOMAIN_NAME}'."
+      fi
+      log_info "${DS_DOMAIN_NAME} not reachable (${LOOP}/30) -- retrying in 180s"
+{% if context.get("/job/BaseOS") in ["amazonlinux2027"] %}
+      # DNS records can appear part-way through the wait, so retry the fix each round
+      _ad_fix_resolver_policy "${DS_DOMAIN_NAME}" && continue
+{% endif %}
+      sleep 180
+    done
+
+    # Byte-identical to AdOtpAuthority._edh_hostname, the legacy join above and
+    # ad_join_helpers.ps.j2: EDH-<last 10 of UPPER(sha1("<cluster>-<region>-<instance>\n"))>.
+    # Cluster id from the render context, not the ambient EDH_CLUSTER_ID: an
+    # empty env var collapses the hash and yields a name nothing else derives.
+    local EXPECTED_CLUSTER_ID="{{ context.get("/configuration/ClusterId") }}"
+    local EXPECTED_HASH=$(echo "${EXPECTED_CLUSTER_ID}-${AWS_REGION}-${AWS_INSTANCE_ID}" | openssl dgst -sha1 -binary | xxd -p | awk '{split($0,h,"."); print toupper(h[1])}')
+    local EXPECTED_AD_NAME="EDH-${EXPECTED_HASH: -10}"
+    log_info "Expected AD computer name: ${EXPECTED_AD_NAME} (current host: $(hostname -s))"
+
+    # Dedup id: stable per boot -> in-boot send retries dedup to one OTP; a
+    # reboot gets a fresh OTP. Identity is attested by SenderId regardless.
+    local BOOT_NONCE=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d '-' | cut -c1-16)
+    [[ -z "${BOOT_NONCE}" ]] && BOOT_NONCE=$(date +%s)
+
+    # Closes the authority's mint ledger for this node and drops its response
+    # row. Best-effort: a failed send must not fail the bootstrap.
+    _ad_signal_join_complete() {
+      aws_cli sqs send-message --region "${AWS_REGION}" --queue-url "${OTP_QUEUE_URL}" \
+          --message-body '{"event":"join_complete"}' \
+          --message-group-id "${AWS_INSTANCE_ID}" \
+          --message-deduplication-id "${AWS_INSTANCE_ID}-${BOOT_NONCE}-joined" > /dev/null 2>&1 \
+        || log_warning "Could not report the completed join to the OTP authority"
+    }
+
+    # Idempotent re-run guard. This MUST precede the SQS send: every request
+    # resets the machine account password, which invalidates the keytab this
+    # host is already using, so a request made before the check forces a
+    # leave/rejoin on every reboot. Mirrors the Windows order in
+    # join_activedirectory.ps.j2 (Join-ActiveDirectoryOtp).
+    if ${REALM} list | grep -q "configured: kerberos-member"; then
+      local CURRENT_AD_NAME=$(klist -k /etc/krb5.keytab 2>/dev/null | grep -oE '[A-Za-z0-9-]+\$@' | head -1 | sed 's/\$@$//')
+      if [[ -n "${CURRENT_AD_NAME}" ]] && [[ "${CURRENT_AD_NAME^^}" == "${EXPECTED_AD_NAME^^}" ]] \
+         && ${ADCLI} testjoin --domain="${DS_DOMAIN_NAME}" > /dev/null 2>&1; then
+        log_info "Already joined as ${EXPECTED_AD_NAME} with a valid keytab; no OTP request needed."
+        _ad_signal_join_complete
+        _write_admin_sudoers "${ESCAPED_SOCA_DIRECTORY_ADMIN_GROUP_NAME}"
+        _configure_sssd_otp "${EXPECTED_AD_NAME}" "${DS_DOMAIN_NAME}" "${UPPER_DS_DOMAIN_NAME}"
+        return 0
+      fi
+      # Stale/foreign name or broken keytab (dirty AMI). No admin credential on
+      # this node, so leave locally; the authority idempotently resets the
+      # object's password and the OTP re-join below is clean.
+      log_warning "Joined under a stale/foreign name ('${CURRENT_AD_NAME:-<none>}') or broken keytab -- leaving locally before OTP re-join"
+      ${REALM} leave "${UPPER_DS_DOMAIN_NAME}" --verbose || true
+    fi
+
+    # The DDB PK the authority wrote our row under == our own aws:userid
+    # (SenderId), which is exactly what the LeadingKeys read policy pins to.
+    local CALLER_ID=$(aws_cli sts get-caller-identity --region "${AWS_REGION}" --query UserId --output text)
+    if [[ -z "${CALLER_ID}" || "${CALLER_ID}" == "None" ]]; then
+      exit_fail "Unable to resolve caller UserId for the OTP request"
+    fi
+
+    # No OU is sent. Placement carries GPO, delegation and access, and anything
+    # this node hands over it could rewrite, so the controller decides it from
+    # its own records and the authority creates the object there before this
+    # node ever sees a credential. The OU the object landed in comes back in the
+    # response row below, for the log only.
+    _ad_emit_status "AD (OTP): requesting join credential"
+    log_info "Requesting OTP for ${NODE_TYPE} node ${AWS_INSTANCE_ID}"
+    if ! aws_cli sqs send-message --region "${AWS_REGION}" --queue-url "${OTP_QUEUE_URL}" \
+            --message-body "{\"node_type\":\"${NODE_TYPE}\"}" \
+            --message-group-id "${AWS_INSTANCE_ID}" \
+            --message-deduplication-id "${AWS_INSTANCE_ID}-${BOOT_NONCE}" > /dev/null; then
+      exit_fail "Unable to send OTP request to ${OTP_QUEUE_URL}"
+    fi
+
+    # Poll our own DDB row until the authority marks it ready (bounded ~5 min).
+    local POLL=0 STATUS="" SOCA_AD_HOSTNAME="" OTP="" DC_FQDN="" AD_OU=""
+    while [[ ${POLL} -lt 60 ]]; do
+      # --no-cache: a cached "not ready" row would never clear.
+      # --no-log-output: the item holds the OTP.
+      # --quiet-error: a missing row is the expected answer until the authority writes it.
+      local ITEM=$(aws_cli --no-cache --no-log-output --quiet-error dynamodb get-item \
+                     --region "${AWS_REGION}" --table-name "${OTP_TABLE}" \
+                     --key "{\"caller_id\":{\"S\":\"${CALLER_ID}\"}}" --consistent-read --output json 2>/dev/null)
+      STATUS=$(echo "${ITEM}" | jq -r '.Item.status.S // empty')
+      if [[ "${STATUS}" == "ready" ]]; then
+        SOCA_AD_HOSTNAME=$(echo "${ITEM}" | jq -r '.Item.hostname.S')
+        OTP=$(echo "${ITEM}" | jq -r '.Item.otp.S')
+        DC_FQDN=$(echo "${ITEM}" | jq -r '.Item.domain_controller.S')
+        AD_OU=$(echo "${ITEM}" | jq -r '.Item.ou.S')
+        break
+      fi
+      ((POLL++))
+      sleep 5
+    done
+    if [[ "${STATUS}" != "ready" || -z "${SOCA_AD_HOSTNAME}" || -z "${OTP}" ]]; then
+      _ad_emit_status "AD (OTP): authority did not return a credential"
+      exit_fail "OTP authority did not return a ready credential within 5 minutes"
+    fi
+    log_info "Authority assigned ${SOCA_AD_HOSTNAME} in ${AD_OU} via ${DC_FQDN}"
+
+    # The authority owns identity (D9), but its name is derived from the same
+    # inputs as EXPECTED_AD_NAME. A mismatch means the two derivations have
+    # drifted, which would also break ADComputerCleaner's recompute fallback.
+    if [[ "${SOCA_AD_HOSTNAME^^}" != "${EXPECTED_AD_NAME^^}" ]]; then
+      log_warning "Authority name ${SOCA_AD_HOSTNAME} differs from locally derived ${EXPECTED_AD_NAME} -- derivation drift"
+    fi
+
+    # Self-tag for ADComputerCleaner correlation (best-effort; Lambda recomputes).
+    aws_cli ec2 create-tags --region "${AWS_REGION}" --resources "${AWS_INSTANCE_ID}" \
+        --tags "Key=edh:ADComputerName,Value=${SOCA_AD_HOSTNAME}" > /dev/null 2>&1 \
+        || log_warning "Failed to self-tag edh:ADComputerName"
+
+    # Consume the single-use OTP (D11). The machine account was pre-created by
+    # the authority; realm/adcli sets our keytab from the OTP.
+    #
+    # The hostname is set to the AD-style FQDN for the join and restored by an
+    # EXIT trap, the same reason as the legacy path: realmd passes no
+    # --host-fqdn, so adcli derives dNSHostName and two of the four SPNs from
+    # gethostname(). The EC2 name is a function of the private IP and region
+    # only, so it is shared by every instance that has ever held that address
+    # and AD refuses the duplicate forest-wide. Transient by design -- hostname
+    # does not write /etc/hostname, so cloud-init is uncontested and a reboot
+    # reverts it.
+    local OTP_JOIN_FQDN="${SOCA_AD_HOSTNAME}.${DS_DOMAIN_NAME}"
+    local OTP_SAVED_HOSTNAME=""
+    _otp_restore_hostname() {
+      [[ -z "${OTP_SAVED_HOSTNAME}" ]] && return 0
+      hostname "${OTP_SAVED_HOSTNAME}" 2>/dev/null \
+        || log_warning "Could not restore the transient hostname to ${OTP_SAVED_HOSTNAME}"
+      OTP_SAVED_HOSTNAME=""
+    }
+    OTP_SAVED_HOSTNAME=$(hostname)
+    if [[ "${OTP_SAVED_HOSTNAME}" == "${OTP_JOIN_FQDN}" ]]; then
+      OTP_SAVED_HOSTNAME=""
+    elif hostname "${OTP_JOIN_FQDN}" 2>/dev/null; then
+      trap '_otp_restore_hostname' EXIT
+    else
+      log_warning "Could not set the transient hostname to ${OTP_JOIN_FQDN}; the join will derive its service principals from ${OTP_SAVED_HOSTNAME}"
+      OTP_SAVED_HOSTNAME=""
+    fi
+
+    _ad_emit_status "AD (OTP): joining as ${SOCA_AD_HOSTNAME}"
+    local JOIN_ATTEMPT=0
+    while ! ${REALM} join --one-time-password="${OTP}" \
+              --computer-name="${SOCA_AD_HOSTNAME}" --membership-software=adcli \
+              "${DC_FQDN}" --verbose
+    do
+      ((JOIN_ATTEMPT++))
+      if [[ ${JOIN_ATTEMPT} -ge 5 ]]; then
+        _ad_emit_status "AD OTP join failed after 5 attempts"
+        exit_fail "OTP realm join failed after 5 attempts"
+      fi
+      local S=$(( RANDOM % 30 + 15 ))
+      log_info "OTP realm join retry ${JOIN_ATTEMPT}/5 in ${S}s"
+      sleep ${S}
+    done
+    _otp_restore_hostname
+    trap - EXIT
+    _ad_emit_status "AD OTP join succeeded"
+    log_info "Joined ${DS_DOMAIN_NAME} as ${SOCA_AD_HOSTNAME} via OTP"
+
+    local TESTJOIN_OK="false"
+    local TESTJOIN_ATTEMPT
+    for TESTJOIN_ATTEMPT in 1 2 3 4 5 6; do
+      if ${ADCLI} testjoin --domain="${DS_DOMAIN_NAME}" > /dev/null 2>&1; then
+        TESTJOIN_OK="true"
+        break
+      fi
+      sleep 10
+    done
+    if [[ "${TESTJOIN_OK}" == "true" ]]; then
+      _ad_signal_join_complete
+    else
+      log_warning "Join reported success but testjoin failed; leaving the OTP mint window open"
+    fi
+
+    _write_admin_sudoers "${ESCAPED_SOCA_DIRECTORY_ADMIN_GROUP_NAME}"
+    _configure_sssd_otp "${SOCA_AD_HOSTNAME}" "${DS_DOMAIN_NAME}" "${UPPER_DS_DOMAIN_NAME}"
+  }
+
+  {# join_method is absent on a self_join install, which renders join_ad.
+     The controller self-joins under both. #}
+  {% if context.get("/configuration/UserDirectory/join_method") == "odj"
+        and context.get("/job/NodeType") != "controller" %}
+  # OTP single-highway join (D1) -- retires the service-account self-join.
+  join_ad_otp
+  {% else %}
   join_ad
+  {% endif %}
 
   {% if context.get("/job/NodeType") == "controller" and context.get("/configuration/UserDirectory/provider") == "aws_ds_managed_activedirectory" %}
       # If we are a controller using AWS DS Managed AD - apply AD password policy updates

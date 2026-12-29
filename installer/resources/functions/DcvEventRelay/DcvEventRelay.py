@@ -102,6 +102,10 @@ MAX_BODY_BYTES = 16384
 MAX_NONCE_LEN = 128
 MIN_NONCE_LEN = 16
 
+# Socket budget per controller POST. http.client applies it to the connect and
+# to each read, so it bounds how long one event waits for a response.
+CONTROLLER_TIMEOUT_SEC = 6
+
 # Launch lifecycle hook on the pool ASGs (set by VdiPoolReconciler). The relay
 # completes it with CONTINUE once a member announces readiness, so the ASG only
 # counts truly-ready members as InService. A member that never announces is
@@ -116,6 +120,12 @@ KNOWN_EVENT_TYPES = {
     "bootstrap-checkpoint",
     "bootstrap-status",
 }
+
+# Progress-only event types. They never change session_state and the
+# controller documents them as safe to drop, so a lost one is logged at
+# warning and does not trip the cluster error alarm. Must stay in step with
+# SUBSTATE_EVENT_TYPES in web_interface/api/v1/dcv/session_event.py.
+SUBSTATE_EVENT_TYPES = {"bootstrap-checkpoint", "bootstrap-status"}
 
 REQUIRED_FIELDS = {
     "event_type",
@@ -433,6 +443,17 @@ def _build_canonical(raw_body: bytes, attested_instance: str) -> bytes:
     )
 
 
+def _is_substate_body(raw_body: bytes) -> bool:
+    """True when the body carries a progress-only event type.
+
+    An unparseable body returns False so an unrecognized event stays loud.
+    """
+    try:
+        return json.loads(raw_body).get("event_type") in SUBSTATE_EVENT_TYPES
+    except Exception:
+        return False
+
+
 def _post_to_controller(raw_body: bytes, attested_instance: str) -> bool:
     """
     Sign canonical-string HMAC with the AWSCURRENT relay key and POST to
@@ -465,7 +486,9 @@ def _post_to_controller(raw_body: bytes, attested_instance: str) -> bool:
     ctx.verify_mode = ssl.CERT_NONE
 
     try:
-        conn = http.client.HTTPSConnection(host, port, context=ctx, timeout=5)
+        conn = http.client.HTTPSConnection(
+            host, port, context=ctx, timeout=CONTROLLER_TIMEOUT_SEC
+        )
         conn.request(
             "POST",
             path,
@@ -488,7 +511,10 @@ def _post_to_controller(raw_body: bytes, attested_instance: str) -> bool:
         _emit_rejected(f"controller_{status}")
         return False
     except Exception as err:
-        logger.error(f"controller POST failed: {err}")
+        if _is_substate_body(raw_body):
+            logger.warning(f"controller POST failed for a progress event: {err}")
+        else:
+            logger.error(f"controller POST failed: {err}")
         _emit_rejected("controller_io")
         return False
 

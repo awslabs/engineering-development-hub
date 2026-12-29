@@ -6,8 +6,8 @@
 msgid ""
 msgstr "Project-Id-Version: PROJECT VERSION\nReport-Msgid-Bugs-To: EMAIL@ADDRESS\nPOT-Creation-Date: 2026-08-26 12:22-0500\nPO-Revision-Date: 2026-03-26 17:43-0500\nLast-Translator: FULL NAME <EMAIL@ADDRESS>\nLanguage: hi\nLanguage-Team: hi <LL@li.org>\nPlural-Forms: nplurals=2; plural=(n != 1);\nMIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\nGenerated-By: Babel 2.18.0\n"
 
-msgid " Download file is disabled. Please contact your SOCA cluster administrator"
-msgstr " डाउनलोड फ़ाइल अक्षम है। कृपया अपने SOCA क्लस्टर एडमिनिस्ट्रेटर से संपर्क करें।"
+msgid " Download file is disabled. Please contact your EDH cluster administrator"
+msgstr " डाउनलोड फ़ाइल अक्षम है। कृपया अपने EDH क्लस्टर एडमिनिस्ट्रेटर से संपर्क करें।"
 
 msgid " Virtual Desktops Shared With Me"
 msgstr " मेरे साथ साझा किए गए वर्चुअल डेस्कटॉप"
@@ -409,7 +409,7 @@ msgstr "मेहमान को मौजूद मालिक के बि�
 msgid "Allow owners to grant unsupervised access (guest may connect without the owner present). When OFF, every share is forced supervised cluster-wide, overriding the per-share toggle and Full Control."
 msgstr "मालिकों को असुरक्षित पहुंच प्रदान करने की अनुमति दें (अतिथि मौजूद मालिक के बिना कनेक्ट हो सकता है)। बंद होने पर, प्रति-शेयर टॉगल और पूर्ण नियंत्रण को ओवरराइड करते हुए, प्रत्येक शेयर को क्लस्टर-व्यापी सुपरविजन करने के लिए बाध्य किया जाता है।"
 
-msgid "Allow recycle (return sanitized desktops to the pool — admin risk acceptance)"
+msgid "Allow recycle (return sanitized desktops to the pool - admin risk acceptance)"
 msgstr "रीसायकल की अनुमति दें (पूल में सैनिटाइज्ड डेस्कटॉप लौटाएं — व्यवस्थापक जोखिम स्वीकृति)"
 
 msgid "Allowed Groups"
@@ -424,7 +424,7 @@ msgstr "अनुमत उपयोगकर्ता"
 msgid "Allowlist name"
 msgstr "सूची नाम की अनुमति दें"
 
-msgid "Already added — one card per instance type"
+msgid "Already added - one card per instance type"
 msgstr "पहले ही जोड़ा जा चुका है — एक कार्ड प्रति उदाहरण प्रकार"
 
 msgid "Alternatively, you can use WinSCP/FileZilla. Refer to the instructions available on this website and use your AWS Transfer endpoint as hostname."
@@ -466,8 +466,8 @@ msgstr "AI सहायक के साथ विश्लेषण करे�
 msgid "Any"
 msgstr "कोई भी"
 
-msgid "Any script authenticating to SOCA using this key will return"
-msgstr "इस कुंजी का उपयोग करके SOCA को प्रमाणित करने वाली कोई भी स्क्रिप्ट वापस आ जाएगी"
+msgid "Any script authenticating to EDH using this key will return"
+msgstr "इस कुंजी का उपयोग करके EDH को प्रमाणित करने वाली कोई भी स्क्रिप्ट वापस आ जाएगी"
 
 msgid "Any user (type to search)"
 msgstr "कोई भी उपयोगकर्ता (खोजने के लिए टाइप करें)"
@@ -596,7 +596,7 @@ msgstr "इनपुट फ़ाइल पथ से स्वतः भरा 
 msgid "Auto-pause after %(n)s hour of inactivity"
 msgstr "%(n)s घंटे की निष्क्रियता के बाद ऑटो-पॉज़"
 
-msgid "Auto-recycle pool on launch template change (uniform fleet — brief cold launches during refresh)"
+msgid "Auto-recycle pool on launch template change (uniform fleet - brief cold launches during refresh)"
 msgstr "लॉन्च टेम्पलेट परिवर्तन पर ऑटो-रीसायकल पूल (यूनिफ़ॉर्म फ्लीट — रिफ्रेश के दौरान संक्षिप्त कोल्ड लॉन्च)"
 
 msgid "Auto-scroll"
@@ -940,8 +940,8 @@ msgstr "यदि आप अपने क्लस्टर में Analytics 
 msgid "Container Overrides"
 msgstr "कंटेनर ओवरराइड"
 
-msgid "Content-addressable cache of rendered SOCA bootstrap templates. Hits eliminate the per-create Jinja render + S3 upload (~1.0-1.5s savings per VDI/HPC node create)."
-msgstr "रेंडर किए गए SOCA बूटस्ट्रैप टेम्प्लेट का कंटेंट-एड्रेसेबल कैश। हिट्स प्रति-निर्मित जिंजा रेंडर + S3 अपलोड (~ 1.0-1.5s बचत प्रति VDI/HPC नोड क्रिएट) को समाप्त करते हैं।"
+msgid "Content-addressable cache of rendered EDH bootstrap templates. Hits eliminate the per-create Jinja render + S3 upload (~1.0-1.5s savings per VDI/HPC node create)."
+msgstr "रेंडर किए गए EDH बूटस्ट्रैप टेम्प्लेट का कंटेंट-एड्रेसेबल कैश। हिट्स प्रति-निर्मित जिंजा रेंडर + S3 अपलोड (~ 1.0-1.5s बचत प्रति VDI/HPC नोड क्रिएट) को समाप्त करते हैं।"
 
 msgid "Context"
 msgstr "कॉन्टेक्स्ट"
@@ -1550,8 +1550,9 @@ msgstr "EDH सार्वजनिक GitHub रिपॉजिटरी"
 msgid "EDH reserved variables"
 msgstr "EDH आरक्षित चर"
 
-msgid "EDH tried to restart the session automatically, but was unable to do so. Please contact your EDH administrator for further troubleshooting."
-msgstr "EDH ने सत्र को स्वचालित रूप से पुनः आरंभ करने का प्रयास किया, लेकिन ऐसा करने में असमर्थ रहा। आगे की समस्या निवारण के लिए कृपया अपने EDH व्यवस्थापक से संपर्क करें।"
+#, python-format
+msgid "EDH tried to restart the session automatically, but was unable to do so. Click %(timeline_link)s to see the session history and the error message. Please contact your EDH administrator for further troubleshooting."
+msgstr "EDH ने सत्र को स्वचालित रूप से पुनः आरंभ करने का प्रयास किया, लेकिन ऐसा करने में असमर्थ रहा। सत्र इतिहास और त्रुटि संदेश देखने के लिए %(timeline_link)s पर क्लिक करें। आगे की समस्या निवारण के लिए कृपया अपने EDH व्यवस्थापक से संपर्क करें।"
 
 msgid "EDIT"
 msgstr "संपादित करें"
@@ -1583,8 +1584,8 @@ msgstr "फ़ाइल संपादित करें"
 msgid "Edit Project"
 msgstr "प्रोजेक्ट संपादित करें"
 
-msgid "Edit SOCA User Data Template"
-msgstr "SOCA उपयोगकर्ता डेटा टेम्पलेट संपादित करें"
+msgid "Edit EDH User Data Template"
+msgstr "EDH उपयोगकर्ता डेटा टेम्पलेट संपादित करें"
 
 msgid "Edit Software Stack"
 msgstr "सॉफ़्टवेयर स्टैक संपादित करें"
@@ -2154,9 +2155,6 @@ msgstr "मुझे यकीन है कि मैं इस उपयोग
 
 msgid "I am sure I want to unregister this Software Stack from EDH"
 msgstr "मुझे यकीन है कि मैं EDH से इस सॉफ़्टवेयर स्टैक को अपंजीकृत करना चाहता हूं"
-
-msgid "I am sure I want to unregister this Software Stack from SOCA"
-msgstr "मुझे यकीन है कि मैं SOCA से इस सॉफ़्टवेयर स्टैक को अपंजीकृत करना चाहता हूं"
 
 msgid "I confirm I want to delete this job"
 msgstr "मैं पुष्टि करता हूं कि मैं इस नौकरी को हटाना चाहता हूं"
@@ -2887,9 +2885,6 @@ msgstr "उपयोग करने के लिए EKS क्लस्टर 
 
 msgid "Name of the current EDH user requesting the target node"
 msgstr "लक्ष्य नोड का अनुरोध करने वाले मौजूदा EDH उपयोगकर्ता का नाम"
-
-msgid "Name of the current SOCA user requesting the target node"
-msgstr "लक्ष्य नोड का अनुरोध करने वाले वर्तमान SOCA उपयोगकर्ता का नाम"
 
 msgid "Name of your job"
 msgstr "आपकी नौकरी का नाम"
@@ -3855,11 +3850,11 @@ msgstr "SFTP (SSH फाइल ट्रांसफर प्रोटोकॉ
 msgid "SFTP (easiest)"
 msgstr "SFTP (सबसे आसान)"
 
-msgid "SOCA Logo"
-msgstr "SOCA लोगो"
+msgid "EDH Logo"
+msgstr "EDH लोगो"
 
-msgid "SOCA cannot access your home directory. Please ask an admin to set your folder ACLs to 750"
-msgstr "SOCA आपके होम डायरेक्टरी तक नहीं पहुंच सकता है। कृपया किसी एडमिन से अपने फ़ोल्डर ACLs को 750 पर सेट करने के लिए कहें।"
+msgid "EDH cannot access your home directory. Please ask an admin to set your folder ACLs to 750"
+msgstr "EDH आपके होम डायरेक्टरी तक नहीं पहुंच सकता है। कृपया किसी एडमिन से अपने फ़ोल्डर ACLs को 750 पर सेट करने के लिए कहें।"
 
 msgid "SSH Client Access"
 msgstr "SSH क्लाइंट एक्सेस"
@@ -3922,7 +3917,7 @@ msgstr "शेड्यूल टाइमज़ोन (रिक्त = को
 msgid "Scheduled for removal on next Save"
 msgstr "अगले सेव पर हटाने के लिए शेड्यूल किया गया"
 
-msgid "Scheduled for removal on next Save — click to undo"
+msgid "Scheduled for removal on next Save - click to undo"
 msgstr "अगले सेव पर हटाने के लिए शेड्यूल किया गया - पूर्ववत करने के लिए क्लिक करें"
 
 msgid "Scheduler"
@@ -4219,8 +4214,8 @@ msgstr "सॉफ़्टवेयर स्टैक विवरण"
 msgid "Software Stack Name"
 msgstr "सॉफ़्टवेयर स्टैक नाम"
 
-msgid "Software Stack removed from SOCA"
-msgstr "SOCA से सॉफ़्टवेयर स्टैक हटाया गया"
+msgid "Software Stack removed from EDH"
+msgstr "EDH से सॉफ़्टवेयर स्टैक हटाया गया"
 
 msgid "Sorry this feature has been disabled by your Administrator."
 msgstr "क्षमा करें, यह सुविधा आपके व्यवस्थापक द्वारा अक्षम कर दी गई है।"
@@ -4476,8 +4471,8 @@ msgstr "टारगेट"
 msgid "Target Node"
 msgstr "टारगेट नोड"
 
-msgid "Target Node Profile removed from SOCA"
-msgstr "लक्ष्य नोड प्रोफ़ाइल को SOCA से हटा दिया गया"
+msgid "Target Node Profile removed from EDH"
+msgstr "लक्ष्य नोड प्रोफ़ाइल को EDH से हटा दिया गया"
 
 msgid "Target Node Software Stack"
 msgstr "टारगेट नोड सॉफ़्टवेयर स्टैक"
@@ -4896,9 +4891,6 @@ msgstr "असीमित जीवनकाल की अनुमति"
 msgid "Unregister Software Stack from EDH"
 msgstr "EDH से सॉफ़्टवेयर स्टैक को अपंजीकृत करें"
 
-msgid "Unregister Software Stack from SOCA"
-msgstr "SOCA से सॉफ़्टवेयर स्टैक को अपंजीकृत करें"
-
 msgid "Unsaved changes"
 msgstr "सहेजे नहीं गए परिवर्तन"
 
@@ -5094,8 +5086,8 @@ msgstr "VDI पूलिंग"
 msgid "VDI Profile"
 msgstr "VDI प्रोफ़ाइल"
 
-msgid "VDI Profile removed from SOCA"
-msgstr "VDI प्रोफ़ाइल को SOCA से हटा दिया गया"
+msgid "VDI Profile removed from EDH"
+msgstr "VDI प्रोफ़ाइल को EDH से हटा दिया गया"
 
 msgid "Value"
 msgstr "वैल्यू"
@@ -5824,7 +5816,7 @@ msgstr "पहले लोड करें"
 msgid "loading"
 msgstr "लोड हो रहा है"
 
-msgid "locked to this stack's AMI — only matching-architecture instance types are selectable."
+msgid "locked to this stack's AMI - only matching-architecture instance types are selectable."
 msgstr "इस स्टैक के एएमआई पर लॉक किया गया है - केवल मैचिंग-आर्किटेक्चर इंस्टेंस प्रकार चयन करने योग्य हैं।"
 
 msgid "member"
@@ -7806,3 +7798,376 @@ msgstr "🎉 सोका हाँ 🌴"
 #~ msgstr "चल रहा है लेकिन EDG आपके सत्र को इसके माध्यम से मान्य नहीं कर सका"
 
 
+#: templates/admin/virtual_desktops/software_stacks.html:549
+msgid "(no name)"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:512
+msgid "AWS Backup hidden"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:454
+msgid "Already registered as"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:459
+msgid "Backup"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:315
+#: templates/admin/virtual_desktops/software_stacks_edit.html:189
+msgid "Boot mode"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:111
+msgid "Browse owned images"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:539
+msgid "Created (UTC)"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:387
+msgid "Enter an AMI ID or alias first."
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:538
+#: templates/admin/virtual_desktops/software_stacks_edit.html:199
+msgid "Firmware"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:457
+msgid "Golden"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:94
+msgid "Identify the image"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:119
+msgid "Include AWS Backup images"
+msgstr ""
+
+#: templates/virtual_desktops.html:139 templates/virtual_desktops.html:168
+#: templates/virtual_desktops.html:199 templates/virtual_desktops.html:235
+msgid "Launch Similar Desktop"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:488
+msgid "Loading owned images..."
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:110
+msgid "Look up"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:245
+#: templates/admin/virtual_desktops/software_stacks.html:297
+msgid "Look up an AMI in step 1 first."
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:401
+msgid "Lookup failed."
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:407
+msgid "Lookup failed: could not reach the server."
+msgstr ""
+
+#: views/admin/virtual_desktops/software_stacks.py:128
+msgid "No AMI id supplied"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:526
+msgid "No owned images. Tick Include AWS Backup images to widen the list."
+msgstr ""
+
+#: templates/virtual_desktops.html:139 templates/virtual_desktops.html:168
+#: templates/virtual_desktops.html:199 templates/virtual_desktops.html:235
+msgid "Open the launch form pre-filled with this desktop's setup"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:314
+msgid "Platform details"
+msgstr ""
+
+#: templates/common/js_i18n.html:21
+#, python-format
+msgid "Pre-filled from %(name)s. Review the options and press Launch."
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:388
+msgid "Reading the image..."
+msgstr ""
+
+#: templates/common/js_i18n.html:19
+msgid "Reading the setup of that desktop ..."
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:131
+msgid "Register the stack"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:455
+msgid "Registered"
+msgstr ""
+
+#: templates/virtual_desktops.html:569 templates/virtual_desktops.html:586
+msgid "Rename"
+msgstr ""
+
+#: templates/virtual_desktops.html:138 templates/virtual_desktops.html:167
+#: templates/virtual_desktops.html:198 templates/virtual_desktops.html:234
+msgid "Rename Desktop"
+msgstr ""
+
+#: templates/virtual_desktops.html:106
+msgid "Rename this desktop"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:483
+msgid "Restricts which instance types can run this image"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:296
+msgid "Review the values below, then register."
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:536
+msgid "Root GB"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:317
+msgid "Root snapshot"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:458
+msgid "Saved desktop"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:595
+msgid "Search images:"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:316
+#: templates/admin/virtual_desktops/software_stacks_edit.html:192
+msgid "TPM"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:501
+msgid "Unable to list images."
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:620
+msgid "Unable to reach the server."
+msgstr ""
+
+#: views/virtual_desktops.py:721
+#, python-format
+msgid "Unable to rename this virtual desktop: %(reason)s"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:568
+msgid "Use this"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:537
+msgid "Vols"
+msgstr ""
+
+#: views/virtual_desktops.py:715
+#, python-format
+msgid "Your virtual desktop has been renamed to %(name)s"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:454
+msgid "a software stack"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:479
+msgid "boots on either firmware"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:440
+msgid "days ago"
+msgstr ""
+
+#: templates/common/js_i18n.html:25
+msgid "its instance type is no longer offered for that stack"
+msgstr ""
+
+#: templates/common/js_i18n.html:26
+msgid "its instance type is not compatible with that stack's image"
+msgstr ""
+
+#: templates/common/js_i18n.html:23
+msgid "its operating system is no longer offered"
+msgstr ""
+
+#: templates/common/js_i18n.html:24
+msgid "its software stack is no longer available to you"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:514
+msgid "listed"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:442
+msgid "months ago"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:596
+msgid "name, AMI id, OS, firmware..."
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:460
+msgid "new"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:479
+#: templates/admin/virtual_desktops/software_stacks_edit.html:199
+msgid "no constraint declared"
+msgstr ""
+
+#: api/v1/dcv/instance_type_specs.py:78
+msgid "not available: incompatible with this image"
+msgstr ""
+
+#: api/v1/dcv/instance_type_specs.py:75
+#, python-format
+msgid "not available: this image needs TPM %(version)s"
+msgstr ""
+
+#: api/v1/dcv/instance_type_specs.py:73
+msgid "not available: this image needs UEFI boot"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:315
+msgid "not declared"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:316
+msgid "not required"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:510
+msgid "owned"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:602
+msgid "sorting unavailable (table library did not load)"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:438
+msgid "today"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:443
+msgid "years ago"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:439
+msgid "yesterday"
+msgstr ""
+
+#: views/admin/virtual_desktops/software_stacks.py:67
+msgid ""
+"A Windows client OS is normally licensed per user through a VDA "
+"subscription, and Microsoft's terms for that route require dedicated "
+"infrastructure. Tenancy has been set to Dedicated. Change it only if your"
+" own license agreement permits shared tenancy."
+msgstr ""
+
+#: api/v1/dcv/create_virtual_desktop.py:1112
+#, python-format
+msgid ""
+"No %(tenancy)s-tenancy capacity for %(instance_type)s in any of the "
+"%(count)s availability zones tried. Dedicated capacity is a much smaller "
+"pool than shared tenancy, so this instance type may be available on other"
+" software stacks while being refused here. Try a different instance type "
+"or size, retry later, or ask an administrator whether this software stack"
+" needs dedicated tenancy."
+msgstr ""
+
+#: api/v1/dcv/create_virtual_desktop.py:1126
+#, python-format
+msgid ""
+"No capacity for %(instance_type)s in any of the %(count)s availability "
+"zones tried. Try a different instance type or size, or retry later."
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks.html:97
+msgid ""
+"Paste an AMI ID or alias, or browse the images this account owns. EDH "
+"reads the image and fills in everything it can determine, so you only "
+"choose what is actually yours to choose."
+msgstr ""
+
+#: templates/common/js_i18n.html:22
+#, python-format
+msgid ""
+"Pre-filled from %(name)s, except: %(missing)s. Set those yourself before "
+"launching."
+msgstr ""
+
+#: templates/virtual_desktops.html:1622
+msgid ""
+"Tenancy is set by the administrator on the software stack and cannot be "
+"changed per session."
+msgstr ""
+
+#: views/admin/virtual_desktops/software_stacks.py:91
+#, python-format
+msgid ""
+"This image is NOT bring-your-own-license (PlatformDetails %(platform)s) "
+"but you selected a Windows client base OS. A license-included client "
+"image is unusual -- check you picked the right AMI."
+msgstr ""
+
+#: views/admin/virtual_desktops/software_stacks.py:79
+#, python-format
+msgid ""
+"This image is billed as bring-your-own-license (PlatformDetails "
+"%(platform)s). That is legitimate on a server OS and does not by itself "
+"require dedicated tenancy, but check it matches how you intend to license"
+" it."
+msgstr ""
+
+#: views/admin/virtual_desktops/software_stacks.py:103
+#, python-format
+msgid ""
+"This image requires BootMode=%(boot)s and TpmSupport=%(tpm)s. Instance "
+"types that cannot provide both are shown grayed out on the launch form, "
+"with the reason."
+msgstr ""
+
+#: templates/common/js_i18n.html:20
+msgid ""
+"Unable to read the setup of that desktop. Open the launch form and choose"
+" the options yourself."
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks_edit.html:195
+msgid ""
+"read from the AMI at registration. Instance types that cannot provide "
+"these are offered grayed out with the reason; bare metal types cannot "
+"provide either."
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks_edit.html:197
+msgid ""
+"read from the AMI at registration. uefi-preferred boots on either "
+"firmware, so no instance type is restricted."
+msgstr ""
+
+#: templates/common/js_i18n.html:27
+msgid ""
+"the disk size, subnet and nested virtualization were not recorded for "
+"that desktop"
+msgstr ""
+
+#: templates/admin/virtual_desktops/software_stacks_edit.html:200
+msgid ""
+"this AMI declares neither a boot mode nor a TPM requirement, so no "
+"instance type is restricted."
+msgstr ""

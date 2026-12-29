@@ -211,6 +211,17 @@ def setup(
 
     logger.debug(f"Subscribing emails to Cluster SNS: {_cluster_email}")
 
+    if not get_config_key(
+        key_name="Config.services.notification.email_subscriptions",
+        expected_type=bool,
+        required=False,
+        default=True,
+    ):
+        logger.info(
+            "Bypassing SNS email subscriptions due to Config.services.notification.email_subscriptions == False"
+        )
+        _cluster_email = []
+
     _email_addr_n: int = 0
     for _email_address in _cluster_email:
         logger.debug(f"Subscribing email to Cluster SNS: {_email_address}")

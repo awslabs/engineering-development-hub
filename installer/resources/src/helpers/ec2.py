@@ -57,6 +57,61 @@ def private_subnet_type(vpc) -> ec2.SubnetType:
     )
 
 
-def private_subnet_type_selection(vpc) -> ec2.SubnetSelection:
-    """SubnetSelection wrapping `private_subnet_type` (egress preferred)."""
-    return ec2.SubnetSelection(subnet_type=private_subnet_type(vpc))
+_SUBNET_FALLBACK_WARNED = set()
+
+
+def operator_private_subnet_ids(user_specified_variables) -> list:
+    """Private subnet ids the operator selected; empty for an EDH-created VPC."""
+    if not getattr(user_specified_variables, "vpc_id", None):
+        return []
+    _ids = []
+    for _entry in getattr(user_specified_variables, "private_subnets", None) or []:
+        _id = str(_entry).split(",")[0].strip()
+        if _id:
+            _ids.append(_id)
+    return _ids
+
+
+def private_subnet_type_selection(
+    vpc, user_specified_variables=None
+) -> ec2.SubnetSelection:
+    """SubnetSelection wrapping `private_subnet_type` (egress preferred).
+
+    Pinned to the operator's private subnets for an existing VPC.
+    `Vpc.from_lookup` returns every subnet in that VPC, so a type-only
+    selection can place a resource in a subnet the operator never chose --
+    including one too small to hold the ENI, or in an AZ that strands it
+    behind a load balancer built from the operator's list.
+    """
+    _subnet_type = private_subnet_type(vpc)
+    _ids = operator_private_subnet_ids(user_specified_variables)
+    if not _ids:
+        return ec2.SubnetSelection(subnet_type=_subnet_type)
+
+    _filters = [ec2.SubnetFilter.by_ids(_ids)]
+    try:
+        _pinned = vpc.select_subnets(
+            subnet_type=_subnet_type, subnet_filters=_filters
+        ).subnets
+    except Exception:  # noqa: BLE001 -- CDK raises when the filter matches nothing
+        _pinned = []
+
+    if not _pinned:
+        _vpc_id = (
+            getattr(user_specified_variables, "vpc_id", None)
+            or getattr(vpc, "vpc_id", None)
+            or "<unknown>"
+        )
+        _warned_key = (tuple(_ids), str(_subnet_type), _vpc_id)
+        if _warned_key not in _SUBNET_FALLBACK_WARNED:
+            _SUBNET_FALLBACK_WARNED.add(_warned_key)
+            logger.warning(
+                "None of the operator-specified private subnets %s are %s in VPC %s; "
+                "falling back to selection by subnet type.",
+                _ids,
+                _subnet_type,
+                _vpc_id,
+            )
+        return ec2.SubnetSelection(subnet_type=_subnet_type)
+
+    return ec2.SubnetSelection(subnet_type=_subnet_type, subnet_filters=_filters)

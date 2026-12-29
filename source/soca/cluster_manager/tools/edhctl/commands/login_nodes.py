@@ -8,10 +8,9 @@ from commands.common import (
     confirm,
 )
 
-from utils.datamodels.constants import SocaLinuxBaseOS
+from utils.datamodels.constants import LINUX_BASE_OS_VALUES
 from utils.jinjanizer import SocaJinja2Generator
 from utils.config import SocaConfig
-from utils.datamodels.constants import SocaLinuxBaseOS
 
 
 @click.group()
@@ -24,7 +23,7 @@ def login_nodes():
 @click.option(
     "--base-os",
     default="text",
-    type=click.Choice(SocaLinuxBaseOS),
+    type=click.Choice(LINUX_BASE_OS_VALUES),
     required=True,
     help="The base OS to use for the login nodes.",
 )

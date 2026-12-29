@@ -16,7 +16,7 @@ $SessionUser = "$env:EDH_DCV_SESSION_OWNER"
 
 $AlreadyInstalled = (Get-Service -Name "DcvSessionManagerAgentService" -ErrorAction SilentlyContinue) -ne $null
 if (-not $AlreadyInstalled) {
-    $MsiPath = "$env:TEMP\nice-dcv-session-manager-agent.msi"
+    $MsiPath = "$env:EDHBootstrapAssetsFolder\nice-dcv-session-manager-agent.msi"
     Log-Info -Message "Downloading SM Agent from $SmAgentUrl"
     # $SmAgentUrl may be a pipe-delimited "s3://mirror|https://fallback" value
     # when resources_mirroring is enabled; the shared helper parses it and
@@ -31,7 +31,7 @@ if (-not $AlreadyInstalled) {
     Log-Info -Message "SM Agent already installed, skipping download"
 }
 
-# Configure agent (DCV 2025.0 SM Agent expects TOML 0.1 schema with quoted
+# Configure agent (the SM Agent expects TOML 0.1 schema with quoted
 # strings; tags are read from per-key files in the tags subdirectory).
 $ConfDir  = "C:\Program Files\NICE\DCVSessionManagerAgent\conf"
 $ConfPath = "$ConfDir\agent.conf"

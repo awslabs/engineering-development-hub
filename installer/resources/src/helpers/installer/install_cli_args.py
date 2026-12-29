@@ -7,6 +7,8 @@ import os
 
 from helpers.installer.install_model import (
     BASE_OS_PREVIEW,
+    DCV_CERT_REUSE_WEBUI,
+    DcvCertProvider,
     FilesystemProvider,
     installable_base_os_values,
 )
@@ -46,9 +48,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_const",
         const=True,
         default=False,
-        help=_(
-            "Enable IPv6 for client-ipv6 probe (required for all IPv6) (default: False)"
-        ),
+        help=_("Enable IPv6 (dual-stack) (default: False)"),
     )
 
     parser.add_argument(
@@ -307,7 +307,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         choices=[e.value for e in FilesystemProvider],
         help=_(
-            "Filesystem provider for /apps (efs, fsx_lustre, fsx_ontap, fsx_openzfs)"
+            "Filesystem provider for /apps (efs, fsx_lustre, fsx_ontap, fsx_openzfs). "
+            "Creates a NEW filesystem of that type and skips both /apps filesystem "
+            "prompts. To re-use an existing one instead, pass --fs-apps."
         ),
     )
 
@@ -322,7 +324,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         choices=[e.value for e in FilesystemProvider],
         help=_(
-            "Filesystem provider for /data (efs, fsx_lustre, fsx_ontap, fsx_openzfs)"
+            "Filesystem provider for /data (efs, fsx_lustre, fsx_ontap, fsx_openzfs). "
+            "Creates a NEW filesystem of that type and skips both /data filesystem "
+            "prompts. To re-use an existing one instead, pass --fs-data."
         ),
     )
 
@@ -335,7 +339,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--os-domain",
         type=str,
-        help=_("Existing OpenSearch domain endpoint URL"),
+        help=_(
+            "Existing OpenSearch domain endpoint URL, or 'create' for a new domain. "
+            "Omit to use the interactive prompt."
+        ),
     )
     parser.add_argument(
         "--tls-certificate",
@@ -344,6 +351,45 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "TLS certificate for the cluster ALB. Pass 'auto' to reuse the EDH default ACM cert "
             "(creating a self-signed one if absent -- not for production), or an ACM certificate ARN. "
             "Omit to use the interactive prompt."
+        ),
+    )
+
+    # DCV gateway certificate. Separate from --tls-certificate because the two have
+    # different requirements: the ALB consumes an ARN and never sees a private key,
+    # while the gateway needs the key on the host and therefore an EXPORTABLE cert.
+    # Passing any of these skips the interactive DCV certificate prompt.
+    parser.add_argument(
+        "--dcv-cert-provider",
+        type=str,
+        choices=[e.value for e in DcvCertProvider],
+        help=_(
+            "Where the DCV streaming gateway's certificate comes from: self_signed "
+            "(default, browsers warn), acm (an exportable ACM certificate), acm_acme "
+            "(issued by ACM's ACME endpoint, the private key stays on the gateway), "
+            "byo (install it later with edhctl cert set), or letsencrypt (the "
+            "controller renews it automatically). Anything other than self_signed "
+            "also requires --dcv-stream-hostname."
+        ),
+    )
+
+    parser.add_argument(
+        "--dcv-stream-hostname",
+        type=str,
+        help=_(
+            "Hostname browsers use to reach DCV streaming, e.g. "
+            "dcv.mycluster.example.com. Point it at the DCV frontend NLB after the "
+            "install. The served certificate's SAN must cover this name."
+        ),
+    )
+
+    parser.add_argument(
+        "--dcv-acm-certificate-arn",
+        type=str,
+        help=_(
+            "Exportable ACM certificate ARN for the DCV gateway (implies "
+            f"--dcv-cert-provider acm). Pass '{DCV_CERT_REUSE_WEBUI}' to reuse the "
+            "cluster ALB certificate, which works only if that certificate is "
+            "exportable and its SAN covers --dcv-stream-hostname."
         ),
     )
 
@@ -361,5 +407,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help=_("Skip Customer Managed KMS Key policy validation checks"),
+    )
+
+    parser.add_argument(
+        "--skip-ami-checks",
+        action="store_true",
+        default=False,
+        help=_(
+            "Skip the AMI launch checks that verify each configured instance type can launch the AMI and that the root volume clears the AMI snapshot size"
+        ),
     )
     return parser

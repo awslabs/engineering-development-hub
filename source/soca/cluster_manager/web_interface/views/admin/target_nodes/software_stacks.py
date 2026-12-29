@@ -37,7 +37,7 @@ def get_region():
 @login_required
 @admin_only
 def index():
-    logger.info(f"List all Target Nodes images registered to SOCA")
+    logger.info(f"List all Target Nodes images registered to EDH")
     _list_software_stacks = SocaHttpClient(
         endpoint="/api/target_nodes/software_stacks",
         headers={"X-EDH-USER": session["user"], "X-EDH-TOKEN": session["api_key"]},
@@ -63,7 +63,7 @@ def index():
         )
     else:
         flash(_(
-            f"Unable to list SOCA Software Stacks because of {_list_software_stacks.get('message')}"),
+            f"Unable to list EDH Software Stacks because of {_list_software_stacks.get('message')}"),
             "error",
         )
         return render_template(
@@ -98,7 +98,7 @@ def software_stack_create():
 
     if _create_target_node_software_stack.get("success") is True:
         flash(_(
-            f"Your software stack {_create_target_node_software_stack.get('message')} has been registered successfully. Add it to at least one of your SOCA project before being able to use it."),
+            f"Your software stack {_create_target_node_software_stack.get('message')} has been registered successfully. Add it to at least one of your EDH project before being able to use it."),
             "success",
         )
     else:
@@ -186,7 +186,7 @@ def software_stack_edit():
         )
     else:
         flash(_(
-            f"Unable to list SOCA Software Stacks because of {_get_software_stack_info.get('message')}"),
+            f"Unable to list EDH Software Stacks because of {_get_software_stack_info.get('message')}"),
             "error",
         )
         return redirect("/admin/target_nodes/software_stacks")

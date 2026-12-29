@@ -2,19 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
+import atexit
 import socket
 import os
 import pathlib
-import re
 import shlex
 import stat
 import sys
+import time
 import yaml
-from yaml.nodes import MappingNode
-from yaml.loader import SafeLoader
 import logging
 
-from typing import Union, Any, Dict, List
+from typing import Union, Dict
 
 from utils.error import SocaError
 from utils.logger import SocaLogger
@@ -25,17 +24,42 @@ from utils.subprocess_client import SocaSubprocessClient
 
 from utils.aws.ec2_helper import validate_instance_ri_coverage
 
-from utils.datamodels.hpc.queue import SocaHpcQueue
+from utils.datamodels.hpc.queue import (
+    SocaHpcQueue,
+    capacity_stack_name,
+    shared_capacity_key,
+)
+from utils.datamodels.hpc.fair_share import SocaHpcFairShare
 from utils.datamodels.hpc.shared.job_resources import (
     SocaHpcJobState,
     SocaHpcJobProvisioningState,
 )
 from utils.datamodels.hpc.shared.job import SocaHpcJob
-from utils.datamodels.hpc.scheduler import get_schedulers
+from utils.datamodels.hpc.scheduler import get_schedulers, SocaHpcSchedulerProvider
 
 from utils.hpc.job_fetcher import SocaHpcJobFetcher
 from utils.hpc.job_controller import SocaHpcJobController
 from utils.hpc.license_check import SocaLicenseQuery
+from utils.hpc.license_metrics import flush_denials, queue_denial
+from utils.hpc.license_registry import resolve_license_daemons
+from utils.hpc import fair_share
+from utils.hpc.pool_capacity import ledger_for_scheduler, PoolCapacityLedger
+
+# Providers whose capacity can be packed. The pin travels in a PBS `select`
+# string and is rewritten with pbs_update_resource, and provision_capacity
+# applies the shared key only in its PBS branch -- on LSF or Slurm the node
+# would register under the shape key while the job stayed pinned to its own
+# id, so the scheduler could never place it and packing would break without
+# saying so.
+#
+# LSF declares compute_node as Numeric and Slurm uses a Features string, so
+# extending this needs a per-provider pin, not just a wider set here.
+_PROVIDERS_THAT_PACK = frozenset(
+    {
+        SocaHpcSchedulerProvider.OPENPBS,
+        SocaHpcSchedulerProvider.PBSPRO,
+    }
+)
 
 
 def get_logger(log_file_rotation: str, logger_name: str = "soca_logger"):
@@ -71,56 +95,6 @@ def get_lock(process_name: str) -> Union[bool, str]:
         )
     except Exception as err:
         sys.exit(f"Unknown error trying to get socket: {err}")
-
-
-class LicenseMappingSafeLoader(SafeLoader):
-    def __init__(self, stream):
-        super().__init__(stream)
-        self._key_path: List[str] = []
-
-
-def no_duplicates_and_validate_daemons(
-    loader: LicenseMappingSafeLoader,
-    node: MappingNode,
-    deep: bool = False,
-) -> Dict[Any, Any]:
-    mapping: Dict[Any, Any] = {}
-
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-
-        if key in mapping:
-            raise yaml.constructor.ConstructorError(
-                "while constructing a mapping",
-                node.start_mark,
-                f"found duplicate key ({key})",
-                key_node.start_mark,
-            )
-
-        # 🔍 Validate keys under `daemons`
-        if loader._key_path == ["daemons"]:
-            if not isinstance(key, str) or not re.compile(r"^.+_lic_.+$").match(key):
-                raise yaml.constructor.ConstructorError(
-                    "while constructing 'daemons'",
-                    node.start_mark,
-                    f"invalid daemon key '{key}' "
-                    "(must match '<something>_lic_<something>')",
-                    key_node.start_mark,
-                )
-
-        loader._key_path.append(key)
-        value = loader.construct_object(value_node, deep=deep)
-        loader._key_path.pop()
-
-        mapping[key] = value
-
-    return mapping
-
-
-LicenseMappingSafeLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
-    no_duplicates_and_validate_daemons,
-)
 
 
 def load_queue_configuration(queue_config_file: str, queue_type: str) -> SocaHpcQueue:
@@ -161,14 +135,85 @@ def load_queue_configuration(queue_config_file: str, queue_type: str) -> SocaHpc
     sys.exit(f"Unable to find queues information for queue type {queue_type}")
 
 
-def load_license_mapping(license_mapping_file: str) -> dict:
+def apply_fair_share(jobs: list, settings: SocaHpcFairShare, queue: str) -> list:
+    """
+    Reorder a queue's jobs by user fair share (queue_mode: "fairshare").
+
+    Never blocks dispatching: if anything goes wrong the jobs are returned in scheduler
+    (FIFO) order and the error is logged.
+    """
     try:
-        with open(license_mapping_file, "r") as f:
-            return yaml.load(f, Loader=LicenseMappingSafeLoader)
-    except Exception as err:
-        sys.exit(
-            f"Unable to read license file ({license_mapping_file}) with error: {err}"
+        _vcpus_by_instance_type = {}
+        if settings.capacity_malus.enabled:
+            from utils.aws.ec2_helper import _vcpus_by_instance_type as _lookup_vcpus
+
+            _types = {
+                _type
+                for _job in jobs
+                if fair_share.holds_capacity(job=_job) or fair_share.is_pending(job=_job)
+                for _type in (_job.instance_types or [])
+                if _type
+            }
+            if _types:
+                _lookup = _lookup_vcpus(instance_types=_types)
+                if _lookup.get("success"):
+                    _vcpus_by_instance_type = _lookup.get("message")
+                else:
+                    # Falls back to each job's node_vcpus, or the per_node malus only.
+                    logger.warning(
+                        "Fair share: unable to look up vCPUs for %s, capacity malus uses node_vcpus/per_node only: %s",
+                        sorted(_types),
+                        _lookup.get("message"),
+                    )
+
+        _order = fair_share.order_jobs(
+            jobs=jobs,
+            settings=settings,
+            now=int(time.time()),
+            vcpus_by_instance_type=_vcpus_by_instance_type,
         )
+        if _order.get("success") is False:
+            logger.error(
+                "Fair share ordering failed for %s, falling back to FIFO order: %s",
+                queue,
+                _order.get("message"),
+            )
+            return jobs
+        _ordered = _order.get("message").get("jobs")
+        _scores = _order.get("message").get("scores")
+        if _scores:
+            logger.info(
+                "Fair share scores for %s (highest first): %s",
+                queue,
+                ", ".join(
+                    f"{_user or '<unknown>'}={_score:.1f}"
+                    for _user, _score in sorted(_scores.items(), key=lambda kv: (-kv[1], kv[0]))
+                ),
+            )
+        _pending_order = [_job.job_id for _job in _ordered if fair_share.is_pending(job=_job)]
+        if _pending_order:
+            logger.info("Fair share dispatch order for %s: %s", queue, _pending_order)
+        return _ordered
+    except Exception as err:
+        logger.error(
+            "Fair share ordering failed for %s, falling back to FIFO order: %s", queue, err
+        )
+        return jobs
+
+
+def load_license_mapping(license_mapping_file: str) -> dict:
+    # Resolution and validation live in utils.hpc.license_registry so the web
+    # tier's metrics sweep reads the same configuration under the same rules.
+    # The dispatcher keeps its own failure behaviour: a cron process that
+    # cannot read the license configuration must not proceed to dispatch jobs
+    # as though no license were required.
+    _resolved = resolve_license_daemons(mapping_file=license_mapping_file)
+    if _resolved.get("success") is False:
+        sys.exit(
+            f"Unable to read license file ({license_mapping_file}) with error: "
+            f"{_resolved.get('message')}"
+        )
+    return _resolved.get("message")
 
 
 def query_license_script(
@@ -266,10 +311,10 @@ def verify_job_licenses_requirements(
                 # SUBJOB, like nodes and cpus, so the raw count is what one subjob
                 # takes. concurrent_subjobs is 1 for an ordinary job.
                 _license_count = SocaCastEngine(data=_license.count).cast_as(int)
-                if _license_count.success is False:
+                if _license_count.success is False or _license_count.get("message") <= 0:
                     logger.error(
-                        f"Unable to read the license count {_license.count!r} for "
-                        f"{_license.name} on {job_info.job_id}"
+                        f"License count {_license.count!r} for {_license.name} on "
+                        f"{job_info.job_id} is not a positive integer"
                     )
                     _license_error = True
                     break
@@ -394,6 +439,23 @@ def verify_job_licenses_requirements(
                         logger.error(
                             f"Requested {_requested_license_count}*{_requested_license_name} but only {_license_available} are available"
                         )
+                        # This is the one place EDH knows a job is waiting for a
+                        # license rather than for capacity. Until now that
+                        # verdict existed only in the line above, so nothing
+                        # outside this log file could tell the two apart.
+                        _denial_queued = queue_denial(
+                            resource_name=_requested_license_name,
+                            requested=_requested_license_count,
+                            available=_license_available,
+                        )
+                        if _denial_queued.get("success") is False:
+                            # Observability only: a cycle must not stall because
+                            # CloudWatch did, so this is logged and not acted on.
+                            logger.warning(
+                                "Unable to record the license denial for %s: %s",
+                                _requested_license_name,
+                                _denial_queued.get("message"),
+                            )
                         _license_error = True
                         break
                 else:
@@ -424,7 +486,68 @@ def verify_job_licenses_requirements(
         )
 
 
+def licenses_reserved_by_provisioned_jobs(
+    jobs: list, max_running_subjobs: int = None
+) -> Dict[str, int]:
+    """
+    Licenses already promised to jobs whose capacity exists but which have not
+    started yet, keyed by license name.
+
+    The license server (or script) only reports a token as used once the
+    application checks it out, which happens after the nodes have booted and the
+    job has started. A job admitted in an earlier dispatcher cycle sits in
+    COMPUTE_PROVISIONING_IN_PROGRESS / COMPLETE for minutes while its tokens still
+    look free, and the reservation dict starts empty every cycle. Without this
+    seed, every cycle admits another job against the same free tokens.
+
+    RUNNING jobs are left out: once started, their checkout is what the license
+    server already subtracts, so counting them here would count them twice.
+    """
+    _reserved: Dict[str, int] = {}
+    for _job in jobs:
+        
+        if _job.job_state != SocaHpcJobState.QUEUED:
+            # Ingore if the job is not currently queued
+            continue
+        
+        if _job.job_provisioning_state not in (
+            SocaHpcJobProvisioningState.COMPUTE_PROVISIONING_IN_PROGRESS,
+            SocaHpcJobProvisioningState.COMPUTE_PROVISIONING_COMPLETE,
+        ):
+            # ignore if hte job is not currently in provisioning state
+            # if the provisioning is complete, it means the job is waiting for the nodes to be ready (since the job is still queued) and the license server will not see the license as used yet
+            continue
+        
+        if not _job.licenses:
+            # no license requested
+            continue
+        
+        # Same concurrency figure the admission check used for this job.
+        _concurrency = (
+            _job.array_concurrency(max_running_subjobs=max_running_subjobs).get(
+                "message"
+            )
+            or 1
+        )
+        for _license in _job.licenses:
+            _count = SocaCastEngine(data=_license.count).cast_as(int)
+            if _count.success is False or _count.get("message") <= 0:
+                logger.warning(
+                    f"License count {_license.count!r} for {_license.name} on "
+                    f"provisioned job {_job.job_id} is not a positive integer, not reserving it"
+                )
+                continue
+            _reserved[_license.name] = _reserved.get(_license.name, 0) + (
+                _count.get("message") * _concurrency
+            )
+    return _reserved
+
+
 if __name__ == "__main__":
+    # Denials are queued per job and published once when the cycle exits, so a
+    # license-starved cluster does not make one PutMetricData call per denied
+    # job per cycle.
+    atexit.register(flush_denials)
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "-c", "--config", nargs="?", required=True, help="Path to a configuration file"
@@ -459,6 +582,15 @@ if __name__ == "__main__":
         queue_config_file=queue_config_file, queue_type=queue_type
     )
 
+    # Fair share settings (validated by load_queue_configuration, defaults when unset)
+    _fair_share_settings = None
+    if _queues_configuration.queue_mode == "fairshare":
+        # Already validated (and converted to SocaHpcFairShare) by load_queue_configuration
+        _fair_share_settings = SocaHpcFairShare.from_config(
+            config=_queues_configuration.fair_share
+        ).get("message")
+        logger_dispatcher.info(f"Fair share enabled for {queue_type}: {_fair_share_settings}")
+
     # Retrieve License mapping
     _license_mapping = load_license_mapping(
         license_mapping_file=f"/opt/edh/{_cluster_id}/cluster_manager/orchestrator/settings/licenses_mapping.yml"
@@ -466,19 +598,19 @@ if __name__ == "__main__":
 
     # Track Future EC2 quota usage across multiple jobs.
     # Example: If we plan to launch 2 c6i.24xlarge instances, the first one (96 vCPUs) may not be running yet,
-    # but we still need to count its vCPUs when scheduling the second job. This ensures we don’t exceed
+    # but we still need to count its vCPUs when scheduling the second job. This ensures we don't exceed
     # account quotas by ignoring pending (yet-to-be-provisioned) capacity.
     _override_vcpus_quotas_for_pending_instances = {}
 
     # Track FUTURE EC2 RI usage across multiple jobs.
     # Example: If we plan to launch 2 c6i.24xlarge instances the first one may not be running yet,
-    # but we still need to count its capacity (2 nodes) when scheduling the second job. This ensures we don’t exceed
+    # but we still need to count its capacity (2 nodes) when scheduling the second job. This ensures we don't exceed
     # account RI by ignoring pending (yet-to-be-provisioned) capacity.
     _override_pending_instances_count = 0
 
     # Track Future License Usage across multiple jobs.
     # Example: If we plan to launch 2 jobs that will need mylic1=5, the first one may not be running yet,
-    # but we still need to count the 5 licenses to be used when scheduling the second job. This ensures we don’t exceed
+    # but we still need to count the 5 licenses to be used when scheduling the second job. This ensures we don't exceed
     # licenses count by ignoring pending (yet-to-be-provisioned) capacity.
     _override_license_count_for_pending_jobs = {}
 
@@ -507,6 +639,33 @@ if __name__ == "__main__":
 
         logger_dispatcher.info(f"Fetching jobs for {_scheduler.identifier}")
 
+        # One reading per scheduler, before the queue loop: a pool can be fed
+        # by more than one queue, and debiting it as jobs are placed is what
+        # stops the same free slot being offered to several of them.
+        #
+        # A failed read carries on from an EMPTY ledger rather than skipping
+        # the scheduler: an empty ledger reports no free slots, so every job
+        # provisions its own instance, which is what the dispatcher did before
+        # pools existed. Skipping instead would hold every job on the
+        # scheduler behind a capacity reading that could not be made.
+        _capacity_response = ledger_for_scheduler(
+            scheduler_info=_scheduler,
+            subjob_caps={
+                _queue_name: _queues_configuration.max_running_subjobs
+                for _queue_name in (_queues_configuration.queues or [])
+            },
+        )
+        if _capacity_response.get("success") is not True:
+            logger_dispatcher.warning(
+                "Pool capacity unavailable for %s (%s), provisioning every job "
+                "its own capacity this cycle",
+                _scheduler.identifier,
+                _capacity_response.get("message"),
+            )
+            _pool_capacity = PoolCapacityLedger(scheduler_nodes=[])
+        else:
+            _pool_capacity = _capacity_response.get("message")
+
         # Process all queues
         for queue in _queues_configuration.queues:
 
@@ -514,8 +673,29 @@ if __name__ == "__main__":
                 log_file_rotation=f"/opt/edh/{_cluster_id}/cluster_manager/orchestrator/logs/{_scheduler.identifier}/queues/{queue}.log"
             )
             logger.info(f"Retrieving jobs for {queue=}")
-            logger.debug(f"Scheduler Configuration: {_scheduler}")
-            logger.debug(f"Queues Configuration: {_queues_configuration}")
+            # Lazy %s: both render a whole model, and this runs once per queue
+            # per cycle, so an f-string would build both strings every minute
+            # whether or not DEBUG is on.
+            logger.debug("Scheduler Configuration: %s", _scheduler)
+            logger.debug("Queues Configuration: %s", _queues_configuration)
+
+            # Said once per queue rather than per job, and at WARNING because
+            # the queue is configured for something it will not get: an
+            # operator who set scaling_mode to multiple_jobs on a non-PBS
+            # scheduler would otherwise see single_job behaviour with nothing
+            # anywhere explaining why.
+            if (
+                _queues_configuration.packs_jobs()
+                and _scheduler.provider not in _PROVIDERS_THAT_PACK
+            ):
+                logger.warning(
+                    "Queue %s is set to multiple_jobs but %s does not support "
+                    "packing, so each job gets its own instance. Packing needs "
+                    "a per-provider capacity pin; only OpenPBS and PBSPro have "
+                    "one.",
+                    queue,
+                    _scheduler.provider.value,
+                )
 
             if (
                 get_jobs_response := SocaHpcJobFetcher(
@@ -534,6 +714,25 @@ if __name__ == "__main__":
                     f"Unable to retrieve jobs for {queue=} due to {str(get_jobs_response.get('message', '')).replace('\n', ' ').replace('\r', ' ')}"
                 )
                 continue
+
+            # Licenses held by jobs admitted in previous cycles whose nodes are
+            # still booting: the license server does not see them as used yet.
+            # Done before the queue limit checks so a queue that is skipped below
+            # still counts against queues processed later in this cycle.
+            _provisioned_reservations = licenses_reserved_by_provisioned_jobs(
+                jobs=get_jobs,
+                max_running_subjobs=_queues_configuration.max_running_subjobs,
+            )
+            for _lic_name, _lic_count in _provisioned_reservations.items():
+                _override_license_count_for_pending_jobs[_lic_name] = (
+                    _override_license_count_for_pending_jobs.get(_lic_name, 0)
+                    + _lic_count
+                )
+            if _provisioned_reservations:
+                logger.info(
+                    f"Reserved licenses for provisioned-but-not-started jobs in {queue=}: {_provisioned_reservations}, "
+                    f"cycle reservations now {_override_license_count_for_pending_jobs}"
+                )
 
             # Checking if we don't already have hit the queue limit in term of running jobs
             _current_running_jobs = sum(
@@ -582,6 +781,13 @@ if __name__ == "__main__":
                 )
                 continue
 
+            # queue_mode: "fairshare" decides which user's pending job is dispatched next.
+            # "fifo" keeps the scheduler order.
+            if _fair_share_settings is not None:
+                get_jobs = apply_fair_share(
+                    jobs=get_jobs, settings=_fair_share_settings, queue=queue
+                )
+
             # Process all queued jobs in this queue
             for job in get_jobs:
                 logger = get_logger(
@@ -594,6 +800,34 @@ if __name__ == "__main__":
                 ):
                     logger.warning(
                         f"{job.job_id=} has reached max retry attempts ({job.job_failed_provisioning_retry_count}), skipping it"
+                    )
+
+                    # Park it so the state says so. Idempotent: a job already
+                    # operator-held is left alone rather than re-held on every
+                    # cycle for as long as it sits in the queue.
+                    #
+                    # The job's own errors go in the comment. They are the only
+                    # record of WHY it stopped, and the error_message resource
+                    # that holds them is not a field anyone reads without being
+                    # told to look. Attempts are counted for a failed validate()
+                    # too, so the wording covers a configuration that can never
+                    # provision as well as provisioning that kept failing.
+                    _park_reason = (
+                        f"gave up after {job.job_failed_provisioning_retry_count} attempts. "
+                        f"An administrator must clear retry_attempt and release the hold to requeue."
+                    )
+                    if job.error_message:
+                        # error_message is stored sanitized -- spaces replaced by
+                        # underscores to survive as a PBS resource value -- so it
+                        # is turned back into a sentence here. Bounded because the
+                        # comment is a scheduler attribute, not a log line.
+                        _errors_as_text = "; ".join(job.error_message).replace("_", " ")
+                        _park_reason = (
+                            f"{_park_reason} Last error: {_errors_as_text[:512]}"
+                        )
+
+                    SocaHpcJobController(job=job).park_job_after_max_retry(
+                        reason=_park_reason
                     )
 
                 else:
@@ -622,10 +856,17 @@ if __name__ == "__main__":
                             == SocaHpcJobProvisioningState.PENDING
                         ):
 
-                            logger.info(
-                                f"{job.job_id=} is currently queued and no CloudFormation Stack is set, trying to provision compute for this job"
-                            )
-
+                            # License admission runs BEFORE the packing
+                            # decision, not after it. A job that packs onto
+                            # existing shared capacity returns from the block
+                            # below without reaching the provisioning path, so
+                            # a licensed job would otherwise be repinned and
+                            # dispatched with no license check at all -- and
+                            # would not debit
+                            # _override_license_count_for_pending_jobs either,
+                            # so every later job in the same cycle would
+                            # under-count the licenses it holds. Packing must
+                            # not be a way around admission control.
                             logger.info(
                                 f"Checking if {job.job_id=} has license requirements {job.licenses=}"
                             )
@@ -648,13 +889,251 @@ if __name__ == "__main__":
                                     f"License ask for job {job.job_id=} has been rejected"
                                 )
                                 continue
-                            else:
+                            logger.info(
+                                f"License ask for job {job.job_id=} has been validated successfully"
+                            )
+                            _override_license_count_for_pending_jobs = (
+                                _check_license.get("message")
+                            )
+
+                            # Opportunistic packing on a multiple_jobs queue.
+                            # Jobs of one shape share a compute_node key, so a
+                            # job that fits capacity already carrying that key
+                            # needs no new instance -- the scheduler places it.
+                            #
+                            # An ARRAY asks per SUBJOB. Its parent reports
+                            # nodes and cpus for one subjob, so the pool is
+                            # asked for one chunk per subjob that could start
+                            # now, and whatever the pool cannot hold is what
+                            # the provisioning branch below is sized for.
+                            _shared_key = None
+                            _array_subjobs_to_buy = 0
+                            if (
+                                _queues_configuration.packs_jobs()
+                                and _scheduler.provider in _PROVIDERS_THAT_PACK
+                            ):
+                                # ht_support cannot be read off the job model:
+                                # SocaHpcJobResourceModel defaults it to False
+                                # rather than None, so apply_default_queue_values
+                                # never copies the queue's value onto the job and
+                                # every job would hash as False. The scheduler's
+                                # own record distinguishes "user asked for this"
+                                # from "user said nothing"; the queue answers the
+                                # second case. The other three inputs default to
+                                # None and do inherit, so they need none of this.
+                                _requested_ht = (
+                                    getattr(job, "pbs_resource_list", None) or {}
+                                ).get("ht_support")
+                                _effective_ht = (
+                                    _requested_ht
+                                    if _requested_ht is not None
+                                    else _queues_configuration.ht_support
+                                )
+                                _key_response = shared_capacity_key(
+                                    job_queue=queue,
+                                    instance_ami=job.instance_ami,
+                                    instance_types=job.instance_types,
+                                    ht_support=_effective_ht,
+                                    spot_price=job.spot_price,
+                                )
+                                if _key_response.get("success") is not True:
+                                    # Provision this job its own capacity
+                                    # rather than pin it to a key that could
+                                    # not be built. Falling through with a
+                                    # None key would pin on the string
+                                    # "None", which every shape would share.
+                                    logger.error(
+                                        "Unable to build a shape key for %s "
+                                        "(%s), provisioning it on its own",
+                                        job.job_id,
+                                        _key_response.get("message"),
+                                    )
+                                    _shared_key = None
+                                else:
+                                    _shared_key = _key_response.get("message")
+                                # A summary at INFO and the pool itself at
+                                # DEBUG: this runs once per pending job, and
+                                # as_dict() builds a structure, so dumping
+                                # every pool's free slots on every job of a
+                                # burst costs real work for a line nobody
+                                # reads at INFO.
                                 logger.info(
-                                    f"License ask for job {job.job_id=} has been validated successfully"
+                                    "%s shape key %s (ht_support %s, requested "
+                                    "%s), asking for %s slot(s) on %s node(s), "
+                                    "%s free there",
+                                    job.job_id,
+                                    _shared_key,
+                                    _effective_ht,
+                                    _requested_ht,
+                                    job.cpus,
+                                    job.nodes,
+                                    _pool_capacity.free_slots(pool=_shared_key),
                                 )
-                                _override_license_count_for_pending_jobs = (
-                                    _check_license.get("message")
-                                )
+                                if logger.isEnabledFor(logging.DEBUG):
+                                    logger.debug(
+                                        "Free slots per pool: %s",
+                                        _pool_capacity.as_dict(),
+                                    )
+                                if _pool_capacity.already_covered(
+                                    pool=_shared_key, job=job
+                                ):
+                                    # Pinned in an earlier cycle, so its slots
+                                    # are already subtracted from the pool.
+                                    # Taking again would charge the pool twice
+                                    # for one job and the job would provision
+                                    # on the next cycle, which is how a cold
+                                    # burst still bought one instance each.
+                                    logger.info(
+                                        f"{job.job_id=} is already pointed at "
+                                        f"{_shared_key} and its slots are "
+                                        f"reserved, waiting for the scheduler "
+                                        f"to place it"
+                                    )
+                                    continue
+                                if job.is_array and _shared_key:
+                                    # Already pinned, with subjobs the pool
+                                    # cannot hold: the claims pass counted
+                                    # them, so order capacity for exactly
+                                    # those and leave the pin alone.
+                                    _array_subjobs_to_buy = (
+                                        _pool_capacity.pending_shortfall(
+                                            job=job, pool=_shared_key
+                                        ).get("message")
+                                    )
+                                    if _array_subjobs_to_buy < 1:
+                                        # Not pinned here yet. Ask the pool for
+                                        # one chunk per subjob that could start
+                                        # now; the rest are provisioned below.
+                                        _pending = job.array_pending_concurrency(
+                                            max_running_subjobs=_queues_configuration.max_running_subjobs
+                                        ).get("message")
+                                        _covered = _pool_capacity.take_chunks(
+                                            pool=_shared_key,
+                                            slots=job.cpus,
+                                            count=_pending,
+                                        ).get("message")
+                                        _array_subjobs_to_buy = (
+                                            _pending or 0
+                                        ) - _covered
+                                        _array_select = (
+                                            job.pbs_select_for_capacity(
+                                                capacity_key=_shared_key
+                                            )
+                                        )
+                                        if (
+                                            _array_select.get("success")
+                                            is not True
+                                        ):
+                                            logger.error(
+                                                f"Unable to build a select for "
+                                                f"{job.job_id=} due to "
+                                                f"{_array_select.get('message')}"
+                                                f", retrying next cycle"
+                                            )
+                                            continue
+                                        _repin_array = SocaHpcJobController(
+                                            job=job
+                                        ).pbs_update_resource(
+                                            resource_name="select",
+                                            resource_value=_array_select.get(
+                                                "message"
+                                            ),
+                                        )
+                                        if _repin_array.get("success") is False:
+                                            logger.error(
+                                                f"Unable to point {job.job_id=} at "
+                                                f"{_shared_key} due to "
+                                                f"{_repin_array.get('message')}, "
+                                                f"retrying next cycle"
+                                            )
+                                            continue
+                                        if _array_subjobs_to_buy < 1:
+                                            logger.info(
+                                                f"{job.job_id=} fits existing shared "
+                                                f"capacity {_shared_key} for all "
+                                                f"{_pending} waiting subjob(s), "
+                                                f"pointed at it and provisioning "
+                                                f"nothing"
+                                            )
+                                            continue
+                                    logger.info(
+                                        f"{job.job_id=} needs capacity for "
+                                        f"{_array_subjobs_to_buy} subjob(s) that "
+                                        f"{_shared_key} cannot hold"
+                                    )
+                                elif _pool_capacity.take(
+                                    pool=_shared_key,
+                                    slots=job.cpus,
+                                    nodes=job.nodes,
+                                ):
+                                    # The pin has to be rewritten even though
+                                    # nothing is provisioned. Every queue carries
+                                    # default_chunk.compute_node=tbd and no node
+                                    # advertises "tbd", so a job left holding it is
+                                    # reported by the scheduler as "Can Never Run"
+                                    # instead of being placed on capacity it fits.
+                                    #
+                                    # A failure past this point leaves the
+                                    # pool debited for the rest of the cycle.
+                                    # That is the safe direction: the pool
+                                    # reads smaller than it is, so another job
+                                    # provisions its own capacity rather than
+                                    # being promised a slot this one still
+                                    # holds.
+                                    _select_for_capacity = (
+                                        job.pbs_select_for_capacity(
+                                            capacity_key=_shared_key
+                                        )
+                                    )
+                                    if (
+                                        _select_for_capacity.get("success")
+                                        is not True
+                                    ):
+                                        logger.error(
+                                            f"Unable to build a select for "
+                                            f"{job.job_id=} due to "
+                                            f"{_select_for_capacity.get('message')}"
+                                            f", retrying next cycle"
+                                        )
+                                        continue
+                                    _repin = SocaHpcJobController(
+                                        job=job
+                                    ).pbs_update_resource(
+                                        resource_name="select",
+                                        resource_value=_select_for_capacity.get(
+                                            "message"
+                                        ),
+                                    )
+                                    if _repin.get("success") is False:
+                                        logger.error(
+                                            f"Unable to point {job.job_id=} at "
+                                            f"{_shared_key} due to "
+                                            f"{_repin.get('message')}, retrying next "
+                                            f"cycle"
+                                        )
+                                        continue
+                                    logger.info(
+                                        f"{job.job_id=} fits existing shared capacity "
+                                        f"{_shared_key}, pointed at it and "
+                                        f"provisioning nothing"
+                                    )
+                                    continue
+                                if _pool_capacity.should_wait(pool=_shared_key):
+                                    # Deliberately neither packed nor
+                                    # provisioned. The first instance of this
+                                    # shape is on order and its slot count is
+                                    # not known yet, so ordering another one
+                                    # now is how a burst against a cold queue
+                                    # ends up with one instance per job. The
+                                    # job stays queued and is reconsidered
+                                    # next cycle, by which time EC2 reports
+                                    # the instance and its CpuOptions give the
+                                    # size.
+                                    continue
+
+                            logger.info(
+                                f"{job.job_id=} is currently queued and no CloudFormation Stack is set, trying to provision compute for this job"
+                            )
 
                             logger.info(
                                 f"Validating all resources associated to {job.job_id=}"
@@ -665,6 +1144,19 @@ if __name__ == "__main__":
                                 logger.error(
                                     f"Unable to validate job {job.job_id=}: {_is_job_config_valid.get('message')}"
                                 )
+                                # Count the failure so a configuration that can
+                                # never validate ends somewhere. Skipping without
+                                # counting leaves the job QUEUED for as long as it
+                                # is in the queue, with the reason only in the
+                                # error_message resource and PBS reporting a
+                                # capacity comment that is not why it is waiting.
+                                # Counting rather than parking on the first
+                                # failure leaves a transient read room to recover,
+                                # under the same stack_max_retry_attempts bound
+                                # provisioning uses.
+                                SocaHpcJobController(
+                                    job=job
+                                ).increment_provisioning_retry()
                                 continue
                             else:
                                 logger.info(f"Validated Job Data: {job=}")
@@ -681,6 +1173,13 @@ if __name__ == "__main__":
                                 logger.error(
                                     f"{job.job_id=} is currently in {job.job_provisioning_state=} due to {job.error_message=}."
                                 )
+                                # Counted for the same reason as a failed
+                                # validate(): reached when the state was blocked
+                                # without validate() reporting it, and the job is
+                                # equally unable to proceed.
+                                SocaHpcJobController(
+                                    job=job
+                                ).increment_provisioning_retry()
                                 continue
                             else:
                                 # An array parent reports nodes/cpus per subjob.
@@ -690,8 +1189,21 @@ if __name__ == "__main__":
                                 # parser could not size is refused below instead
                                 # of provisioning one subjob's worth.
                                 if job.is_array:
+                                    # On a packing queue the pool may already
+                                    # hold some of the waiting subjobs, so the
+                                    # fleet is sized for the rest by capping
+                                    # concurrency at what is left to buy.
+                                    _subjob_cap = (
+                                        _queues_configuration.max_running_subjobs
+                                    )
+                                    if _array_subjobs_to_buy > 0:
+                                        _subjob_cap = (
+                                            min(_subjob_cap, _array_subjobs_to_buy)
+                                            if _subjob_cap
+                                            else _array_subjobs_to_buy
+                                        )
                                     _array_plan = job.array_capacity_plan(
-                                        max_running_subjobs=_queues_configuration.max_running_subjobs,
+                                        max_running_subjobs=_subjob_cap,
                                         node_vcpus=job.node_vcpus,
                                         node_mem_mib=job.node_mem_mib,
                                     )
@@ -783,11 +1295,30 @@ if __name__ == "__main__":
                                     "All check passed, provisioning capacity via CloudFormation"
                                 )
 
+                                _stack_name = capacity_stack_name(
+                                    cluster_id=_cluster_id,
+                                    scheduler_identifier=_scheduler.identifier,
+                                    job_id=job.job_id,
+                                    shared_capacity_key=_shared_key,
+                                )
+                                if _stack_name.get("success") is not True:
+                                    logger.error(
+                                        f"Unable to name a capacity stack for "
+                                        f"{job.job_id=} due to "
+                                        f"{_stack_name.get('message')}"
+                                    )
+                                    continue
+
                                 _capacity_provisioning = job.provision_capacity(
                                     cluster_id=_cluster_id,
-                                    stack_name=f"{_cluster_id}-job-{job.job_id}-{_scheduler.identifier}",
+                                    stack_name=_stack_name.get("message"),
                                     keep_forever=False,
-                                    terminate_when_idle=0,
+                                    terminate_when_idle=(
+                                        _queues_configuration.terminate_when_idle or 0
+                                        if _shared_key
+                                        else 0
+                                    ),
+                                    shared_capacity_key=_shared_key,
                                     override_vcpus_quotas_for_pending_instances=_override_vcpus_quotas_for_pending_instances,
                                 )
                                 if _capacity_provisioning.get("success") is False:
@@ -806,6 +1337,27 @@ if __name__ == "__main__":
                                     )
                                     logger.info(
                                         f"Successfully provisioned capacity for {job.job_id=} via CloudFormation Stack {_provisioning_result_message.get('stack_name')}"
+                                    )
+                                    # Credit what this instance will bring,
+                                    # less what this job takes, so the rest of
+                                    # a burst packs onto it instead of each
+                                    # job ordering its own. Does nothing when
+                                    # the shape's size is not known yet; in
+                                    # that case should_wait() above holds the
+                                    # rest of the wave for one cycle instead.
+                                    # An array's new capacity is sized for every
+                                    # subjob it still has to place, so charge
+                                    # all of them. Charging one subjob's cpus
+                                    # would report the rest of that instance as
+                                    # free to a later job of the same shape.
+                                    _slots_taken = job.cpus
+                                    if _array_subjobs_to_buy > 0:
+                                        _slots_taken = (
+                                            job.cpus * _array_subjobs_to_buy
+                                        )
+                                    _pool_capacity.note_provisioned(
+                                        pool=_shared_key,
+                                        slots_used=_slots_taken,
                                     )
 
                         elif (

@@ -1,8 +1,10 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-{% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+{%- set _unix_home_root = (context.get("/configuration/UserDirectory/unix_home_root") or "/data/home") | string -%}
+{%- set _unix_home_root = _unix_home_root.rstrip("/") or "/data/home" -%}
+{% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
   # fix for Sorry, home directories outside of /home needs configuration.
   # See https://forum.snapcraft.io/t/11209 for details.
-  sudo snap set system homedirs=/data/home
+  sudo snap set system homedirs={{ _unix_home_root | sh_quote }}
 {% endif %}

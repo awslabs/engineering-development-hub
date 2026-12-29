@@ -128,12 +128,12 @@ class Groups(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA username for authentication
+              description: EDH username for authentication
             socaToken:
               type: apiKey
               in: header
               name: X-EDH-TOKEN
-              description: SOCA authentication token
+              description: EDH authentication token
         """
         # List all LDAP users
         if config.Config.DIRECTORY_AUTH_PROVIDER in ["openldap", "existing_openldap"]:
@@ -149,8 +149,27 @@ class Groups(Resource):
         # so the group count meets/exceeds the user count -- this keeps group
         # selectors from rendering thousands of entries. No q = unchanged full
         # {group: {group_dn, members}} mapping.
+        # Bounded existence mode: ?exists=a,b,c answers "which of these groups
+        # are real" with one indexed equality search. The unbounded reply below
+        # carries every group's full member list, so server-side membership
+        # validation must not use it.
+        # getlist, not a comma split: an identity name may legitimately
+        # contain a comma, and splitting on it would match nothing and report
+        # a real account as nonexistent.
+        _exists = [
+            _n.strip() for _n in request.args.getlist("exists") if _n.strip()
+        ]
+        if _exists:
+            if Validators.is_list_length_greater_than(value=_exists, number=200):
+                return SocaError.CLIENT_INVALID_PARAMETER(
+                    parameter="exists",
+                    reason="at most 200 names per request",
+                ).as_flask()
+            _or = "".join(f"(cn={SocaIdentityProviderClient.escape_filter_value(value=_n)})" for _n in _exists)
+            _filter = f"(&({_filter})(|{_or}))"
+
         _q = (request.args.get("q") or "").strip()
-        _typeahead = Validators.is_string_length_greater_equal_than(_q, 2)
+        _typeahead = not _exists and Validators.is_string_length_greater_equal_than(value=_q, number=2)
         if _typeahead:
             _cast = SocaCastEngine(request.args.get("max_results", 50)).cast_as(int)
             _max = _cast.message if _cast.success else 50
@@ -163,7 +182,8 @@ class Groups(Resource):
                 )
 
             _cn_clause = "".join(
-                f"(cn=*{_e}*)" for _e in (_esc_term(t) for t in _q.split() if t)
+                # Prefix, not substring: a leading wildcard cannot use an index.
+                f"(cn={_e}*)" for _e in (_esc_term(t) for t in _q.split() if t)
             )
             _filter = f"(&({_filter}){_cn_clause})"
 
@@ -172,6 +192,26 @@ class Groups(Resource):
             _soca_identity_client = SocaIdentityProviderClient()
             _soca_identity_client.initialize()
             _soca_identity_client.bind_as_service_account()
+            if _exists:
+                _res = _soca_identity_client.search(
+                    base=config.Config.DIRECTORY_GROUP_SEARCH_BASE,
+                    scope=ldap.SCOPE_SUBTREE,
+                    filter=_filter,
+                    attr_list=["cn"],
+                    page_size=len(_exists),
+                )
+                if not _res.success:
+                    return SocaError.IDENTITY_PROVIDER_ERROR(
+                        helper=f"Unable to verify groups because of {_res.message}"
+                    ).as_flask()
+                _found = []
+                for _g in (_res.message or []):
+                    _cn = ((_g[1] or {}).get("cn") or [""])[0]
+                    _cn = _cn.decode("utf-8") if Validators.is_bytes(value=_cn) else _cn
+                    if _cn:
+                        _found.append(_cn)
+                return SocaResponse(success=True, message=_found).as_flask()
+
             if _typeahead:
                 _res = _soca_identity_client.search(
                     base=config.Config.DIRECTORY_GROUP_SEARCH_BASE,

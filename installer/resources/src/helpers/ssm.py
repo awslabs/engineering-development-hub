@@ -256,7 +256,8 @@ def ssm_config_sync(
         # (private endpoint). Same pattern as DcvEventRelay.
         vpc=scope.soca_resources["vpc"],
         vpc_subnets=ec2_helper.private_subnet_type_selection(
-            scope.soca_resources["vpc"]
+            scope.soca_resources["vpc"],
+            user_specified_variables=user_specified_variables,
         ),
         security_groups=[scope.soca_resources["ssm_config_sync_lambda_sg"]],
         layers=[
@@ -409,7 +410,8 @@ def ssm_config_sync(
         retry_attempts=0,
         vpc=scope.soca_resources["vpc"],
         vpc_subnets=ec2_helper.private_subnet_type_selection(
-            scope.soca_resources["vpc"]
+            scope.soca_resources["vpc"],
+            user_specified_variables=user_specified_variables,
         ),
         security_groups=[scope.soca_resources["ssm_config_sync_lambda_sg"]],
         layers=[
@@ -482,7 +484,8 @@ def ssm_config_sync(
         retry_attempts=0,
         vpc=scope.soca_resources["vpc"],
         vpc_subnets=ec2_helper.private_subnet_type_selection(
-            scope.soca_resources["vpc"]
+            scope.soca_resources["vpc"],
+            user_specified_variables=user_specified_variables,
         ),
         security_groups=[scope.soca_resources["ssm_config_sync_lambda_sg"]],
         layers=[

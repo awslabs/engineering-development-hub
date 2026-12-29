@@ -43,7 +43,7 @@ class JobChain(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: admin
           - name: X-EDH-TOKEN
             in: header
@@ -51,7 +51,7 @@ class JobChain(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA authentication token
+            description: EDH authentication token
             example: abc123token
         requestBody:
           required: true

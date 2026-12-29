@@ -163,13 +163,14 @@ def _directory_usernames() -> set:
         _attr = "uid"
     elif _provider == "aws_ds_managed_activedirectory":
         _filter = (
-            "(&(objectClass=user)(!(sAMAccountName=Admin))"
+            "(&(objectCategory=person)(objectClass=user)(!(sAMAccountName=Admin))"
             "(!(sAMAccountName=krbtgt))(!(sAMAccountName=AWS_*)))"
         )
         _attr = "sAMAccountName"
     else:  # existing_active_directory
         _filter = (
-            "(&(objectClass=user)(!(sAMAccountName=Administrator))"
+            "(&(objectCategory=person)(objectClass=user)"
+            "(!(sAMAccountName=Administrator))"
             "(!(sAMAccountName=krbtgt))(!(sAMAccountName=AWS_*)))"
         )
         _attr = "sAMAccountName"

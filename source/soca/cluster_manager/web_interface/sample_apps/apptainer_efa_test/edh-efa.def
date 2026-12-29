@@ -37,8 +37,9 @@ From: public.ecr.aws/amazonlinux/amazonlinux:2023
 
     # Build and runtime dependencies for the EFA installer and for compiling
     # MPI programs inside the container.
+    # util-linux carries getopt(1), which efa_installer.sh calls.
     dnf -y install gcc gcc-c++ make hostname pciutils procps-ng \
-                   findutils tar gzip which
+                   findutils tar gzip which util-linux
     dnf -y clean all
 
     # Install the EFA userland from the host's own installer.

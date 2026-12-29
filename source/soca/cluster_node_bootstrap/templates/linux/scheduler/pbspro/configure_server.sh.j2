@@ -67,9 +67,17 @@ spot_allocation_strategy type=string
 spot_price type=string
 stack_id type=string
 subnet_id type=string
+provisioning_state type=string
 retry_attempt type=string
 terminate_when_idle type=string flag=h
 keep_forever type=string flag=h
+cpu_arch type=string_array flag=h
+cpu_vendor type=string flag=h
+gpu_model type=string flag=h
+gpu_vendor type=string flag=h
+ngpus type=long flag=nh
+node_label type=string_array flag=h
+edh_external_node type=boolean
 EOF
 
     log_info "Starting edh_scheduler_${SCHEDULER_IDENTIFIER}.service"
@@ -114,6 +122,7 @@ EOF
     qmgr_configs["scheduler_iteration"]="30"
     qmgr_configs["max_concurrent_provision"]="5000"
     qmgr_configs["python_restart_max_hooks"]="9999999"
+    qmgr_configs["python_restart_max_objects"]="9999999"
 
     # Extra for PBSPro Configure the License Server
     qmgr_configs["pbs_license_info"]="${PBSPRO_LICENSE_SERVER}"
@@ -142,6 +151,10 @@ EOF
 
     # Add compute_node to list of required resource
     sed -i '/^resources:/ s/^\(resources: "[^"]*\)"/\1, compute_node"/' ${PBSPRO_PBS_HOME}/sched_priv/sched_config
+
+    # A resource the scheduler does not list here is ignored when matching, so
+    # a chunk requesting it would be placed on any node
+    sed -i '/^resources:/ s/^\(resources: "[^"]*\)"/\1, cpu_arch, cpu_vendor, gpu_model, gpu_vendor, ngpus, node_label"/' ${PBSPRO_PBS_HOME}/sched_priv/sched_config
 
     log_info "Restarting edh_scheduler_${SCHEDULER_IDENTIFIER}.service"
     if ! systemctl restart edh_scheduler_${SCHEDULER_IDENTIFIER}.service; then

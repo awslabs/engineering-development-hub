@@ -41,14 +41,19 @@ stack delete, and at that point the directory may also be going away.
 
 Action
 ------
-Retrieves AD service account credentials from Secrets Manager
-(secret: /edh/<cluster_id>/UserDirectoryServiceAccount), then sends
-an `AWS-RunShellScript` SSM command targeted at the cluster controller
-(tag-based selection) that runs `adcli delete-computer` with those
-credentials. Fire-and-forget: this Lambda does not poll for the SSM
+Sends an `AWS-RunShellScript` SSM command targeted at the cluster
+controller (tag-based selection) that reads the AD service account from
+Secrets Manager (secret: /edh/<cluster_id>/UserDirectoryServiceAccount)
+with the controller's own role and runs `adcli delete-computer` with
+those credentials. Fire-and-forget: this Lambda does not poll for the SSM
 command result. Operators retain manual `adcli delete-computer` as the
 recovery path; the SSM command output is captured in CloudWatch Logs
 by the controller's SSM agent regardless.
+
+Also deletes the terminating instance's row from the AD OTP/ODJ
+response table (env `EDH_OTP_TABLE`, absent when OTP join is not
+deployed). That row holds the machine-account credential the node
+joined with, keyed on the SQS-attested `<RoleId>:<instance-id>`.
 
 Idempotency / failure mode
 --------------------------
@@ -63,9 +68,9 @@ re-invoke.
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import os
+import shlex
 from typing import Any
 
 import boto3
@@ -78,9 +83,42 @@ CLUSTER_ID = os.environ["EDH_CLUSTER_ID"]
 REGION = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION", "")
 AD_SECRET_ARN = os.environ["AD_SERVICE_ACCOUNT_SECRET_ARN"]
 
+# AD OTP/ODJ response table. Unset when OTP join is not deployed.
+OTP_TABLE = os.environ.get("EDH_OTP_TABLE")
+
 # Node types whose AD object should be deleted on EC2 terminate.
 # These are ephemeral by design -- they re-register on every boot.
 EPHEMERAL_NODE_TYPES = {"compute_node", "login_node", "dcv_node"}
+
+# Tags that identify a virtual desktop when edh:NodeType is absent. Pool
+# desktops are launched by the pool ASG and tagged again at claim, and until
+# the claim site was fixed neither step set edh:NodeType -- so a desktop that
+# predates that fix, or one terminated while still unclaimed, has no node type
+# to filter on and its machine account survived termination.
+#
+# This is a positive identification, not a relaxation: every long-lived node
+# (controller, login, dcv_broker, dcv_gateway) sets edh:NodeType and carries
+# none of these, so none of them become reapable. Membership is by KEY, not by
+# value -- a claimed desktop has edh:pool_id deliberately blanked to the empty
+# string, which the allocator does because the claim policy grants CreateTags
+# and not DeleteTags.
+VDI_IDENTIFYING_TAGS = (
+    "edh:DCVSessionUUID",
+    "edh:DCVSystem",
+    "edh:pool_id",
+    "edh:pool_origin",
+)
+
+
+def _resolve_node_type(tags: dict[str, str]) -> tuple[str | None, bool]:
+    """Return (node_type, inferred). Inferred is True when edh:NodeType was
+    absent and the node was identified as a desktop from its DCV/pool tags."""
+    node_type = tags.get("edh:NodeType")
+    if node_type:
+        return node_type, False
+    if any(key in tags for key in VDI_IDENTIFYING_TAGS):
+        return "dcv_node", True
+    return node_type, False
 
 
 def _compute_soca_ad_hostname(cluster_id: str, region: str, instance_id: str) -> str:
@@ -111,9 +149,15 @@ def _compute_soca_ad_hostname(cluster_id: str, region: str, instance_id: str) ->
     suffix is fixed and MUST match the Windows (ad_join_helpers.ps.j2)
     and Linux (join_activedirectory.sh.j2) derivations exactly.
 
-    Used as a fallback when the EC2 tag `edh:ADComputerName` is not
-    present (instance launched before the self-tag bootstrap change
-    shipped, or the bootstrap-time create-tags call lost its IAM race).
+    This is the only source of the name. An instance can write its own
+    tags, so a tag cannot be trusted to say which object to delete; the
+    derivation needs no input the terminating instance controls.
+
+    One case this cannot name: an object created by the pre-region-fix
+    bootstrap, whose hash covered an empty region. Cleanup is best-effort
+    and already exits 0 when the object is absent, so such an object is
+    left in the directory rather than deleted, which is what an untagged
+    instance of that vintage does today.
     """
     payload = f"{cluster_id}-{region}-{instance_id}\n"
     sha1_hex = hashlib.sha1(payload.encode("utf-8")).hexdigest()
@@ -137,50 +181,52 @@ def _instance_tags(ec2_client, instance_id: str) -> dict[str, str]:
     return {t["Key"]: t["Value"] for t in (instances[0].get("Tags") or [])}
 
 
-def _get_ad_credentials() -> tuple[str, str]:
-    """
-    Retrieve the AD service account username and password from Secrets
-    Manager. The secret JSON has the shape:
-        {"username": "Admin@domain.name", "password": "<value>"}
-    Returns (username_without_realm, password).
-    """
-    sm = boto3.client("secretsmanager", region_name=REGION)
-    resp = sm.get_secret_value(SecretId=AD_SECRET_ARN)
-    secret = json.loads(resp["SecretString"])
-    username = secret["username"].split("@")[0]
-    password = secret["password"]
-    return username, password
-
-
 def _build_delete_command(
-    ad_computer_name: str, instance_id: str, username: str, password: str
+    ad_computer_name: str, instance_id: str, secret_arn: str, region: str
 ) -> str:
     """
     Build the bash payload the controller will run via SSM. The script:
 
-      1. Receives AD admin credentials (fetched from Secrets Manager by
-         the Lambda) as shell variables interpolated into the script.
+      1. Reads the directory service account from Secrets Manager with the
+         controller's own role. Only the secret ARN travels in the SSM
+         command parameters, which SSM keeps in its command history.
       2. Reads the realm domain from `realm list`.
       3. Pipes the password into `adcli delete-computer --stdin-password`.
       4. Always exits 0 -- AD object already absent is logged but not
          fatal, and we don't want EventBridge to misinterpret a
          best-effort cleanup as a hard failure.
 
-    The cluster_id, computer name, username, and password are interpolated
-    as bash single-quoted literals. The username and password are
-    constrained by Secrets Manager generation rules (no single quotes).
-    The instance_id is only used in log messages.
+    Every value is quoted with shlex.quote rather than wrapped in hand-written
+    single quotes, so a value carrying a quote character cannot end its literal
+    and continue as script. The caller derives the computer name instead of
+    reading it off the instance; quoting here means that assumption does not
+    have to hold for the payload to stay a single command.
     """
     return f"""set +e
-AD_NAME='{ad_computer_name}'
-TERM_INSTANCE='{instance_id}'
-USER='{username}'
-PASS='{password}'
+AD_NAME={shlex.quote(ad_computer_name)}
+TERM_INSTANCE={shlex.quote(instance_id)}
+SECRET_ARN={shlex.quote(secret_arn)}
+SECRET_REGION={shlex.quote(region)}
 
 DOMAIN=$(realm list 2>/dev/null | awk '/domain-name/ {{ print $2; exit }}')
 
 if [[ -z "$DOMAIN" ]]; then
   echo "[ADComputerCleaner] Controller is not joined to a realm; cannot delete $AD_NAME"
+  exit 0
+fi
+
+CREDS=$(aws secretsmanager get-secret-value --region "$SECRET_REGION" --secret-id "$SECRET_ARN" --query SecretString --output text 2>/dev/null)
+if [[ -z "$CREDS" ]]; then
+  echo "[ADComputerCleaner] Unable to read the directory service account secret; cannot delete $AD_NAME"
+  exit 0
+fi
+
+USER=$(printf '%s' "$CREDS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["username"].split("@")[0])' 2>/dev/null)
+PASS=$(printf '%s' "$CREDS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["password"])' 2>/dev/null)
+unset CREDS
+
+if [[ -z "$USER" || -z "$PASS" ]]; then
+  echo "[ADComputerCleaner] Directory service account secret is not usable; cannot delete $AD_NAME"
   exit 0
 fi
 
@@ -196,8 +242,67 @@ exit 0
 """
 
 
+def _reap_otp_rows(instance_id: str) -> int:
+    """
+    Delete this instance's AD-join credential row(s) from the OTP
+    response table.
+
+    The row holds the machine-account credential (OTP, or the ODJ
+    provisioning blob) the node used to join, so it outlives its
+    subject unless removed here; the table's TTL is only a backstop.
+
+    The key is the SQS-attested caller id, `<RoleId>:<instance-id>`.
+    Filtering on the instance-id suffix rather than reconstructing the
+    key also catches a row written under a RoleId the instance no
+    longer presents (profile replaced, node role recreated).
+
+    Returns the number of rows deleted. Never raises -- this is
+    best-effort cleanup like the AD delete it accompanies.
+    """
+    if not OTP_TABLE:
+        return 0
+    _suffix = f":{instance_id}"
+    _deleted = 0
+    try:
+        ddb = boto3.client("dynamodb", region_name=REGION)
+        # Project the key only: the credential must not be read into
+        # this process or its logs.
+        scan_args: dict[str, Any] = {
+            "TableName": OTP_TABLE,
+            "ProjectionExpression": "caller_id",
+            "FilterExpression": "contains(caller_id, :iid)",
+            "ExpressionAttributeValues": {":iid": {"S": instance_id}},
+        }
+        while True:
+            page = ddb.scan(**scan_args)
+            for item in page.get("Items", []):
+                key = (item.get("caller_id") or {}).get("S", "")
+                if not key.endswith(_suffix):
+                    continue
+                ddb.delete_item(
+                    TableName=OTP_TABLE, Key={"caller_id": {"S": key}}
+                )
+                _deleted += 1
+            start_key = page.get("LastEvaluatedKey")
+            if not start_key:
+                break
+            scan_args["ExclusiveStartKey"] = start_key
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(
+            f"OTP row reap failed for {instance_id} on {OTP_TABLE} "
+            f"(deleted {_deleted} before the error): {exc}"
+        )
+        return _deleted
+    if _deleted:
+        logger.info(
+            f"Deleted {_deleted} OTP response row(s) for {instance_id} "
+            f"from {OTP_TABLE}"
+        )
+    return _deleted
+
+
 def _send_ssm_delete_command(
-    ssm_client, ad_computer_name: str, instance_id: str, username: str, password: str
+    ssm_client, ad_computer_name: str, instance_id: str
 ) -> str:
     """
     Send the delete command to the controller. Targets are tag-based
@@ -206,7 +311,9 @@ def _send_ssm_delete_command(
     controller replacement without the Lambda needing to know its
     instance ID.
     """
-    cmd = _build_delete_command(ad_computer_name, instance_id, username, password)
+    cmd = _build_delete_command(
+        ad_computer_name, instance_id, AD_SECRET_ARN, REGION
+    )
     resp = ssm_client.send_command(
         Targets=[
             {"Key": "tag:edh:ClusterId", "Values": [CLUSTER_ID]},
@@ -240,16 +347,25 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         # Race: describe failed (instance already aged out, throttled, etc.).
         # Without tags we can't filter or recover the AD name beyond a
         # bare hash recompute -- but we also don't know if it's our cluster.
-        # Bail safely.
+        # Bail safely. The OTP row is still reaped: this is the one path
+        # where no later invocation will ever clean it, and a row that is
+        # not ours simply does not exist in our table.
         logger.warning(f"DescribeInstances failed for {instance_id}: {exc}")
         return {
             "action": "ignored",
             "reason": "describe_failed",
             "error": str(exc),
+            "otp_rows_deleted": _reap_otp_rows(instance_id),
         }
 
     cluster = tags.get("edh:ClusterId")
-    node_type = tags.get("edh:NodeType")
+    node_type, node_type_inferred = _resolve_node_type(tags)
+    if node_type_inferred:
+        logger.warning(
+            f"{instance_id} has no edh:NodeType; identified as a virtual "
+            f"desktop from its DCV/pool tags. Expected for a desktop launched "
+            f"before the claim site set the tag, or terminated while unclaimed."
+        )
 
     if cluster != CLUSTER_ID:
         return {
@@ -258,11 +374,19 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             "cluster": cluster,
         }
 
+    # Reap the credential row before the node-type and preserve filters
+    # below. The controller and pcs_node both request a credential but get
+    # no AD delete; and on the preserve path the machine account
+    # deliberately survives, which is precisely when a stale blob for it
+    # must not.
+    _otp_rows_deleted = _reap_otp_rows(instance_id)
+
     if node_type not in EPHEMERAL_NODE_TYPES:
         return {
             "action": "ignored",
             "reason": "non_ephemeral_node",
             "node_type": node_type,
+            "otp_rows_deleted": _otp_rows_deleted,
         }
 
     # Resume-From (Saved Desktops): the instance was captured for later resume, so
@@ -279,35 +403,38 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             "action": "ignored",
             "reason": "ad_object_preserved",
             "instance_id": instance_id,
+            "otp_rows_deleted": _otp_rows_deleted,
         }
 
-    # Prefer the explicit tag set by bootstrap (post-join self-tag) over
-    # recomputing the hash. Recompute is a safety net for instances that
-    # launched before the self-tag bootstrap change shipped, or in case
-    # the self-tag write itself failed.
-    ad_name = tags.get("edh:ADComputerName") or _compute_soca_ad_hostname(
-        CLUSTER_ID, REGION, instance_id
-    )
+    # Derived, never read from the instance. The name is a pure function of
+    # cluster, region and instance id, and the join sites that create the
+    # object compute it the same way, so there is nothing a tag can say that
+    # this does not already know. A node can write its own tags, so trusting
+    # one here would let any node choose which object this deletes and what
+    # text reaches the shell payload below.
+    ad_name = _compute_soca_ad_hostname(CLUSTER_ID, REGION, instance_id)
+
+    _tagged_name = tags.get("edh:ADComputerName")
+    if _tagged_name and _tagged_name != ad_name:
+        # Not authoritative, so it does not change what is deleted. Logged
+        # because a persistent disagreement means a join site stopped
+        # agreeing with the shared derivation.
+        logger.warning(
+            "Ignoring edh:ADComputerName=%r on %s: it disagrees with the "
+            "derived name %s",
+            _tagged_name,
+            instance_id,
+            ad_name,
+        )
 
     logger.info(
         f"Cleaning AD object for terminated {node_type} {instance_id}: "
-        f"computer_name={ad_name} source_tag={'edh:ADComputerName' in tags}"
+        f"computer_name={ad_name} (derived)"
     )
-
-    try:
-        username, password = _get_ad_credentials()
-    except Exception as exc:
-        logger.exception(f"Failed to retrieve AD credentials from Secrets Manager: {exc}")
-        return {
-            "action": "failed",
-            "reason": "secret_fetch_failed",
-            "ad_computer_name": ad_name,
-            "error": str(exc),
-        }
 
     ssm = boto3.client("ssm", region_name=REGION)
     try:
-        command_id = _send_ssm_delete_command(ssm, ad_name, instance_id, username, password)
+        command_id = _send_ssm_delete_command(ssm, ad_name, instance_id)
     except Exception as exc:  # pylint: disable=broad-except
         logger.exception(f"SSM SendCommand failed for {ad_name}: {exc}")
         # Best-effort: do not fail the Lambda. EventBridge retry would
@@ -318,6 +445,7 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             "reason": "ssm_send_failed",
             "ad_computer_name": ad_name,
             "error": str(exc),
+            "otp_rows_deleted": _otp_rows_deleted,
         }
 
     return {
@@ -325,4 +453,5 @@ def lambda_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         "ad_computer_name": ad_name,
         "instance_id": instance_id,
         "ssm_command_id": command_id,
+        "otp_rows_deleted": _otp_rows_deleted,
     }

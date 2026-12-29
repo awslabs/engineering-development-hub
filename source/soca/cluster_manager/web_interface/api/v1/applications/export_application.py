@@ -13,8 +13,8 @@ logger = logging.getLogger("soca_logger")
 
 
 class ExportApplication(Resource):
-    @feature_flag(flag_name="HPC", mode="api")
     @admin_api
+    @feature_flag(flag_name="HPC", mode="api")
     def get(self):
         """
         Export application profile
@@ -34,7 +34,7 @@ class ExportApplication(Resource):
               minLength: 1
               maxLength: 100
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication (must be admin)
+            description: EDH username for authentication (must be admin)
             example: "admin.user"
           - in: header
             name: X-EDH-TOKEN
@@ -43,7 +43,7 @@ class ExportApplication(Resource):
               type: string
               minLength: 10
               maxLength: 1000
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
           - in: query
             name: application_id
@@ -135,7 +135,7 @@ class ExportApplication(Resource):
         logger.info(f"About to generate Export file for application {_application_id=}")
         if not _application_id:
             return SocaError.CLIENT_MISSING_PARAMETER(
-                parameter_name="application_id"
+                parameter="application_id"
             ).as_flask()
 
         _app_id_cast = SocaCastEngine(data=_application_id).cast_as(int)

@@ -119,6 +119,10 @@ class AiAssistantConverseStream(Resource):
           '500':
             description: Streaming failed
         """
+        _body_check = SocaAiAssistant.verify_request_body_size()
+        if _body_check.get("success") is False:
+            return SocaError.GENERIC_ERROR(helper=_body_check.get("message")).as_flask()
+
         data = request.get_json(force=True)
         prompt = data.get("prompt")
         if not prompt:

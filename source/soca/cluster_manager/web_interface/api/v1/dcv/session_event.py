@@ -75,6 +75,7 @@ import utils.aws.boto3_wrapper as utils_boto3
 from utils.aws.secretsmanager_client import SocaSecret
 from utils.config import SocaConfig
 from utils.cast import SocaCastEngine
+from utils.datamodels.constants import INSTANCE_TYPE_RE
 from utils.validators import Validators
 from utils.dcv_event_store import (
     append_event as ddb_append_event,
@@ -151,6 +152,23 @@ CHECKPOINT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 # original sqs:SendMessage call).
 ATTESTED_INSTANCE_HEADER = "X-EDH-Attested-Instance"
 
+# Tag the controller stamps onto a desktop instance at launch
+# (api/v1/dcv/create_virtual_desktop.py, resume_saved_desktop.py). The VDI
+# role's ec2:CreateTags grant does NOT include this key, so a node cannot set
+# or alter its own value; that makes the tag a trustworthy binding of an
+# instance to the session it was launched for.
+SESSION_UUID_TAG = "edh:SessionUuid"
+
+# Outcomes of _attested_instance_owns_session. DENIED is the forgery signal: a
+# real instance whose edh:SessionUuid tag names a DIFFERENT session. UNAVAILABLE
+# means the determination could not be made (no credentials, a throttled or
+# failed describe, or the instance/tag not yet visible); it is retryable and is
+# deliberately kept OFF the forgery-attempt metric so a throttle is not read as
+# an attack.
+_OWNERSHIP_PROVEN = "proven"
+_OWNERSHIP_DENIED = "denied"
+_OWNERSHIP_UNAVAILABLE = "unavailable"
+
 # Control-plane principals: trusted, HMAC-authenticated callers that are NOT
 # EC2 instances (currently the CapacityExecutor Lambda). They emit placement
 # lifecycle events BEFORE any instance exists, so they authenticate with the
@@ -159,6 +177,14 @@ ATTESTED_INSTANCE_HEADER = "X-EDH-Attested-Instance"
 # no instance_id required, and only the placement event types may be emitted.
 CONTROL_PLANE_PRINCIPALS = {"capacity-executor", "dcv-event-relay"}
 CONTROL_PLANE_EVENT_TYPES = {"placed", "placement_failed"}
+
+# AZ *ID* (use2-az1), never an AZ name (us-east-2a): the placement pipeline
+# works in AZ ids end to end because an id denotes the same physical zone in
+# every account, while a name does not.
+AZ_ID_RE = re.compile(r"^[a-z]{2,5}[0-9]-az[0-9]{1,2}$")
+# A walk is at most 8 candidates across a handful of AZs, so this bounds the
+# only list-shaped field the endpoint accepts without constraining real use.
+MAX_ATTEMPTS = 64
 
 
 # ----- relay HMAC verification --------------------------------------------
@@ -318,7 +344,7 @@ def _record_nonce_or_reject(session_uuid: str, event_type: str, nonce: str) -> b
     # Primary: DDB conditional PutItem (fast, no pool pressure)
     if not ddb_record_nonce(session_uuid, event_type, nonce):
         return False
-    # Dual-write: ORM (transition — remove once SSE reader is off SQLite)
+    # Dual-write: ORM (transition -- remove once SSE reader is off SQLite)
     now = datetime.now(timezone.utc)
     row = DcvEventNonces(
         session_uuid=session_uuid,
@@ -408,12 +434,119 @@ def _broker_finalize_retry(app, session_uuid: str, instance_id: str) -> None:
 
 # ----- state mutation -----------------------------------------------------
 
+def _record_capacity_group_outcome(
+    session: VirtualDesktopSessions,
+    outcome: str,
+    placed_type: Optional[str],
+    candidate_rank: Optional[int],
+    placed_az: str = "",
+    attempts: Optional[list] = None,
+    detail: str = "",
+) -> None:
+    """Append this launch to the placement history.
+
+    The subject (which capacity group) and the candidate list the walk was
+    given are read back from the placement context the controller parked in
+    DynamoDB at enqueue time, rather than carried through SQS and echoed by
+    both Lambdas: the Lambdas have no use for them, and the controller is the
+    only writer of this history.
+
+    A launch with no parked context, or one that named no capacity group, is
+    silently skipped -- there is nothing to attribute. Best effort throughout:
+    a missing data point must never affect the event the user is waiting on.
+    """
+    try:
+        from utils.dcv_event_store import _ddb, _NOTIFICATIONS_TABLE
+
+        _resp = _ddb().get_item(
+            TableName=_NOTIFICATIONS_TABLE,
+            Key={
+                "scope": {"S": f"placement_ctx#{session.session_uuid}"},
+                "id": {"S": "context"},
+            },
+        )
+        _item = _resp.get("Item")
+        if not _item:
+            return
+        _cast = SocaCastEngine(data=_item["envelope"]["S"]).as_json()
+        if not _cast.success:
+            return
+        # Same guard as describe_launch: a parked envelope that parses to a
+        # non-dict would otherwise reach .get() and raise. The except below
+        # would swallow it, so the cost is a silently lost attribution rather
+        # than a failed event -- still worth refusing explicitly.
+        if not Validators.is_dict(value=_cast.message):
+            return
+        _ctx = _cast.message
+        _group_id = _ctx.get("capacity_group_id")
+        if _group_id in (None, ""):
+            return
+
+        _candidates = _ctx.get("candidates")
+        if not Validators.is_list(value=_candidates):
+            # A context parked by an older controller carries a map keyed by
+            # type, which has no order -- fall back to the parallel lists.
+            _types = _ctx.get("instance_types") or []
+            _lives = _ctx.get("lifecycles") or []
+            _candidates = [
+                {
+                    "instance_type": _t,
+                    "lifecycle": (
+                        _lives[_i]
+                        if Validators.is_list_length_greater_than(
+                            value=_lives, number=_i
+                        )
+                        else "on-demand"
+                    ),
+                }
+                for _i, _t in enumerate(_types)
+            ]
+
+        _lifecycle = "on-demand"
+        if (
+            candidate_rank
+            and Validators.is_int_greater_or_equal(value=candidate_rank, other=1)
+            and Validators.is_list_length_greater_equal_than(
+                value=_candidates, number=candidate_rank
+            )
+        ):
+            _lifecycle = (
+                _candidates[candidate_rank - 1].get("lifecycle") or "on-demand"
+            )
+
+        from helpers import placement_history as _ph
+
+        _ph.record_outcome(
+            domain=_ph.DOMAIN_VDI_CAPACITY_GROUP,
+            subject_id=_group_id,
+            session_uuid=str(session.session_uuid),
+            outcome=outcome,
+            placed_type=placed_type,
+            placed_lifecycle=_lifecycle,
+            placed_az=placed_az or "",
+            rank=candidate_rank,
+            plan=_candidates,
+            attempts=attempts or [],
+            subject_ref=session.software_stack_id,
+            detail=detail,
+        )
+    except Exception as err:  # noqa: BLE001 - never fail the event on this
+        logger.warning(
+            f"placement history write failed for {session.session_uuid}: "
+            f"{err}"
+        )
+
+
 def _apply_event(session: VirtualDesktopSessions, event_type: str,
                  event_ts: datetime,
                  checkpoint: Optional[str] = None,
                  sub_status: Optional[str] = None,
                  instance_id: Optional[str] = None,
-                 stack_name: Optional[str] = None) -> None:
+                 stack_name: Optional[str] = None,
+                 instance_type: Optional[str] = None,
+                 candidate_rank: Optional[int] = None,
+                 placed_az: Optional[str] = None,
+                 attempts: Optional[list] = None) -> None:
     """
     Apply the event's state change. All events update last_seen_event_at and
     last_event_type. Only session-ready / session-failed change session_state.
@@ -429,13 +562,26 @@ def _apply_event(session: VirtualDesktopSessions, event_type: str,
     session.last_seen_event_at = event_ts
     session.last_event_type = event_type
     if event_type == "placed":
-        # Async placement succeeded — CFN stack was created by the executor.
-        # Promote placing→pending so the normal VDI lifecycle takes over.
+        # Async placement succeeded -- CFN stack was created by the executor.
+        # Promote placing to pending so the normal VDI lifecycle takes over.
         # Advance stack_name to the current attempt's stack (spot AZ-fallback
         # uses unique per-attempt names) so the orphan-stack sweep protects the
         # live attempt and reaps prior failed shells.
         if stack_name:
             session.stack_name = stack_name
+        # The type that was ACTUALLY placed. With a capacity group the priority
+        # walk can land on a lower-ranked type than the user asked for, and
+        # instance_type is otherwise written once at request time and never
+        # corrected (the only other writer is an explicit user resize). Without
+        # this, the card, the list, chargeback, save-and-shutdown, the schedule
+        # manager and the resize allow-list all describe a desktop that does
+        # not exist.
+        if instance_type and instance_type != session.instance_type:
+            logger.info(
+                f"Session {session.session_uuid}: instance_type "
+                f"{session.instance_type} -> {instance_type} (placed)"
+            )
+            session.instance_type = instance_type
         if session.session_state == "placing":
             session.session_state = "pending"
             session.session_state_latest_change_time = event_ts
@@ -443,6 +589,17 @@ def _apply_event(session: VirtualDesktopSessions, event_type: str,
                 f"Session {session.session_uuid}: placing -> pending "
                 f"on placed event"
             )
+        # Which priority actually won. Recorded here rather than at
+        # session-ready: the rank is on THIS event, and a launch that fails
+        # between placed and ready is still evidence about the order.
+        _record_capacity_group_outcome(
+            session=session,
+            outcome="placed",
+            placed_type=instance_type or session.instance_type,
+            candidate_rank=candidate_rank,
+            placed_az=placed_az or "",
+            attempts=attempts,
+        )
     elif event_type == "placement_failed":
         # Async placement failed terminally (e.g. no capacity). Flip
         # placing->error promptly so the user gets a clear failure card
@@ -450,10 +607,20 @@ def _apply_event(session: VirtualDesktopSessions, event_type: str,
         if session.session_state == "placing":
             session.session_state = "error"
             session.session_state_latest_change_time = event_ts
-            logger.info(
+            logger.error(
                 f"Session {session.session_uuid}: placing -> error "
                 f"on placement_failed event"
             )
+        # Every priority refused. This is the most actionable record in the
+        # history, and it never produces a `placed` event.
+        _record_capacity_group_outcome(
+            session=session,
+            outcome="exhausted",
+            placed_type=None,
+            candidate_rank=None,
+            attempts=attempts,
+            detail=sub_status or "",
+        )
     elif event_type == "session-ready":
         if session.session_ready_pushed_at is None:
             session.session_ready_pushed_at = event_ts
@@ -553,7 +720,7 @@ def _apply_event(session: VirtualDesktopSessions, event_type: str,
         ddb_append_event(f"dcv#{session.session_uuid}", _event_id, _envelope)
     except Exception as _ddb_err:
         logger.warning(f"DDB append_event failed (non-fatal): {_ddb_err}")
-    # ORM dual-write (transition — remove once SSE reader is off SQLite)
+    # ORM dual-write (transition -- remove once SSE reader is off SQLite)
     db.session.add(DcvSessionEventLog(
         session_uuid=session.session_uuid,
         event_type=event_type,
@@ -820,6 +987,110 @@ class DcvSessionEvent(Resource):
                     and re.match(r"^[A-Za-z0-9-]+$", stack_name)):
                 return _reject("stack_name_format")
 
+        # Optional instance_type: a control-plane 'placed' event carries the
+        # type the priority walk actually placed, which may be a lower-ranked
+        # candidate than the user requested. INSTANCE_TYPE_RE is the SAME
+        # object the capacity-group validator uses, not a copy of it: this
+        # check used to carry its own regex with a comment claiming the two
+        # matched, and when the service one learned about hyphenated sizes
+        # this one silently kept rejecting the shapes it had just started
+        # accepting.
+        #
+        # instance_type, candidate_rank, placed_az and attempts are ADVISORY:
+        # they feed the placement-outcome history and the tile's label, and
+        # nothing in the lifecycle depends on them. The `placed` event that
+        # carries them is also the event that promotes the session from
+        # `placing` to `pending`, so rejecting the whole POST over one
+        # malformed advisory field stranded the desktop in `placing` until
+        # the five-minute session_state_watcher backstop -- and booked a
+        # DcvEventRelayRejected metric, which operators alarm on for forgery,
+        # for what is really format drift from our own CapacityExecutor.
+        #
+        # So each of the four is DROPPED with a warning and the event is
+        # applied without it. Everything above this point -- the session
+        # binding, the ownership proof, the required fields -- still rejects.
+        _dropped_advisory = []
+
+        instance_type = body.get("instance_type")
+        if instance_type is not None:
+            if not (Validators.is_string(value=instance_type)
+                    and Validators.is_string_length_lower_equal_than(value=instance_type, number=64)
+                    and INSTANCE_TYPE_RE.match(instance_type)):
+                instance_type = None
+                _dropped_advisory.append("instance_type")
+
+        # Optional candidate_rank: which priority of a capacity group the walk
+        # landed on, 1-based. Only a control-plane 'placed' event carries it,
+        # and it is the one field the placement-outcome history cannot derive
+        # for itself. Bounded by MAX_LADDER_ENTRIES on the writing side; a
+        # value outside 1..64 is a malformed payload rather than a big group.
+        candidate_rank = body.get("candidate_rank")
+        if candidate_rank is not None:
+            _rank_cast = SocaCastEngine(data=candidate_rank).cast_as(expected_type=int)
+            if _rank_cast.get("success") is not True:
+                candidate_rank = None
+                _dropped_advisory.append("candidate_rank")
+            else:
+                candidate_rank = _rank_cast.get("message")
+                if candidate_rank < 1 or candidate_rank > 64:
+                    candidate_rank = None
+                    _dropped_advisory.append("candidate_rank")
+
+        # Optional placed_az: the Availability Zone ID the walk placed in.
+        placed_az = body.get("placed_az")
+        if placed_az is not None:
+            if not (Validators.is_string(value=placed_az)
+                    and Validators.is_string_length_lower_equal_than(value=placed_az, number=32)
+                    and AZ_ID_RE.match(placed_az)):
+                placed_az = None
+                _dropped_advisory.append("placed_az")
+
+        # Optional attempts: one entry per (instance type, AZ) the walk asked
+        # for capacity, with what it answered. BOUNDED and fully validated --
+        # it is the only list-shaped field this endpoint accepts, and it is
+        # written straight into the placement history.
+        attempts = body.get("attempts")
+        if attempts is not None:
+            from utils.placement_aggregate import PROBE_RESULTS
+
+            if not Validators.is_list(value=attempts) or (
+                Validators.is_list_length_greater_than(
+                    value=attempts, number=MAX_ATTEMPTS
+                )
+            ):
+                # Wrong shape or past the bound: no entry here is trustworthy,
+                # so the whole list goes rather than part of it.
+                attempts = None
+                _dropped_advisory.append("attempts")
+            else:
+                # Per ENTRY, so one unreadable probe does not discard the
+                # others: each row is an independent observation.
+                _kept = []
+                _seen = 0
+                _dropped_entries = 0
+                for _a in attempts:
+                    _seen += 1
+                    if _readable_attempt(entry=_a, probe_results=PROBE_RESULTS):
+                        _kept.append(_a)
+                    else:
+                        _dropped_entries += 1
+                if _dropped_entries:
+                    _dropped_advisory.append(
+                        f"attempts({_dropped_entries} of {_seen} entries)"
+                    )
+                attempts = _kept or None
+
+        if _dropped_advisory:
+            # WARNING, not a rejection metric: this is our own control plane
+            # sending something this endpoint cannot read, which is a defect
+            # to chase, not an intrusion to alarm on.
+            logger.warning(
+                f"DCV session-event {body.get('event_type')} for "
+                f"{body.get('session_uuid')}: dropped malformed advisory "
+                f"field(s) {', '.join(_dropped_advisory)}; applying the event "
+                f"without them rather than stranding the session"
+            )
+
         # Per-event-type required-field gates.
         if event_type == "bootstrap-checkpoint" and not checkpoint:
             return _reject("checkpoint_required")
@@ -848,8 +1119,34 @@ class DcvSessionEvent(Resource):
         ).first()
         if session is None:
             return _reject("session_unknown")
-        if not is_control_plane and session.instance_id and session.instance_id != attested_iid:
-            return _reject("instance_id_db_mismatch")
+        # Mandatory session-to-instance binding. The event body cannot be
+        # trusted to name its own session: any VDI holding sqs:SendMessage can
+        # post for an arbitrary session_uuid. An already-bound session accepts
+        # events only from its bound instance; an unbound session (the
+        # provisioning window) must first PROVE the attested instance owns it,
+        # via the unforgeable edh:SessionUuid tag, before any event may mutate
+        # it or stamp instance_id.
+        if not is_control_plane:
+            if session.instance_id:
+                if session.instance_id != attested_iid:
+                    return _reject(reason="instance_id_db_mismatch")
+            else:
+                _ownership = _attested_instance_owns_session(
+                    attested_iid=attested_iid, session_uuid=session_uuid
+                )
+                if _ownership == _OWNERSHIP_DENIED:
+                    return _reject(reason="instance_session_unproven")
+                if _ownership != _OWNERSHIP_PROVEN:
+                    # Could not determine ownership (no credentials, a throttled
+                    # or failed describe, instance not yet visible): fail closed
+                    # but retryable, and kept off the forgery-attempt metric.
+                    return _reject(
+                        reason="binding_check_unavailable", http_status=503
+                    )
+                # Ownership proven: bind now so the describe runs at most once
+                # per session; later events take the equality branch above.
+                session.instance_id = attested_iid
+                db.session.commit()
 
         if session.session_owner:
             g.authenticated_user = session.session_owner
@@ -862,13 +1159,90 @@ class DcvSessionEvent(Resource):
         try:
             _apply_event(session, event_type, event_ts,
                          checkpoint=checkpoint, sub_status=sub_status,
-                         instance_id=attested_iid, stack_name=stack_name)
+                         instance_id=attested_iid, stack_name=stack_name,
+                         instance_type=instance_type,
+                         candidate_rank=candidate_rank,
+                         placed_az=placed_az,
+                         attempts=attempts)
         except Exception as err:
             db.session.rollback()
             logger.error(f"_apply_event failed: {err}")
             return _reject("apply_failed", 500)
 
         return Response(status=204)
+
+
+def _attested_instance_owns_session(attested_iid: str, session_uuid: str) -> str:
+    """
+    Decide whether the AWS-attested instance belongs to session_uuid, for the
+    provisioning window before session.instance_id has been stamped.
+
+    Reads the attested instance's own SESSION_UUID_TAG server-side. The
+    controller sets that tag at launch and the VDI role cannot forge it, so the
+    tag is a trustworthy binding; the event body is never trusted for this.
+
+    Returns one of:
+      _OWNERSHIP_PROVEN      the instance carries the tag and it equals session_uuid;
+      _OWNERSHIP_DENIED      the instance carries the tag and it names a DIFFERENT
+                             session (the forgery signal);
+      _OWNERSHIP_UNAVAILABLE the determination could not be made -- no credentials,
+                             a throttled or failed describe, or the instance/tag
+                             not visible. Fails closed (the caller still rejects)
+                             but is retryable and is not scored as forgery.
+    """
+    _boto = utils_boto3.get_boto(service_name="ec2")
+    if _boto.success is False:
+        logger.warning(
+            "session binding: get_boto(ec2) unavailable for %s", attested_iid
+        )
+        return _OWNERSHIP_UNAVAILABLE
+    try:
+        _described = _boto.message.describe_instances(InstanceIds=[attested_iid])
+    except Exception as err:
+        # Any failure to read (throttling, timeout, access error) is treated as
+        # UNAVAILABLE, never as forgery: forgery is asserted only when a real
+        # instance is observed carrying a mismatched tag.
+        logger.warning(
+            "session binding: describe_instances failed for %s: %s",
+            attested_iid,
+            err,
+        )
+        return _OWNERSHIP_UNAVAILABLE
+    for _reservation in _described.get("Reservations", []):
+        for _instance in _reservation.get("Instances", []):
+            for _tag in _instance.get("Tags", []):
+                if _tag.get("Key") == SESSION_UUID_TAG:
+                    if _tag.get("Value") == session_uuid:
+                        return _OWNERSHIP_PROVEN
+                    logger.warning(
+                        "session binding: instance %s tag names a different session",
+                        attested_iid,
+                    )
+                    return _OWNERSHIP_DENIED
+    logger.warning(
+        "session binding: no %s tag resolved for %s", SESSION_UUID_TAG, attested_iid
+    )
+    return _OWNERSHIP_UNAVAILABLE
+
+
+def _readable_attempt(entry, probe_results: tuple) -> bool:
+    """One probe row the placement history can store as it stands."""
+    if not Validators.is_dict(value=entry):
+        return False
+    _at = entry.get("instance_type")
+    _aaz = entry.get("az")
+    _ares = entry.get("result")
+    _alife = entry.get("lifecycle", "on-demand")
+    return bool(
+        Validators.is_string(value=_at)
+        and INSTANCE_TYPE_RE.match(_at)
+        and Validators.is_string(value=_aaz)
+        and AZ_ID_RE.match(_aaz)
+        and Validators.is_string(value=_ares)
+        and _ares in probe_results
+        and Validators.is_string(value=_alife)
+        and _alife in ("on-demand", "spot")
+    )
 
 
 def _reject(reason: str, http_status: int = 401) -> Response:

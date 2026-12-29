@@ -8,8 +8,22 @@ function configure_webshell () {
         
     local EDH_WEBSHELL_HOME="/opt/edh/${EDH_CLUSTER_ID}/webshell"
     local EDH_WEBSHELL_CONTROLLER_URL="https://{{ context.get('/configuration/ControllerPrivateIP') }}:8443"
-    local EDH_WEBSHELL_LISTEN_PORT={{ context.get('/configuration/WebShell/port', 7681) }}
-    local EDH_WEBSHELL_HEALTH_PORT={{ context.get('/configuration/WebShell/health_port', 7681) }}
+    local EDH_WEBSHELL_LISTEN_PORT={{ context.get('/configuration/WebShell/port', 918) }}
+    local EDH_WEBSHELL_HEALTH_PORT={{ context.get('/configuration/WebShell/health_port', 919) }}
+    # Port the /healthz/sshd probe looks for a listener on. Derived from the
+    # running daemon's effective config rather than from a config key: the
+    # probe and sshd MUST agree, or the SSH target group marks every login node
+    # unhealthy. Config.login_node.security.ssh_backend_port is not reachable
+    # here (it is CDK-only, with no /configuration/LoginNode tree in Parameter
+    # Store) and nothing currently writes a Port directive to sshd_config, so
+    # asking sshd is both the available answer and the correct invariant -- it
+    # stays right if that key is ever wired up to sshd_config later.
+    local EDH_WEBSHELL_SSHD_PORT
+    EDH_WEBSHELL_SSHD_PORT=$(sshd -T 2>/dev/null | awk '/^port /{print $2; exit}')
+    if [[ -z "${EDH_WEBSHELL_SSHD_PORT}" ]]; then
+        EDH_WEBSHELL_SSHD_PORT=22
+        log_warning "Could not read the effective sshd port from 'sshd -T'; /healthz/sshd will probe port 22"
+    fi
     local EDH_WEBSHELL_IDLE_TIMEOUT=14400
     local EDH_WEBSHELL_LOG_LEVEL="INFO"
     local EDH_WEBSHELL_CW_NAMESPACE="EDH/Webshell"
@@ -72,6 +86,7 @@ Group=root
 Environment=EDH_WEBSHELL_CONTROLLER_URL=${EDH_WEBSHELL_CONTROLLER_URL}
 Environment=EDH_WEBSHELL_LISTEN_PORT=${EDH_WEBSHELL_LISTEN_PORT}
 Environment=EDH_WEBSHELL_HEALTH_PORT=${EDH_WEBSHELL_HEALTH_PORT}
+Environment=EDH_WEBSHELL_SSHD_PORT=${EDH_WEBSHELL_SSHD_PORT}
 Environment=EDH_WEBSHELL_IDLE_TIMEOUT=${EDH_WEBSHELL_IDLE_TIMEOUT}
 Environment=EDH_WEBSHELL_LOG_LEVEL=${EDH_WEBSHELL_LOG_LEVEL}
 Environment=EDH_WEBSHELL_CW_NAMESPACE=${EDH_WEBSHELL_CW_NAMESPACE}
@@ -105,7 +120,7 @@ WantedBy=multi-user.target""" > /etc/systemd/system/edh-webshell.service
         journalctl -u edh-webshell.service -n 30 --no-pager >&2 || true
         log_error "EDH Webshell will not be available on this login node"
     else
-        log_info "EDH Webshell service is active on port ${EDH_WEBSHELL_LISTEN_PORT:-7681}"
+        log_info "EDH Webshell service is active on port ${EDH_WEBSHELL_LISTEN_PORT:-918}"
     fi 
 }
 configure_webshell

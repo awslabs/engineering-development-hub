@@ -9,6 +9,7 @@
 
 # Validate umask
 {% include "templates/linux/umask.sh.j2" %}
+{% include "templates/linux/crypto_policy.sh.j2" %}
 
 # Verify previous EDH Bootstrap lock presence
 if [[ -f "/root/.edh_bootstrap_dcv_{{ context.get('/configuration/ClusterId') }}_completed" ]]; then
@@ -16,6 +17,9 @@ if [[ -f "/root/.edh_bootstrap_dcv_{{ context.get('/configuration/ClusterId') }}
 fi
 
 {% include "templates/linux/system_packages/packages_management.sh.j2" %}
+
+# EDH bootstrap folder (this script runs from it). Set before awscli.sh.j2, which stages its download in it.
+EDH_BOOTSTRAP_ASSETS_FOLDER="/root/edh_bootstrap_$(instance_id)"
 
 {% include "templates/linux/aws_ssm_agent.sh.j2" %}
 
@@ -40,8 +44,19 @@ if ! verify_package_installed jq; then
     packages_install jq
 fi
 
-if ! verify_package_installed nc; then
-    packages_install nc
+# netcat: the binary is nc but no distro ships a package called nc, and Ubuntu
+# 26.04 dropped the virtual netcat package too. Check the binary, then install
+# whichever real package this distro publishes.
+if ! command -v nc >/dev/null 2>&1; then
+    for _nc_pkg in netcat-openbsd nmap-ncat netcat-traditional; do
+        if packages_available "${_nc_pkg}"; then
+            packages_install "${_nc_pkg}"
+            break
+        fi
+    done
+fi
+if ! command -v nc >/dev/null 2>&1; then
+    log_warning "no netcat package available here; the gateway health check will fall back to bash /dev/tcp"
 fi
 
 # Download and install DCV Connection Gateway from NICE CDN
@@ -51,20 +66,11 @@ pushd ${DCV_STAGING}
 
 MACHINE=$(uname -m)
 
-{% if context.get("/configuration/BaseOS") == "amazonlinux2" %}
-  {% set GW_OS = "al2" %}
-{% elif context.get("/configuration/BaseOS") == "amazonlinux2023" %}
-  {% set GW_OS = "al2023" %}
-{% elif context.get("/configuration/BaseOS") in ("rhel8", "rocky8") %}
-  {% set GW_OS = "el8" %}
-{% elif context.get("/configuration/BaseOS") in ("rhel9", "rocky9") %}
-  {% set GW_OS = "el9" %}
-{% elif context.get("/configuration/BaseOS") == "ubuntu2204" %}
-  {% set GW_OS = "ubuntu2204" %}
-{% elif context.get("/configuration/BaseOS") == "ubuntu2404" %}
-  {% set GW_OS = "ubuntu2404" %}
-{% else %}
-  exit_fail "Unsupported BaseOS: {{ context.get("/configuration/BaseOS") }}"
+{% set _dcv_base_os = context.get("/configuration/BaseOS") %}
+{% set GW_OS = context.get("/system/dcv/family_map/connection_gateway/" ~ _dcv_base_os)
+               or context.get("/system/dcv/family_map/default/" ~ _dcv_base_os) %}
+{% if not GW_OS %}
+  exit_fail "No DCV package family mapped for base OS {{ _dcv_base_os }}. Add it under system.dcv.family_map.default in default_config.yml"
 {% endif %}
 
 if [[ ${MACHINE} == "x86_64" ]]; then
@@ -77,21 +83,28 @@ else
   exit_fail "Unsupported architecture: ${MACHINE}"
 fi
 
+if [[ -z "${GW_URL}" ]]; then
+    exit_fail "No DCV Connection Gateway artifact configured at system.dcv.connection_gateway.{{ GW_OS }}.${MACHINE} (base OS {{ _dcv_base_os }})"
+fi
+
 if ! verify_package_installed nice-dcv-connection-gateway; then
     log_info "Downloading and installing DCV Gateway from ${GW_URL}"
     file_download --download-url="{{context.get("/system/dcv/gpg_key_url")}}" --save-as="NICE-GPG-KEY"
-    {% if context.get("/configuration/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+    {% set _dcv_gw_format = context.get("/system/dcv/family_format/" ~ GW_OS) %}
+    {% if _dcv_gw_format == "deb" %}
         gpg --import NICE-GPG-KEY
         file_download --download-url="${GW_URL}" --save-as="nice-dcv-connection-gateway.deb" --sha256-checksum="${GW_SHA256}"
         if ! packages_install_file ./nice-dcv-connection-gateway.deb; then
             exit_fail "Unable to Install NICE DCV Connection Gateway package. Please check the logs for more details."
         fi
-    {% else %}
+    {% elif _dcv_gw_format == "rpm" %}
         rpm --import "NICE-GPG-KEY"
         file_download --download-url="${GW_URL}" --save-as="nice-dcv-connection-gateway.rpm" --sha256-checksum="${GW_SHA256}"
         if ! packages_install_file ./nice-dcv-connection-gateway.rpm; then
             exit_fail "Unable to Install NICE DCV Connection Gateway package. Please check the logs for more details."
         fi
+    {% else %}
+        exit_fail "No packaging format for DCV family {{ GW_OS }}. Add it under system.dcv.family_format in default_config.yml"
     {% endif %}
 else
     log_info "DCV Connection Gateway already installed, skipping installation"
@@ -103,20 +116,10 @@ fi
 # inside the DCV Server tgz, so we download the matching server bundle and
 # install only the web-viewer subpackage from it.
 log_info "Installing DCV Web Viewer for browser-facing connections"
-{% if context.get("/configuration/BaseOS") == "amazonlinux2" %}
-  {% set DCV_SERVER_OS_TGZ = "al2" %}
-{% elif context.get("/configuration/BaseOS") == "amazonlinux2023" %}
-  {% set DCV_SERVER_OS_TGZ = "al2023" %}
-{% elif context.get("/configuration/BaseOS") in ("rhel8", "rocky8") %}
-  {% set DCV_SERVER_OS_TGZ = "el8" %}
-{% elif context.get("/configuration/BaseOS") in ("rhel9", "rocky9") %}
-  {% set DCV_SERVER_OS_TGZ = "el9" %}
-{% elif context.get("/configuration/BaseOS") == "ubuntu2204" %}
-  {% set DCV_SERVER_OS_TGZ = "ubuntu2204" %}
-{% elif context.get("/configuration/BaseOS") == "ubuntu2404" %}
-  {% set DCV_SERVER_OS_TGZ = "ubuntu2404" %}
-{% else %}
-  exit_fail "Unsupported BaseOS for DCV Web Viewer: {{ context.get("/configuration/BaseOS") }}"
+{# The web viewer ships inside the DCV Server tgz, so it uses the server family. #}
+{% set DCV_SERVER_OS_TGZ = context.get("/system/dcv/family_map/default/" ~ _dcv_base_os) %}
+{% if not DCV_SERVER_OS_TGZ %}
+  exit_fail "No DCV package family mapped for base OS {{ _dcv_base_os }}. Add it under system.dcv.family_map.default in default_config.yml"
 {% endif %}
 
 
@@ -128,13 +131,19 @@ else
     DCV_SERVER_SHA256="{{ context.get("/system/dcv/" ~ DCV_SERVER_OS_TGZ ~ "/x86_64/sha256") }}"
 fi
 
+if [[ -z "${DCV_SERVER_URL}" ]]; then
+    exit_fail "No DCV Server artifact configured at system.dcv.{{ DCV_SERVER_OS_TGZ }}.${MACHINE}, needed for the web viewer (base OS {{ _dcv_base_os }})"
+fi
 
 file_download --download-url="${DCV_SERVER_URL}" --save-as="${DCV_STAGING}/dcv-server.tgz" --sha256-checksum="${DCV_SERVER_SHA256}"
 tar -xzf "${DCV_STAGING}/dcv-server.tgz" -C "${DCV_STAGING}"
-{% if context.get("/configuration/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+{% set _dcv_wv_format = context.get("/system/dcv/family_format/" ~ DCV_SERVER_OS_TGZ) %}
+{% if _dcv_wv_format == "deb" %}
     WEB_VIEWER_PKG=$(find "${DCV_STAGING}" -name "nice-dcv-web-viewer*.deb" | head -1)
-{%else %}
+{% elif _dcv_wv_format == "rpm" %}
     WEB_VIEWER_PKG=$(find "${DCV_STAGING}" -name "nice-dcv-web-viewer*.rpm" | head -1)
+{% else %}
+    exit_fail "No packaging format for DCV family {{ DCV_SERVER_OS_TGZ }}. Add it under system.dcv.family_format in default_config.yml"
 {% endif %}
 
 if [[ -n "${WEB_VIEWER_PKG}" ]]; then
@@ -153,8 +162,272 @@ BACKEND_NLB_DNS=$(aws_cli ssm get-parameter --name "/edh/${EDH_CLUSTER_ID}/dcv/b
 GATEWAY_TO_BROKER_PORT=$(aws_cli ssm get-parameter --name "/edh/${EDH_CLUSTER_ID}/dcv/broker/gateway_port" --query 'Parameter.Value' --output text 2>/dev/null || echo "8447")
 FRONTEND_NLB_DNS=$(aws_cli ssm get-parameter --name "/edh/${EDH_CLUSTER_ID}/dcv/frontend_nlb_dns" --query 'Parameter.Value' --output text)
 
-# Generate self-signed TLS cert for the gateway with proper SAN.
 mkdir -p /etc/dcv-connection-gateway/certs
+
+# ---- Operator-provided TLS cert (never stack-owned; see design doc) ----
+# A single shared on-host apply-cert core is installed at
+# /usr/local/sbin/edh-dcv-cert-apply.sh and driven two ways:
+#   - here at first boot (--boot mode: validate + atomic-write, NO reload since
+#     the gateway service is started later in this script)
+#   - by a systemd timer (default mode: sha-gated; on change validate + atomic
+#     swap + `systemctl reload` + verify + rollback-on-failure). cert-file/
+#     cert-key-file are Requires-Restart=No so the reload does not disrupt
+#     existing sessions.
+# Validate-before-place: cert+key parse, public keys match, not expired, SAN
+# covers the expected stream hostname (wildcard-aware). On first-boot failure:
+# strict -> exit_fail; else warn + fall back to self-signed so streaming stays up.
+GW_CERT_SECRET_ARN=$(aws_cli ssm get-parameter --name "/edh/${EDH_CLUSTER_ID}/tls_certs/dcv_gateway/secret_arn" --query 'Parameter.Value' --output text 2>/dev/null || echo "")
+GW_CERT_STRICT=$(aws_cli ssm get-parameter --name "/edh/${EDH_CLUSTER_ID}/tls_certs/dcv_gateway/strict" --query 'Parameter.Value' --output text 2>/dev/null || echo "false")
+GW_CERT_PROVIDER=$(aws_cli ssm get-parameter --name "/edh/${EDH_CLUSTER_ID}/tls_certs/dcv_gateway/provider" --query 'Parameter.Value' --output text 2>/dev/null || echo "")
+OPERATOR_CERT_APPLIED="false"
+
+# Install the shared apply-cert script (self-contained: reads region/cluster
+# from /etc/environment and its config from the /edh/<cluster>/dcv/gateway/*
+# SSM params; uses the aws CLI directly since bootstrap shell wrappers are not
+# available to a systemd-invoked script).
+cat > /usr/local/sbin/edh-dcv-cert-apply.sh <<'EDH_CERT_APPLY_EOF'
+#!/bin/bash
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# edh-dcv-cert-apply.sh -- apply an operator-provided TLS cert to the DCV
+# Connection Gateway from Secrets Manager. Shared core for first-boot and the
+# rotation timer.
+#   --boot  : validate + atomic-write cert files, do NOT reload (gateway not up)
+#   (none)  : timer mode -- sha-gated; on change validate + swap + reload + verify
+# Exit codes: 0 applied/unchanged, 10 not-configured, 20 invalid/unavailable,
+#             30 reload/verify failed (rolled back), 2 environment error.
+set -uo pipefail
+
+CERT_DIR="/etc/dcv-connection-gateway/certs"
+APPLIED_SHA="${CERT_DIR}/.applied.sha"
+MODE="${1:-timer}"
+
+log() { logger -t edh-dcv-cert "$*" 2>/dev/null || true; echo "[edh-dcv-cert] $*"; }
+
+if [[ -r /etc/environment ]]; then set -a; . /etc/environment; set +a; fi
+REGION="${AWS_DEFAULT_REGION:-${AWS_REGION:-}}"
+CID="${EDH_CLUSTER_ID:-}"
+if [[ -z "${REGION}" || -z "${CID}" ]]; then
+    log "ERROR: AWS_DEFAULT_REGION/EDH_CLUSTER_ID not set in /etc/environment"
+    exit 2
+fi
+
+_aws() { aws --region "${REGION}" "$@"; }
+_ssm() { _aws ssm get-parameter --name "$1" --query 'Parameter.Value' --output text 2>/dev/null || echo ""; }
+
+SECRET_ARN="$(_ssm "/edh/${CID}/tls_certs/dcv_gateway/secret_arn")"
+HOST="$(_ssm "/edh/${CID}/tls_certs/dcv_gateway/hostname")"
+PROVIDER="$(_ssm "/edh/${CID}/tls_certs/dcv_gateway/provider" | tr '[:upper:]' '[:lower:]')"
+if [[ -z "${SECRET_ARN}" ]]; then
+    log "no operator cert configured (no secret ARN); nothing to do"
+    exit 10
+fi
+if [[ "${PROVIDER}" == "self_signed" ]]; then
+    log "provider is self_signed; leaving the current cert in place"
+    exit 10
+fi
+
+# Wildcard-aware SAN match (single leftmost-label wildcard).
+san_covers() {
+    local h="${1,,}"; shift
+    local s
+    for s in "$@"; do
+        s="${s,,}"
+        [[ "${s}" == "${h}" ]] && return 0
+        if [[ "${s}" == \*.* ]]; then
+            local sd="${s#\*.}" hd="${h#*.}"
+            [[ "${h}" == *.* && "${hd}" == "${sd}" ]] && return 0
+        fi
+    done
+    return 1
+}
+
+rollback() {
+    if [[ -s "${CERT_DIR}/cert.pem.bak" && -s "${CERT_DIR}/key.pem.bak" ]]; then
+        mv -f "${CERT_DIR}/cert.pem.bak" "${CERT_DIR}/cert.pem"
+        mv -f "${CERT_DIR}/key.pem.bak" "${CERT_DIR}/key.pem"
+        systemctl reload dcv-connection-gateway 2>/dev/null || true
+        log "rolled back to previous cert"
+    fi
+}
+
+# Scratch under a root-only base rather than world-writable /tmp: this runs as
+# root (at boot and from a systemd timer) and stages private key material, so a
+# name an unprivileged user can predict in /tmp is a name they can pre-create as
+# a symlink for a root write to follow (CWE-377). /run is root-owned on every
+# systemd distribution EDH supports. TMPDIR is deliberately ignored so an
+# inherited environment cannot redirect the result, and mktemp gets a full path
+# template rather than -t for the same reason.
+#
+# This mirrors edh_temp_dir in templates/linux/common/temp_files.sh.j2, which
+# cannot be reused here: that helper is a Jinja include rendered into bootstrap
+# user_data, whereas everything in this heredoc becomes a standalone script at
+# /usr/local/sbin/edh-dcv-cert-apply.sh with its own shell.
+_edh_scratch_dir() {
+    local _base="/run/edh" _path
+    # Both candidate parents are root-only, so a symlink here could only have
+    # been placed by root -- but refuse rather than follow it.
+    if [[ -L "${_base}" ]]; then
+        log "ERROR: ${_base} is a symlink; refusing to use it for scratch"
+        return 1
+    fi
+    # A tmpfiles.d entry from another package can create /run/edh owned by a
+    # service user, who could then plant symlinks inside it.
+    if [[ -e "${_base}" ]] && [[ "$(stat -c '%U' "${_base}" 2>/dev/null)" != "root" ]]; then
+        log "ERROR: ${_base} exists and is not owned by root; refusing to use it for scratch"
+        return 1
+    fi
+    if ! mkdir -p "${_base}" 2>/dev/null; then
+        log "ERROR: unable to create ${_base}"
+        return 1
+    fi
+    chmod 700 "${_base}" 2>/dev/null
+    if ! _path=$(mktemp -d "${_base}/edh.XXXXXXXXXX"); then
+        log "ERROR: mktemp -d failed under ${_base}"
+        return 1
+    fi
+    chmod 700 "${_path}"
+    echo "${_path}"
+}
+
+TMP="$(_edh_scratch_dir)" || exit 2
+trap 'rm -rf "${TMP}"' EXIT
+
+SJ="$(_aws secretsmanager get-secret-value --secret-id "${SECRET_ARN}" --query 'SecretString' --output text 2>/dev/null || echo "")"
+[[ -z "${SJ}" ]] && { log "NOTICE: secret ${SECRET_ARN} not populated yet; leaving current cert in place"; exit 21; }
+printf '%s' "${SJ}" | jq -r '.cert_pem // empty' > "${TMP}/cert.pem" 2>/dev/null || true
+printf '%s' "${SJ}" | jq -r '.key_pem // empty'  > "${TMP}/key.pem"  2>/dev/null || true
+[[ -s "${TMP}/cert.pem" && -s "${TMP}/key.pem" ]] || { log "NOTICE: secret has no cert_pem/key_pem yet; leaving current cert in place"; exit 21; }
+openssl x509 -in "${TMP}/cert.pem" -noout 2>/dev/null || { log "ERROR: cert_pem does not parse"; exit 20; }
+openssl pkey -in "${TMP}/key.pem" -noout 2>/dev/null || { log "ERROR: key_pem does not parse"; exit 20; }
+_cp="$(openssl x509 -in "${TMP}/cert.pem" -noout -pubkey 2>/dev/null | openssl md5 2>/dev/null)"
+_kp="$(openssl pkey -in "${TMP}/key.pem" -pubout 2>/dev/null | openssl md5 2>/dev/null)"
+[[ -n "${_cp}" && "${_cp}" == "${_kp}" ]] || { log "ERROR: cert/key mismatch (public keys differ)"; exit 20; }
+openssl x509 -in "${TMP}/cert.pem" -noout -checkend 0 2>/dev/null || { log "ERROR: cert expired"; exit 20; }
+if [[ -n "${HOST}" ]]; then
+    _sl="$(openssl x509 -in "${TMP}/cert.pem" -noout -ext subjectAltName 2>/dev/null)"
+    mapfile -t _sans < <(printf '%s\n' "${_sl}" | tr ',' '\n' | sed -n 's/.*DNS:[[:space:]]*\([^,]*\).*/\1/p' | tr -d ' ')
+    if ! san_covers "${HOST}" "${_sans[@]:-}"; then
+        log "ERROR: cert SAN does not cover expected stream hostname ${HOST} (SAN: ${_sl})"
+        exit 20
+    fi
+else
+    log "WARN: no hostname configured; skipping SAN-vs-expected check"
+fi
+
+NEW_SHA="$(sha256sum "${TMP}/cert.pem" | awk '{print $1}')"
+OLD_SHA="$(cat "${APPLIED_SHA}" 2>/dev/null || echo "")"
+if [[ "${NEW_SHA}" == "${OLD_SHA}" && -s "${CERT_DIR}/cert.pem" ]]; then
+    log "cert unchanged (sha ${NEW_SHA:0:12}); no-op"
+    exit 0
+fi
+
+# Backup current, then atomic swap into place.
+if [[ -s "${CERT_DIR}/cert.pem" && -s "${CERT_DIR}/key.pem" ]]; then
+    cp -f "${CERT_DIR}/cert.pem" "${CERT_DIR}/cert.pem.bak"
+    cp -f "${CERT_DIR}/key.pem" "${CERT_DIR}/key.pem.bak"
+fi
+install -m 600 "${TMP}/cert.pem" "${CERT_DIR}/.cert.pem.new"
+install -m 600 "${TMP}/key.pem"  "${CERT_DIR}/.key.pem.new"
+chown dcvcgw:dcvcgw "${CERT_DIR}/.cert.pem.new" "${CERT_DIR}/.key.pem.new" 2>/dev/null || true
+mv -f "${CERT_DIR}/.cert.pem.new" "${CERT_DIR}/cert.pem"
+mv -f "${CERT_DIR}/.key.pem.new"  "${CERT_DIR}/key.pem"
+log "applied operator cert (sha ${NEW_SHA:0:12}) from ${SECRET_ARN}"
+
+# First boot: gateway service is started later by the bootstrap; do not reload.
+if [[ "${MODE}" == "--boot" ]]; then
+    echo "${NEW_SHA}" > "${APPLIED_SHA}"
+    exit 0
+fi
+
+# Timer mode: hot-reload only if the service is running, then verify.
+if systemctl is-active --quiet dcv-connection-gateway; then
+    if ! systemctl reload dcv-connection-gateway 2>/dev/null; then
+        log "ERROR: systemctl reload failed; rolling back"
+        rollback
+        exit 30
+    fi
+    sleep 2
+    _ok=1
+    timeout 5 bash -c ': </dev/tcp/127.0.0.1/8989' 2>/dev/null || _ok=0
+    if [[ -n "${HOST}" ]]; then
+        _served="$(echo | openssl s_client -connect 127.0.0.1:8443 -servername "${HOST}" 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null)"
+        _newfp="$(openssl x509 -in "${CERT_DIR}/cert.pem" -noout -fingerprint -sha256 2>/dev/null)"
+        [[ -n "${_served}" && "${_served}" == "${_newfp}" ]] || _ok=0
+    fi
+    if [[ "${_ok}" != "1" ]]; then
+        log "ERROR: post-reload verify failed; rolling back"
+        rollback
+        exit 30
+    fi
+    log "reloaded + verified new cert"
+fi
+echo "${NEW_SHA}" > "${APPLIED_SHA}"
+exit 0
+EDH_CERT_APPLY_EOF
+chmod 750 /usr/local/sbin/edh-dcv-cert-apply.sh
+
+cat > /etc/systemd/system/edh-dcv-cert-apply.service <<'EDH_CERT_SVC_EOF'
+[Unit]
+Description=EDH DCV gateway TLS cert apply (poll secret + hot reload on change)
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/environment
+SuccessExitStatus=10 21
+ExecStart=/usr/local/sbin/edh-dcv-cert-apply.sh
+EDH_CERT_SVC_EOF
+
+cat > /etc/systemd/system/edh-dcv-cert-apply.timer <<'EDH_CERT_TMR_EOF'
+[Unit]
+Description=Poll for DCV gateway TLS cert rotation and hot-reload on change
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=10min
+[Install]
+WantedBy=timers.target
+EDH_CERT_TMR_EOF
+
+systemctl daemon-reload 2>/dev/null || true
+
+if [[ -n "${GW_CERT_SECRET_ARN}" ]]; then
+    if ! verify_package_installed jq; then packages_install jq; fi
+    systemctl enable --now edh-dcv-cert-apply.timer 2>/dev/null || \
+        log_warning "Failed to enable edh-dcv-cert-apply.timer; runtime cert rotation will not auto-apply"
+    /usr/local/sbin/edh-dcv-cert-apply.sh --boot
+    _gw_cert_rc=$?
+    # Strict: wait for the issuer to populate the secret rather than self-sign.
+    if [[ ${_gw_cert_rc} -eq 21 && "${GW_CERT_STRICT,,}" == "true" && "${GW_CERT_PROVIDER,,}" =~ ^(acm|acm_acme|letsencrypt)$ ]]; then
+        for _gw_wait in $(seq 1 40); do
+            log_info "Waiting for the gateway certificate secret (${_gw_wait}/40)"
+            sleep 30
+            /usr/local/sbin/edh-dcv-cert-apply.sh --boot
+            _gw_cert_rc=$?
+            [[ ${_gw_cert_rc} -ne 21 ]] && break
+        done
+        if [[ ${_gw_cert_rc} -eq 21 ]]; then
+            exit_fail "Gateway certificate secret still empty after 20 minutes and Config.tls_certs.dcv_gateway.strict=true"
+        fi
+    fi
+    if [[ ${_gw_cert_rc} -eq 0 ]]; then
+        OPERATOR_CERT_APPLIED="true"
+    elif [[ ${_gw_cert_rc} -eq 10 || ${_gw_cert_rc} -eq 21 ]]; then
+        log_info "No gateway TLS certificate configured; self-signing. The rotation timer applies one once it is set."
+    elif [[ ${_gw_cert_rc} -eq 20 ]]; then
+        if [[ "${GW_CERT_STRICT,,}" == "true" ]]; then
+            exit_fail "Operator TLS cert invalid and Config.tls_certs.dcv_gateway.strict=true -- refusing to fall back to self-signed"
+        fi
+        log_warning "Operator TLS cert invalid/unavailable; falling back to self-signed (browser cert warning). Set strict=true to hard-fail instead."
+    else
+        log_warning "Operator TLS cert not applied (rc=${_gw_cert_rc}); using self-signed."
+    fi
+fi
+
+# Generate self-signed TLS cert for the gateway with proper SAN (only when no
+# valid operator-provided cert was applied above).
+if [[ "${OPERATOR_CERT_APPLIED}" != "true" ]]; then
 log_info "Generating self-signed TLS certificate for DCV Connection Gateway"
 log_info "Cert will include SAN for: ${FRONTEND_NLB_DNS}"
 
@@ -176,7 +449,10 @@ fi
 
 log_info "Cert SAN inputs: DNS=${FRONTEND_NLB_DNS} IP=${INSTANCE_PRIVATE_IP}"
 
-cat > /tmp/dcv-gw-san.cnf <<SAN_EOF
+# A private file, not a fixed /tmp path: this runs as root, and openssl
+# reads this config back, so a swapped file would choose the SANs.
+SAN_CNF=$(edh_temp_file) || exit_fail "Unable to stage the openssl SAN config for the gateway certificate"
+cat > "${SAN_CNF}" <<SAN_EOF
 [req]
 default_bits       = 4096
 prompt             = no
@@ -204,12 +480,12 @@ SAN_EOF
 if ! openssl req -x509 -new -newkey rsa:4096 -nodes -days 825 \
     -keyout /etc/dcv-connection-gateway/certs/key.pem \
     -out /etc/dcv-connection-gateway/certs/cert.pem \
-    -config /tmp/dcv-gw-san.cnf -extensions req_ext; then
-    rm -f /tmp/dcv-gw-san.cnf
+    -config "${SAN_CNF}" -extensions req_ext; then
+    rm -f "${SAN_CNF}"
     exit_fail "openssl req failed for self-signed cert"
 
 fi
-rm -f /tmp/dcv-gw-san.cnf
+rm -f "${SAN_CNF}"
 
 # Belt-and-suspenders: openssl can return 0 in some odd error paths,
 # so verify the files actually exist before chmod/chown glob-expand.
@@ -218,6 +494,7 @@ if [[ ! -s /etc/dcv-connection-gateway/certs/cert.pem ]] || \
     ls -la /etc/dcv-connection-gateway/certs/ || true
     exit_fail "openssl reported success but cert/key files are missing or empty"
 fi
+fi  # end: self-signed generation (skipped when an operator cert was applied)
 
 chmod 600 /etc/dcv-connection-gateway/certs/*.pem
 chown dcvcgw:dcvcgw /etc/dcv-connection-gateway/certs/*.pem
@@ -279,8 +556,15 @@ systemctl start dcv-connection-gateway
 # Install + start CloudWatch Agent for host-level metrics (mem, swap,
 # disk, procstat). Config in SSM at
 # /edh/${EDH_CLUSTER_ID}/cwagent/dcv-host-config. Best-effort.
+# Best-effort for real: packages_install is fatal after its retries, and
+# amazon-cloudwatch-agent is not in Ubuntu's archive at all (it ships as a
+# downloaded deb), so asking for it unconditionally killed the gateway boot.
 if ! verify_package_installed amazon-cloudwatch-agent-ctl; then
-    packages_install amazon-cloudwatch-agent
+    if packages_available amazon-cloudwatch-agent; then
+        packages_install amazon-cloudwatch-agent
+    else
+        log_warning "amazon-cloudwatch-agent is not published for this distro; host metrics will be unavailable"
+    fi
 fi
 
 if command -v amazon-cloudwatch-agent-ctl >/dev/null 2>&1; then

@@ -32,6 +32,24 @@ from constructs import Construct
 FUNCTIONS_DIR = "../functions"  # asset path convention used by cdk_construct.py (from installer/resources/src)
 
 
+def _cluster_tags_json(scope: Construct) -> str:
+    """Stack-level cluster tags as JSON for a Lambda that writes SSM parameters.
+
+    CDK tags only the resources it declares, and these Lambdas write parameters
+    the installer deliberately excludes from BulkSSMWriter, so the tags have to
+    travel to them.
+    """
+    _tags = getattr(scope, "cluster_tags", None) or []
+    return json.dumps(
+        [
+            {"Key": _t.get("Key"), "Value": _t.get("Value")}
+            for _t in _tags
+            if _t.get("Key")
+        ],
+        separators=(",", ":"),
+    )
+
+
 def resources_mirroring(
     scope: Construct,
     cluster_id: str,
@@ -86,9 +104,10 @@ def resources_mirroring(
         )
     )
     # SSM: rewrite only owned config keys (D5 pipe-string repoint).
+    # AddTagsToResource because put_parameter rejects Tags when Overwrite=True.
     executor_role.add_to_policy(
         iam.PolicyStatement(
-            actions=["ssm:PutParameter"],
+            actions=["ssm:PutParameter", "ssm:AddTagsToResource"],
             resources=[
                 f"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter/edh/{cluster_id}/*"
             ],
@@ -108,6 +127,7 @@ def resources_mirroring(
         "MIRROR_BUCKET": mirror_bucket_name,
         "CLUSTER_ID": cluster_id,
         "MIRROR_S3_SOURCES": "true" if mirror_s3_sources else "false",
+        "CLUSTER_TAGS": _cluster_tags_json(scope),
     }
     if mirror_region:  # D15: region-explicit S3 IO
         executor_env["MIRROR_REGION"] = mirror_region
@@ -170,9 +190,10 @@ def resources_mirroring(
                             "Retry": [
                                 {
                                     "ErrorEquals": ["States.ALL"],
-                                    "IntervalSeconds": 10,
-                                    "MaxAttempts": 2,
+                                    "IntervalSeconds": 30,
+                                    "MaxAttempts": 4,
                                     "BackoffRate": 2.0,
+                                    "MaxDelaySeconds": 240,
                                 }
                             ],
                             "Catch": [
@@ -285,7 +306,7 @@ def resources_mirroring(
     # prefix, so the controller's existing ssm:GetParameter* grant reads it and the
     # config auditor syncs it into the cache rather than reporting it as drift.
     trigger_role.add_to_policy(iam.PolicyStatement(
-        actions=["ssm:PutParameter"],
+        actions=["ssm:PutParameter", "ssm:AddTagsToResource"],
         resources=[
             f"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:parameter"
             f"/edh/{cluster_id}/_resources_mirroring/*"
@@ -322,6 +343,7 @@ def resources_mirroring(
             "RUN_RECORD_KEY": (
                 f"/edh/{cluster_id}/_resources_mirroring/last_run"
             ),
+            "CLUSTER_TAGS": _cluster_tags_json(scope),
         },
         log_group=scope.generate_log_group(name="ResourceMirrorTriggerLambda"),
     )

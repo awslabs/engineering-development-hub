@@ -5,7 +5,7 @@ import json
 import logging
 from datetime import datetime, timezone
 
-from flask import request, session
+from flask import request, session, g
 from flask_restful import Resource, reqparse
 from flask_babel import gettext as _
 
@@ -16,6 +16,7 @@ from utils.token_service import (
     create_token,
     count_active_user_tokens,
     load_token_policy,
+    mint_allowed_for_token_type,
     validate_permissions_structure,
 )
 from utils.error import SocaError
@@ -44,13 +45,13 @@ class UserTokens(Resource):
             required: true
             schema:
               type: string
-            description: SOCA username for authentication
+            description: EDH username for authentication
           - name: X-EDH-TOKEN
             in: header
             required: true
             schema:
               type: string
-            description: SOCA authentication token
+            description: EDH authentication token
         responses:
           '200':
             description: Token list retrieved successfully
@@ -168,13 +169,13 @@ class UserTokens(Resource):
             required: true
             schema:
               type: string
-            description: SOCA username for authentication
+            description: EDH username for authentication
           - name: X-EDH-TOKEN
             in: header
             required: true
             schema:
               type: string
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:
@@ -252,7 +253,7 @@ class UserTokens(Resource):
                     message:
                       type: string
           '403':
-            description: Path blocked by admin policy
+            description: Path blocked by admin policy, or the caller authenticated with a scoped token
             content:
               application/json:
                 schema:
@@ -285,6 +286,10 @@ class UserTokens(Resource):
                           hint:
                             type: string
         """
+        _mint_allowed = mint_allowed_for_token_type(token_type=g.get("token_type"))
+        if _mint_allowed.success is not True:
+            return _mint_allowed.as_flask()
+
         user = request.headers.get("X-EDH-USER") or session.get("user")
         if not user:
             return SocaError.CLIENT_MISSING_PARAMETER(parameter="user").as_flask()

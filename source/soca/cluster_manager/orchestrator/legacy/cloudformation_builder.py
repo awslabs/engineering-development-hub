@@ -13,7 +13,6 @@
 import base64
 import os
 import sys
-import re
 
 from troposphere import GetAtt
 from troposphere import Ref, Template
@@ -51,6 +50,7 @@ import pathlib
 from utils.config import SocaConfig
 from utils.jinjanizer import SocaJinja2Generator
 from utils.cast import SocaCastEngine
+from utils.user_data import clean_user_data
 from utils.version import __version__
 
 import logging
@@ -69,23 +69,6 @@ from utils.subprocess_client import SocaSubprocessClient
 # FIXME TODO - ExtraConfig / API / versioning?
 ec2_client = get_boto(service_name="ec2").message
 logger = logging.getLogger("soca_logger")
-
-
-def clean_user_data(text_to_remove: list, data: str) -> str:
-    _ec2_user_data = data
-    for _t in text_to_remove:
-        _ec2_user_data = re.sub(f"{_t}", "", _ec2_user_data, flags=re.IGNORECASE)
-
-    # Remove leading spaces
-    _ec2_user_data = re.sub(r"^[ \t]+", "", _ec2_user_data, flags=re.MULTILINE)
-
-    # Remove lines that start with '#' but not '#!'
-    _ec2_user_data = re.sub(r"^(?!#!)#.*\n?", "", _ec2_user_data, flags=re.MULTILINE)
-
-    # Finally remove blank lines
-    _ec2_user_data = re.sub(r"^\s*\n", "", _ec2_user_data, flags=re.MULTILINE)
-
-    return _ec2_user_data
 
 
 class CustomResourceSendAnonymousMetrics(AWSCustomObject):
@@ -242,12 +225,8 @@ def main(**params):
             )
         else:
             _user_data = clean_user_data(
-                text_to_remove=[
-                    "# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.",
-                    "# SPDX-License-Identifier: Apache-2.0",
-                ],
-                data=_render_user_data.get("message"),
-            )
+                data=_render_user_data.get("message")
+            ).message
 
         # Create bootstrap setup invoked by user data
         # Create directory structure

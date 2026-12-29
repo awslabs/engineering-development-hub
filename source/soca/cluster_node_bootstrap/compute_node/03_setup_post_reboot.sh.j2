@@ -97,11 +97,14 @@ fi
 
     # Mount an existing FSx for Lustre filesystem ID
     {% elif context.get("/job/JobResources", {}).get("fsx_lustre", "").startswith("fs-") %}
-      log_info "detected Existing FSx ID {{context.get('/job/JobResources', {}).get('fsx_lustre', False)}}  for Lustre specific to this job"
-      mount_fsx_lustre --mount-target=context.get("/job/JobResources", {}).get("fsx_lustre", False) --mount-path="${FSX_LUSTRE_MOUNT_PATH}"
+      log_info "detected Existing FSx ID "{{ context.get('/job/JobResources', {}).get('fsx_lustre', False) | sh_quote }}" for Lustre specific to this job"
+      mount_fsx_lustre --mount-target={{ context.get('/job/JobResources', {}).get('fsx_lustre', False) | sh_quote }} --mount-path="${FSX_LUSTRE_MOUNT_PATH}"
 
     {% else %}
-        log_warning "fsx_lustre must be either true (for ephemeral) or an existing FSxL filesystem ID (fs-xxxx) for this job. Detected {{ context.get('/job/JobResources', {}).get('fsx_lustre', False) }}"
+        # sh_quote: this arm reports a value that matched neither accepted form, and
+        # the job owner chooses it. Command substitution expands inside double
+        # quotes, so the value is emitted as a quoted literal and never as script.
+        log_warning "fsx_lustre must be either true (for ephemeral) or an existing FSxL filesystem ID (fs-xxxx) for this job. Detected "{{ context.get('/job/JobResources', {}).get('fsx_lustre', False) | sh_quote }}
     {% endif %}
     
     # Include FSxL client tuning pre-reboot
@@ -109,11 +112,17 @@ fi
 {% endif %}
 
 # Disable HyperThreading
-{% if not context.get("/job/JobResources", {}).get("ht_support", False) %}
+# NOT for dcv_node: a virtual desktop gets its thread count from EC2
+# CpuOptions at launch (helpers/vdi_cpu_options.py), so there is no sibling
+# left to offline here. Offlining one anyway makes the hibernation image write
+# stall outright -- the instance sits in `stopping` until EC2 force-stops it
+# and the desktop returns as a cold boot with the session gone -- and the
+# sysfs write does not survive a reboot, so it cannot be relied on either.
+{% if context.get("/job/NodeType") != "dcv_node" and not context.get("/job/JobResources", {}).get("ht_support", False) %}
   {% include "templates/linux/disable_hyperthreading.sh.j2" %}
 {% endif %}
 
-{% if context.get("/job/BaseOS") in ["ubuntu2204", "ubuntu2404"] %}
+{% if context.get("/job/BaseOS") in ["ubuntu2204", "ubuntu2404", "ubuntu2604"] %}
   # Fix for Ubuntu - https://forum.snapcraft.io/t/11209
   {% include "templates/linux/snap_fix_homedirectory.sh.j2" %}
 {% endif %}
@@ -165,7 +174,9 @@ else
    {% include "templates/linux/shared_storage/fsx/lustre/client_tuning_postmount.sh.j2" %}
 {% endif %}
 
-{% if not context.get("/job/JobResources", {}).get("ht_support", False)  %}
+{# Second call, after the GPU-driver reboot path. Same dcv_node exclusion as #}
+{# the one above, for the same reason. #}
+{% if context.get("/job/NodeType") != "dcv_node" and not context.get("/job/JobResources", {}).get("ht_support", False)  %}
   {% include "templates/linux/disable_hyperthreading.sh.j2" %}
 {% endif %}
 

@@ -43,11 +43,11 @@ function install_dcv_vdi_monitoring () {
 
     {% if context.get("/job/BaseOS") in ("amazonlinux2", "amazonlinux2023") %}
       local CWA_OS="amazon_linux"; local CWA_EXT="rpm"
-    {% elif context.get("/job/BaseOS") in ("rhel7", "rhel8", "rhel9", "rocky8", "rocky9") %}
+    {% elif context.get("/job/BaseOS") in ("rhel7", "rhel8", "rhel9", "rhel10", "rocky8", "rocky9", "rocky10") %}
       local CWA_OS="redhat";       local CWA_EXT="rpm"
     {% elif context.get("/job/BaseOS") == "centos7" %}
       local CWA_OS="centos";       local CWA_EXT="rpm"
-    {% elif context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+    {% elif context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
       local CWA_OS="ubuntu";       local CWA_EXT="deb"
     {% else %}
       log_warning "CW Agent not packaged for this BaseOS — skipping CW Agent install"
@@ -66,14 +66,30 @@ function install_dcv_vdi_monitoring () {
               -e "s/%os%/${CWA_OS}/g" \
               -e "s/%architecture%/${CWA_ARCH}/g" \
               -e "s/%ext%/${CWA_EXT}/g")
-      pushd /tmp
-      file_download --download-url="${CWA_URL}" --save-as="amazon-cloudwatch-agent.${CWA_EXT}"
-      if [[ "${CWA_EXT}" == "deb" ]]; then
-        DEBIAN_FRONTEND=noninteractive dpkg -i ./amazon-cloudwatch-agent.deb || apt-get -f install -y
+      # Staged in a private directory, not /tmp: the package is installed by
+      # root with rpm/dpkg, which run scriptlets, and this download carries no
+      # checksum to detect a swapped file.
+      local CWA_STAGING
+      # Skip only the install on failure: the agent configuration and the
+      # metrics collector below still need to run.
+      if CWA_STAGING=$(edh_temp_dir); then
+        pushd "${CWA_STAGING}"
+        # Both calls in the subshell: file_download and packages_install_file
+        # each end in exit_fail (file_download.sh.j2 when every URL fails,
+        # packages_exec_command after its retries), and a monitoring agent
+        # must not abort a VDI bootstrap. The exit is confined so the warning
+        # below is reachable and the agent configuration and metrics collector
+        # further down still run.
+        if ! (
+          file_download --download-url="${CWA_URL}" --save-as="amazon-cloudwatch-agent.${CWA_EXT}" \
+            && packages_install_file "./amazon-cloudwatch-agent.${CWA_EXT}"
+        ); then
+          log_warning "CloudWatch agent download or install failed; continuing without it"
+        fi
+        popd
       else
-        rpm -U ./amazon-cloudwatch-agent.rpm
+        log_warning "Unable to stage the CloudWatch agent download; skipping the CW Agent install"
       fi
-      popd
     fi
   else
     log_info "amazon-cloudwatch-agent already installed"
@@ -154,11 +170,29 @@ CWAGENT_EOF
 
   mkdir -p "${COLLECTOR_DIR}"
 
-  if [[ ! -x "${COLLECTOR_VENV}/bin/python3" ]]; then
+  # Guard on pip, not python3: a failed `python3 -m venv` still leaves
+  # bin/python3 behind, so a retry would skip creation with pip still absent.
+  if [[ ! -x "${COLLECTOR_VENV}/bin/pip" ]]; then
     log_info "Creating venv for DCV streaming collector"
+{%- if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
+    # Debian and Ubuntu ship ensurepip in a separate package.
+    if packages_available python3-venv; then
+      packages_install python3-venv
+    fi
+{%- endif %}
+    rm -rf "${COLLECTOR_VENV}"
     python3 -m venv "${COLLECTOR_VENV}"
-    "${COLLECTOR_VENV}/bin/pip" install --quiet --upgrade pip
-    "${COLLECTOR_VENV}/bin/pip" install --quiet boto3
+  fi
+
+  if [[ ! -x "${COLLECTOR_VENV}/bin/pip" ]]; then
+    log_warning "Unable to build ${COLLECTOR_VENV}; DCV streaming metrics collector not installed"
+    return 0
+  fi
+
+  "${COLLECTOR_VENV}/bin/pip" install --quiet --upgrade pip
+  if ! "${COLLECTOR_VENV}/bin/pip" install --quiet boto3; then
+    log_warning "Unable to install boto3 into ${COLLECTOR_VENV}; DCV streaming metrics collector not installed"
+    return 0
   fi
 
   # The collector script itself ships as a sibling .j2 rendered by the

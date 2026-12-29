@@ -25,6 +25,11 @@
 {% include "templates/linux/common/wrapper_awscli.sh.j2" %}
 {% include "templates/linux/common/wrapper_imds.sh.j2" %}
 
+# Set before awscli.sh.j2, which stages its download here
+EDH_BOOTSTRAP_ASSETS_FOLDER="/root/edh_bootstrap_$(instance_id)"
+# First boot: tested now because awscli.sh.j2 creates the folder
+if [[ -d "${EDH_BOOTSTRAP_ASSETS_FOLDER}" ]]; then EDH_BOOTSTRAP_FIRST_RUN="false"; else EDH_BOOTSTRAP_FIRST_RUN="true"; fi
+
 # Load packages management functions
 {% include "templates/linux/system_packages/packages_management.sh.j2" %}
 
@@ -46,7 +51,7 @@ PRE_FILESYSTEM_MOUNT_LOGS_FOLDER="/root/edh_bootstrap_$(instance_id)/logs"
 # <hostname>/<instance_id>: a hostname can be reused by a replacement instance. Must match
 # the default EDH_BOOTSTRAP_LOGS_FOLDER in 02_setup.sh, which 03_setup_post_reboot logs to.
 POST_FILESYSTEM_MOUNT_LOGS_FOLDER="{{ context.get("/job/BootstrapPath") }}/$(hostname -s)/$(instance_id)"
-BOOTSTRAP_ASSETS_PATH="/root/edh_bootstrap_$(instance_id)"
+BOOTSTRAP_ASSETS_PATH="${EDH_BOOTSTRAP_ASSETS_FOLDER}"
 
 # When BootstrapTemplateCache is enabled, SESSION_ENV_S3 points at the
 # per-session prefix containing the small 00_session_env.sh file with
@@ -68,7 +73,7 @@ SESSION_ENV_S3="{{ context.get("/job/SessionEnvS3Location", "") }}"
     S3_BUCKET_REGION=$(curl -s --head {{ context.get("/configuration/S3Bucket") }}.s3.amazonaws.com | grep bucket-region | awk '{print $2}' | tr -d '\r\n')
 {% endif %}
 
-if [[ ! -d "${BOOTSTRAP_ASSETS_PATH}" ]]; then
+if [[ "${EDH_BOOTSTRAP_FIRST_RUN}" == "true" ]]; then
     log_info "First user data execution, downloading bootstrap sequence"    
     log_info "Downloading Bootstrap script"
     aws_cli s3 --region ${S3_BUCKET_REGION} sync {{ context.get("/job/BootstrapScriptsS3Location") }} ${BOOTSTRAP_ASSETS_PATH}

@@ -120,7 +120,7 @@
                                                     <h5>{{ _("Supported Variables (case-sensitive)") }}</h5>
                                                       <ul>
                                                           <li>
-                                                              <kbd>{%raw%}{{ EDH_USER }}{%endraw%}</kbd> {{ _("Name of the current SOCA user requesting the target node") }}
+                                                              <kbd>{%raw%}{{ EDH_USER }}{%endraw%}</kbd> {{ _("Name of the current EDH user requesting the target node") }}
                                                           </li>
                                                           <li>
                                                               <kbd>{%raw%}{{ EDH_NODE_INSTANCE_PRIVATE_IP }}{%endraw%}</kbd> {{ _("Private IP of the target node") }}
@@ -237,11 +237,11 @@
                                                 <div class="form-group form-check">
                                                     <input type="checkbox" class="form-check-input" name="verif" id="verif"
                                                            required>
-                                                    <label class="form-check-label" for="verif">{{ _("I am sure I want to unregister this Software Stack from SOCA") }}</label>
+                                                    <label class="form-check-label" for="verif">{{ _("I am sure I want to unregister this Software Stack from EDH") }}</label>
                                                 </div>
                                                 <div class="d-flex justify-content-center">
                                                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                                                    <button type="submit" class="btn btn-danger mr-2">{{ _("Unregister Software Stack from SOCA") }}
+                                                    <button type="submit" class="btn btn-danger mr-2">{{ _("Unregister Software Stack from EDH") }}
                                                     </button>
                                                     <button type="button" class="btn btn-primary" onclick="submitEditForm()">{{ _("Edit Software Stack") }}</button>
 

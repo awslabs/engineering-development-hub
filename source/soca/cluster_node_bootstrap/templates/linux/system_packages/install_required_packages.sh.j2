@@ -11,6 +11,11 @@
 {% include "templates/linux/system_packages/epel.sh.j2" %}
 {% include "templates/linux/system_packages/universe.sh.j2" %}
 
+# Defines configure_hibernation_smt for every base OS, and
+# configure_hibernation_swap for the ones where EDH enables the hibernation
+# agent itself; both are called from the post-install block below.
+{% include "templates/linux/system_packages/configure_hibernation.sh.j2" %}
+
 function system_packages_install {
   log_info "# Begin: Install/Update Required Linux Packages"
   # Will Create a lock file to avoid re-installing packages if bootstrap has already been executed
@@ -28,7 +33,7 @@ function system_packages_install {
 
     # NVIDIA GPU Ubuntu nodes: hold the rolling linux-aws kernel metas so a later apt step can't jump the major kernel line and break the pinned GRID DKMS build (also triggers the hold-aware meta strip below).
     local EDH_GPU_MANUFACTURER=""
-    {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+    {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
       # Detect NVIDIA dependency-free via PCI vendor id (populated at boot, no AWS CLI); fall back to the instance-type API.
       if grep -qi 0x10de /sys/bus/pci/devices/*/vendor 2>/dev/null; then
         EDH_GPU_MANUFACTURER="NVIDIA"
@@ -62,17 +67,26 @@ function system_packages_install {
     {% elif context.get("/job/BaseOS") == "rhel9" %}
       {% include "templates/linux/system_packages/os/rhel9.sh.j2" %}
 
+    {% elif context.get("/job/BaseOS") == "rhel10" %}
+      {% include "templates/linux/system_packages/os/rhel10.sh.j2" %}
+
     {% elif context.get("/job/BaseOS") == "rocky8" %}
       {% include "templates/linux/system_packages/os/rocky8.sh.j2" %}
 
     {% elif context.get("/job/BaseOS") == "rocky9" %}
       {% include "templates/linux/system_packages/os/rocky9.sh.j2" %}
 
+    {% elif context.get("/job/BaseOS") == "rocky10" %}
+      {% include "templates/linux/system_packages/os/rocky10.sh.j2" %}
+
     {% elif context.get("/job/BaseOS") == "ubuntu2204" %}
       {% include "templates/linux/system_packages/os/ubuntu2204.sh.j2" %}
 
     {% elif context.get("/job/BaseOS") == "ubuntu2404" %}
       {% include "templates/linux/system_packages/os/ubuntu2404.sh.j2" %}
+
+    {% elif context.get("/job/BaseOS") == "ubuntu2604" %}
+      {% include "templates/linux/system_packages/os/ubuntu2604.sh.j2" %}
 
     {% else %}
       exit_fail "System Packages Installer: Unrecognized base os: {{ context.get('/job/BaseOS') }}"
@@ -84,7 +98,7 @@ function system_packages_install {
     # Avoid kernel update if Lustre is on the mount table as lustre-client is kernel specific.
     if cat /etc/fstab | grep -q lustre; then
       log_info "Lustre filesystem found in /etc/fstab. Removing kernel from package update to avoid version mismatch with lustre-client version"
-      {%  if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+      {%  if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
         log_info "Detected Debian distro, removing linux-aws from the package list"
         REMOVE_PKGS+=(linux-aws)
       {% else %}
@@ -94,8 +108,9 @@ function system_packages_install {
     fi
 
     # NVIDIA GPU Ubuntu nodes: install the pinned kernel series meta for in-series security patches (SSM override; default is the OS's grid-supported line: 6.17 noble / 6.8 jammy). Rolling meta already held above.
-    {%  if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
-      {% set _grid_kernel_series = "6.17" if context.get("/job/BaseOS") == "ubuntu2404" else "6.8" %}
+    {%  if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
+      {# No default: a new Ubuntu must declare its line here rather than inherit jammy's. #}
+      {% set _grid_kernel_series = {"ubuntu2204": "6.8", "ubuntu2404": "6.17", "ubuntu2604": "7.0"}[context.get("/job/BaseOS")] %}
       if [[ "${EDH_GPU_MANUFACTURER}" == *NVIDIA* ]]; then
         # Skip the series meta if Lustre already pulled linux-aws (lustre-client is kernel-specific); the apt-mark hold above still blocks the major-line jump.
         if printf '%s\n' "${REMOVE_PKGS[@]}" | grep -qx "linux-aws"; then
@@ -118,14 +133,9 @@ function system_packages_install {
     # Create file to bypass package installation if we create an AMI from this machine
     touch ${PACKAGES_ALREADY_INSTALLED_FILE_LOCK}
 
-    # Post Install commands
-    {% if context.get("/job/BaseOS") in ("rhel8", "rocky8", "rhel9", "rocky9") %}
-      systemctl enable hibinit-agent
-    {% endif %}
-
     # Check if machine will run a newer reboot post reboot, and if yes, force reboot now
     local CURRENT_KERNEL=$(uname -r)
-    {%  if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+    {%  if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
         # Best-effort detection of the kernel that will be used on next reboot
         # Ubuntu usually selects the latest installed kernel unless GRUB has been modified (so if you did, simply comment out this section or make sure NEXT_BOOT_KERNEL points to the kernel name)
         # Worst case: you get a free reboot.
@@ -149,6 +159,86 @@ function system_packages_install {
   else
     log_info "Existing Package log ${PACKAGES_ALREADY_INSTALLED_FILE_LOCK} found. Bypassing package installation steps. Remove this file if you have modified the list of package to install"
   fi
+
+  # Hibernation setup, deliberately OUTSIDE the package install block above so
+  # it runs on EVERY launch.
+  #
+  # ${PACKAGES_ALREADY_INSTALLED_FILE_LOCK} is written once, at the end of the
+  # first package install, and then baked into any AMI captured from that node
+  # -- which is precisely what EDH's own software stack feature does
+  # (api/v1/dcv/save_and_shutdown.py, then create_images_for_stopped_captures
+  # in the session state watcher). Nothing removes it on the way: the sysprep
+  # engine in helpers/golden_image_sysprep.py is Windows-only and returns
+  # skipped_linux for a Linux image. So a desktop launched from a captured
+  # stack takes the `else` branch above, and anything placed inside the block
+  # never runs for it.
+  #
+  # Inside the block, the swapfile target was therefore whichever value was
+  # baked into the image -- sized for the instance that produced it, or the
+  # packaged 4 GB -- while the launch path still enables HibernationOptions.
+  # The user is promised a hibernating desktop whose guest cannot write the
+  # image, which fails the way an unconfigured guest always has: ~20 minutes in
+  # `stopping`, a force-stop, and a cold boot with the session gone.
+  #
+  # Running it per launch is also what makes a resized desktop correct. The
+  # swapfile has to hold the RAM of THIS instance, not of the one the image was
+  # captured from, so re-reading MemTotal on every boot is the point rather
+  # than a side effect.
+  #
+  # Both calls are idempotent. configure_hibernation_swap rewrites
+  # target-size-mb from the current MemTotal whether the key is live, commented
+  # out or absent, and configure_hibernation_smt reinstalls its sleep hook in
+  # place -- so a stack captured before either changed picks up the current
+  # version instead of keeping a stale one.
+  #
+  # Known limit, not fixed here: on a launch from a captured stack the agent is
+  # already enabled in the image, so it can allocate from the baked config
+  # before this rewrites it. The corrected size then takes effect from the
+  # following boot. Closing that needs the agent ordered after bootstrap, which
+  # is a change to the unit rather than to this template.
+  {% if context.get("/job/BaseOS") in ("rhel8", "rocky8", "rhel9", "rocky9") %}
+    {% if context.get("/job/NodeType") == "dcv_node" and context.get("/job/HibernationEnabled") in (True, "true", "True") %}
+    # Size the swap before the unit is enabled, so the first boot that runs the
+    # agent already has a swapfile large enough to hold RAM.
+    #
+    # Gated on BOTH node type and the launch's own hibernation decision,
+    # because this writes a RAM-SIZED swapfile and only a hibernating desktop
+    # has root volume reserved to hold it:
+    #
+    #   NodeType -- this template is shared. compute_node/02_setup.sh.j2
+    #   includes it, and it is also rendered for login and PCS nodes. None of
+    #   those hibernate and nothing reserves the space for them, so a 384 GiB
+    #   compute node would have lost 384 GiB of root filesystem to a file it
+    #   can never use.
+    #
+    #   HibernationEnabled -- a desktop launched with hibernation off gets no
+    #   RAM-equal root reservation either, because helpers/vdi_root_volume.py
+    #   applies that only when the launch qualifies. Sizing its swap to RAM
+    #   would overrun the volume the same way.
+    #
+    # The value is accepted as a bool or its string spellings: soca_parameters
+    # reaches the renderer as Python objects today, but this key is only ever
+    # read here and a stringified True must not silently disable the feature.
+    configure_hibernation_swap
+    {% endif %}
+    # Deliberately NOT gated on node type: enabling the agent on every
+    # rhel/rocky node is pre-existing behaviour from before this change. Left
+    # alone, those nodes keep the agent at its packaged 4 GB default, which is
+    # exactly what they had before. Narrowing that is a separate decision about
+    # the HPC path.
+    #
+    # It moved out of the install block with the sizing it pairs with. On a
+    # launch from a captured stack the unit is already enabled in the image, so
+    # this is a no-op there; running it unconditionally just means the enable
+    # no longer depends on which branch the install took.
+    systemctl enable hibinit-agent
+  {% endif %}
+  # Needed on every base OS: 03_setup_post_reboot.sh offlines every CPU thread
+  # sibling on a desktop launched without ht_support, and a hibernation image
+  # write cannot complete in that state. Installs a systemd system-sleep hook,
+  # so it covers every later hibernation rather than only the current boot.
+  configure_hibernation_smt
+
   log_info "End: Install/Update Required Linux Packages"
 }
 system_packages_install

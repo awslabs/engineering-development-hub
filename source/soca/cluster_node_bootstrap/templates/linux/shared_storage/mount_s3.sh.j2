@@ -38,7 +38,7 @@
         # they are installed by name here instead. Each is guarded because an
         # already-satisfied dependency must not cost a package manager
         # transaction on every node that mounts a bucket.
-        {% if context.get("/job/BaseOS") not in ("ubuntu2204", "ubuntu2404") %}
+        {% if context.get("/job/BaseOS") not in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
           if ! verify_package_installed fuse; then
             log_info "Installing mount-s3 dependency fuse"
             packages_install fuse

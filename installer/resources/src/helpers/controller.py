@@ -26,6 +26,7 @@ from helpers import (
     storage as storage_helper,
     user_data as user_data_helper,
 )
+from helpers.ami_launch_probe import PROBE_REJECTED
 import pathlib
 import logging
 
@@ -371,6 +372,35 @@ def controller(
         subnet_id=launch_subnet_id,
     )
 
+    # The controller resolves its own AMI (soca_resources["ami_id"]) after
+    # select_best_instance() discarded the one it returned, so this pair has not
+    # been probed yet.
+    _root_device_name: str = scope.return_ebs_volume_name(
+        base_os=user_specified_variables.base_os
+    )
+    _configured_volume_size: int = get_config_key(
+        key_name="Config.controller.volume_size",
+        expected_type=int,
+        required=False,
+        default=200,
+    )
+    _ami_probe = scope.probe_instance_against_ami(
+        instance_type=scope._instance_type,
+        image_id=scope.soca_resources["ami_id"],
+        region=user_specified_variables.region,
+        root_device_name=_root_device_name,
+        volume_size=_configured_volume_size,
+    )
+    if _ami_probe.get("verdict") == PROBE_REJECTED:
+        raise ValueError(
+            f"AMI {scope.soca_resources['ami_id']} cannot launch on "
+            f"{scope._instance_type}, needed to deploy the controller "
+            f"({_ami_probe.get('code')}: {_ami_probe.get('message')}). Set "
+            f"Config.controller.instance_type to a type this AMI permits, or "
+            f"Config.controller.ami.{scope._instance_arch} to a different image."
+        )
+    _volume_size: int = _ami_probe.get("volume_size") or _configured_volume_size
+
     # LTD == LaunchTemplateData
     _ltd = ec2.CfnLaunchTemplate.LaunchTemplateDataProperty(
         instance_type=scope._instance_type,
@@ -381,17 +411,10 @@ def controller(
         image_id=scope.soca_resources["ami_id"],
         block_device_mappings=[
             ec2.CfnLaunchTemplate.BlockDeviceMappingProperty(
-                device_name=scope.return_ebs_volume_name(
-                    base_os=user_specified_variables.base_os
-                ),
+                device_name=_root_device_name,
                 ebs=ec2.CfnLaunchTemplate.EbsProperty(
                     volume_type=_volume_type_str,
-                    volume_size=get_config_key(
-                        key_name="Config.controller.volume_size",
-                        expected_type=int,
-                        required=False,
-                        default=200,
-                    ),
+                    volume_size=_volume_size,
                     iops=_volume_iops if _volume_iops else None,
                     throughput=_volume_throughput if _volume_throughput else None,
                     encrypted=True,

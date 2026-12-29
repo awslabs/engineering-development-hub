@@ -74,6 +74,37 @@
                                     </div>
                                 </p>
                                 {% else %}
+                                <style>
+                                    /* Faded until hovered, same affordance file_explorer.html uses for
+                                       its edit pencil (a grey fa icon in an anchor with a tooltip). It
+                                       opens the same rename modal the hamburger menu item does, so there
+                                       is one rename path and not two. */
+                                    .vdi-rename-pencil { opacity: 0.3; color: inherit; text-decoration: none; flex: 0 0 auto; transition: opacity 0.15s ease-in-out; }
+                                    .vdi-rename-pencil:hover, .vdi-rename-pencil:focus { opacity: 1; color: inherit; text-decoration: none; }
+                                    /* Titles can be 64 characters now, and a CJK or emoji title is wider
+                                       per character than the old [a-zA-Z0-9] one, so the name gets an
+                                       ellipsis rather than pushing the pencil and the menu out of the
+                                       card. The full title stays available as a tooltip. */
+                                    .vdi-session-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+                                    /* The card header is a flex row: OS icon, title, menu. Every flex
+                                       item shrinks by default and the squeeze is shared out in
+                                       proportion to content width, so a long title compressed the
+                                       hamburger and its caret into each other instead of ellipsing
+                                       itself. Pinning the two fixed-size children makes the title the
+                                       only thing that can give, which is what the ellipsis needs.
+                                       Scoped to the VDI grid so other pages' card headers are
+                                       untouched. */
+                                    .vdi-card-grid .card-header > i,
+                                    .vdi-card-grid .card-header > .dropdown { flex: 0 0 auto; }
+                                </style>
+                                {% macro vdi_session_title(session_data, card_uuid, show_uuid) %}
+                                {# dir="auto" on the title ONLY: the first strong character picks the
+                                   direction, so a Hebrew or Arabic title renders right-to-left without
+                                   flipping the pencil, the id line or the card around it. The modal
+                                   headers need no equivalent -- they read "Rename <title>", so the
+                                   leading English already sets the paragraph direction. #}
+                                <span style="display:flex; flex:1 1 auto; flex-direction:column; align-items:center; justify-content:center; line-height:1.15; min-width:0;"><span style="display:inline-flex; align-items:baseline; gap:0.3rem; max-width:100%; min-width:0;"><span class="vdi-session-title" dir="auto" title="{{ session_data.session_name }}">{{ session_data.session_name }}</span><a class="vdi-rename-pencil" style="cursor:pointer" data-bs-toggle="modal" data-bs-target="#rename-{{ card_uuid }}" data-toggle="tooltip" data-placement="top" title="{{ _("Rename this desktop") }}" aria-label="{{ _("Rename this desktop") }}"><i class="fa-solid fa-pen" style="font-size:0.72em;"></i></a></span>{% if show_uuid %}<small class="text-muted" style="font-size:0.68rem; font-weight:400; opacity:0.55;" title="{{ session_data.session_uuid }}">{{ session_data.session_uuid[:8] }}</small>{% endif %}</span>
+                                {% endmacro %}
                                 <div class="row mt-5 vdi-card-grid" data-vdi-cols="{{ vdi_cards_per_row | default(3) }}">
                                     {% for session_data in user_sessions.values() %}
                                         {% set DCV_CARD_UUID = 'dcvUserSessionCard-' ~ session_data.session_uuid ~ '-' ~ session_data.instance_base_os %}
@@ -84,14 +115,14 @@
                                         <div class="card shadow h-100{% if session_data.is_spot %} border-warning border-2{% elif session_data.active_grants_count > 0 %} border-info border-2{% endif %}">
                                             <!-- card header -->
                                             {% if session_data.session_state in ['pending', 'placing'] %}
-                                            {% set DISPLAY_MODALS = ["terminate", "details", "schedule"] %}
+                                            {% set DISPLAY_MODALS = ["terminate", "details", "schedule", "rename"] %}
                                                 <h5 class="card-header d-flex justify-content-between" style="display: flex; align-items: center; justify-content: space-between">
                                                     {% if session_data.os_family == "windows" %}
                                                     <i class="fa-brands fa-windows"> </i>
                                                     {% else %}
                                                     <i class="fa-brands fa-linux"> </i>
                                                     {% endif %}
-                                                    <span style="display:flex; flex:1 1 auto; flex-direction:column; align-items:center; justify-content:center; line-height:1.15; min-width:0;">{{ session_data.session_name }}{% if show_session_uuid_tile %}<small class="text-muted" style="font-size:0.68rem; font-weight:400; opacity:0.55;" title="{{ session_data.session_uuid }}">{{ session_data.session_uuid[:8] }}</small>{% endif %}</span>
+                                                    {{ vdi_session_title(session_data, DCV_CARD_UUID, show_session_uuid_tile) }}
                                                         <div class="dropdown">
                                                             <button class="btn dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">
                                                               <i class="fa-solid fa-bars"></i>
@@ -104,6 +135,8 @@
                                                                   <a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#terminate-{{ DCV_CARD_UUID }}"><i class="fa-solid fa-trash-can"></i> {{ _("Delete Desktop") }}</a>
                                                                   <li><hr class="dropdown-divider"></li>
                                                                   {% if session_data.is_spot %}<a class="dropdown-item" style="color: #b3bcc5 !important;" data-toggle="tooltip" data-placement="top" title="{{ _("Spot VDI sessions cannot be paused or scheduled - they run until interrupted or manually terminated") }}"><i class="fa-regular fa-clock"></i> {{ _("Schedule") }}</a>{% else %}<a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#schedule-{{ DCV_CARD_UUID }}"><i class="fa-regular fa-clock"></i> {{ _("Schedule") }}</a>{% endif %}
+                                                                  <a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#rename-{{ DCV_CARD_UUID }}"><i class="fa-solid fa-pen"></i> {{ _("Rename Desktop") }}</a>
+                                                                  <a class="dropdown-item" style="cursor: pointer" onclick="launchSimilarTo('{{ session_data.session_uuid }}')" title="{{ _("Open the launch form pre-filled with this desktop's setup") }}"><i class="fa-solid fa-clone"></i> {{ _("Launch Similar Desktop") }}</a>
                                                                   <a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#details-{{ DCV_CARD_UUID }}"><i class="fa-solid fa-magnifying-glass"></i> {{ _("View Details") }}</a>
                                                                   <a class="dropdown-item" style="color: #7A7A7A; cursor: pointer" href="/virtual_desktops/{{ session_data.session_uuid }}/timeline"><i class="fa-solid fa-timeline"></i> {{ _("View Timeline") }}</a>
                                                               </li>
@@ -111,14 +144,14 @@
                                                           </div>
                                                 </h5>
                                             {% elif session_data.session_state in ['stopping', 'interrupting', 'interrupted'] %}
-                                            {% set DISPLAY_MODALS = ["terminate", "details", "schedule"] %}
+                                            {% set DISPLAY_MODALS = ["terminate", "details", "schedule", "rename"] %}
                                                 <h5 class="card-header d-flex justify-content-between" style="display: flex; align-items: center; justify-content: space-between">
                                                     {% if session_data.os_family == "windows" %}
                                                     <i class="fa-brands fa-windows"> </i>
                                                     {% else %}
                                                     <i class="fa-brands fa-linux"> </i>
                                                     {% endif %}
-                                                    {{ session_data.session_name }}
+                                                    {{ vdi_session_title(session_data, DCV_CARD_UUID, show_session_uuid_tile) }}
                                                         <div class="dropdown">
                                                             <button class="btn dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">
                                                               <i class="fa-solid fa-bars"></i>
@@ -131,6 +164,8 @@
                                                                   <a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#terminate-{{ DCV_CARD_UUID }}"><i class="fa-solid fa-trash-can"></i> {{ _("Delete Desktop") }}</a>
                                                                   <li><hr class="dropdown-divider"></li>
                                                                   {% if session_data.is_spot %}<a class="dropdown-item" style="color: #b3bcc5 !important;" data-toggle="tooltip" data-placement="top" title="{{ _("Spot VDI sessions cannot be paused or scheduled - they run until interrupted or manually terminated") }}"><i class="fa-regular fa-clock"></i> {{ _("Schedule") }}</a>{% else %}<a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#schedule-{{ DCV_CARD_UUID }}"><i class="fa-regular fa-clock"></i> {{ _("Schedule") }}</a>{% endif %}
+                                                                  <a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#rename-{{ DCV_CARD_UUID }}"><i class="fa-solid fa-pen"></i> {{ _("Rename Desktop") }}</a>
+                                                                  <a class="dropdown-item" style="cursor: pointer" onclick="launchSimilarTo('{{ session_data.session_uuid }}')" title="{{ _("Open the launch form pre-filled with this desktop's setup") }}"><i class="fa-solid fa-clone"></i> {{ _("Launch Similar Desktop") }}</a>
                                                                   <a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#details-{{ DCV_CARD_UUID }}"><i class="fa-solid fa-magnifying-glass"></i> {{ _("View Details") }}</a>
                                                                   <a class="dropdown-item" style="color: #7A7A7A; cursor: pointer" href="/virtual_desktops/{{ session_data.session_uuid }}/timeline"><i class="fa-solid fa-timeline"></i> {{ _("View Timeline") }}</a>
                                                               </li>
@@ -138,21 +173,25 @@
                                                           </div>
                                                 </h5>
                                             {% elif session_data.session_state == 'stopped' %}
-                                                {% set DISPLAY_MODALS = ["terminate", "details", "start", "modify", "schedule"] %}
+                                                {% set DISPLAY_MODALS = ["terminate", "details", "start", "modify", "schedule", "rename"] %}
                                                 <h5 class="card-header d-flex justify-content-between" style="display: flex; align-items: center; justify-content: space-between">
                                                     {% if session_data.os_family == "windows" %}
                                                     <i class="fa-brands fa-windows"> </i>
                                                     {% else %}
                                                     <i class="fa-brands fa-linux"> </i>
                                                     {% endif %}
-                                                    <span style="display:flex; flex:1 1 auto; flex-direction:column; align-items:center; justify-content:center; line-height:1.15; min-width:0;">{{ session_data.session_name }}{% if show_session_uuid_tile %}<small class="text-muted" style="font-size:0.68rem; font-weight:400; opacity:0.55;" title="{{ session_data.session_uuid }}">{{ session_data.session_uuid[:8] }}</small>{% endif %}</span>
+                                                    {{ vdi_session_title(session_data, DCV_CARD_UUID, show_session_uuid_tile) }}
                                                     <div class="dropdown">
                                                         <button class="btn dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">
                                                           <i class="fa-solid fa-bars"></i>
                                                         </button>
                                                         <ul class="dropdown-menu">
                                                           <li>
-                                                              <a class="dropdown-item" style="cursor: pointer" href="/virtual_desktops/start?session_uuid={{session_data.session_uuid}}"><i class="fa-solid fa-play"></i> {{ _("Start Desktop") }}</a>
+                                                              <form method="post" action="/virtual_desktops/start" class="m-0">
+                                                                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                                                  <input type="hidden" name="session_uuid" value="{{ session_data.session_uuid }}">
+                                                                  <button type="submit" class="dropdown-item" style="cursor: pointer"><i class="fa-solid fa-play"></i> {{ _("Start Desktop") }}</button>
+                                                              </form>
                                                               {% if allow_saved_desktops %}<a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#saveandshutdownmodal-{{ DCV_CARD_UUID }}" title="{{ _('Capture a resumable image, then terminate this desktop') }}"><i class="fa-solid fa-floppy-disk"></i> {{ _("Save & Shut Down") }}</a>{% endif %}
                                                               
                                                               <a class="dropdown-item" style="color: #b3bcc5 !important;" data-toggle="tooltip" data-placement="top" title="{{ _("Your virtual desktop is already stopped") }}"><i class="fa-solid fa-pause"></i> {{ _("Pause Desktop") }}</a>
@@ -160,6 +199,8 @@
                                                               <a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#terminate-{{ DCV_CARD_UUID }}"><i class="fa-solid fa-trash-can"></i> {{ _("Delete Desktop") }}</a>
                                                               <li><hr class="dropdown-divider"></li>
                                                               {% if session_data.is_spot %}<a class="dropdown-item" style="color: #b3bcc5 !important;" data-toggle="tooltip" data-placement="top" title="{{ _("Spot VDI sessions cannot be paused or scheduled - they run until interrupted or manually terminated") }}"><i class="fa-regular fa-clock"></i> {{ _("Schedule") }}</a>{% else %}<a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#schedule-{{ DCV_CARD_UUID }}"><i class="fa-regular fa-clock"></i> {{ _("Schedule") }}</a>{% endif %}
+                                                              <a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#rename-{{ DCV_CARD_UUID }}"><i class="fa-solid fa-pen"></i> {{ _("Rename Desktop") }}</a>
+                                                              <a class="dropdown-item" style="cursor: pointer" onclick="launchSimilarTo('{{ session_data.session_uuid }}')" title="{{ _("Open the launch form pre-filled with this desktop's setup") }}"><i class="fa-solid fa-clone"></i> {{ _("Launch Similar Desktop") }}</a>
                                                               <a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#details-{{ DCV_CARD_UUID }}"><i class="fa-solid fa-magnifying-glass"></i> {{ _("View Details") }}</a>
                                                               <a class="dropdown-item" style="color: #7A7A7A; cursor: pointer" href="/virtual_desktops/{{ session_data.session_uuid }}/timeline"><i class="fa-solid fa-timeline"></i> {{ _("View Timeline") }}</a>
                                                           </li>
@@ -167,7 +208,7 @@
                                                       </div>
                                                 </h5>
                                             {% elif session_data.session_state in ['error', 'running'] %}
-                                                {% set DISPLAY_MODALS = ["terminate", "details", "stop", "schedule"] %}
+                                                {% set DISPLAY_MODALS = ["terminate", "details", "stop", "schedule", "rename"] %}
                                                 <h5 class="card-header d-flex justify-content-between" style="display: flex;align-items: center;justify-content: space-between">
                                                     {% if session_data.os_family == "windows" %}
                                                     <i class="fa-brands fa-windows"> </i>
@@ -175,7 +216,7 @@
                                                     <i class="fa-brands fa-linux"> </i>
                                                     {% endif %}
                                                     <span class="session-health-dot {% if session_data.session_state == 'error' %}health-red{% else %}health-grey{% endif %}" data-session-uuid="{{ session_data.session_uuid }}" data-ssm-ping="{{ session_data.ssm_ping_status | default('Unknown') }}" title="{% if session_data.session_state == 'error' %}Error{% else %}Unknown{% endif %}"></span>
-                                                    <span style="display:flex; flex:1 1 auto; flex-direction:column; align-items:center; justify-content:center; line-height:1.15; min-width:0;">{{ session_data.session_name }}{% if show_session_uuid_tile %}<small class="text-muted" style="font-size:0.68rem; font-weight:400; opacity:0.55;" title="{{ session_data.session_uuid }}">{{ session_data.session_uuid[:8] }}</small>{% endif %}</span>
+                                                    {{ vdi_session_title(session_data, DCV_CARD_UUID, show_session_uuid_tile) }}
                                                     <div class="dropdown">
                                                         <button class="btn dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">
                                                           <i class="fa-solid fa-bars"></i>
@@ -194,6 +235,8 @@
                                                               <a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#terminate-{{ DCV_CARD_UUID }}"><i class="fa-solid fa-trash-can"></i> {{ _("Delete Desktop") }}</a>
                                                               <li><hr class="dropdown-divider"></li>
                                                               {% if session_data.is_spot %}<a class="dropdown-item" style="color: #b3bcc5 !important;" data-toggle="tooltip" data-placement="top" title="{{ _("Spot VDI sessions cannot be paused or scheduled - they run until interrupted or manually terminated") }}"><i class="fa-regular fa-clock"></i> {{ _("Schedule") }}</a>{% else %}<a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#schedule-{{ DCV_CARD_UUID }}"><i class="fa-regular fa-clock"></i> {{ _("Schedule") }}</a>{% endif %}
+                                                              <a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#rename-{{ DCV_CARD_UUID }}"><i class="fa-solid fa-pen"></i> {{ _("Rename Desktop") }}</a>
+                                                              <a class="dropdown-item" style="cursor: pointer" onclick="launchSimilarTo('{{ session_data.session_uuid }}')" title="{{ _("Open the launch form pre-filled with this desktop's setup") }}"><i class="fa-solid fa-clone"></i> {{ _("Launch Similar Desktop") }}</a>
                                                               <a class="dropdown-item" style="cursor: pointer" data-bs-toggle="modal" data-bs-target="#details-{{ DCV_CARD_UUID }}"><i class="fa-solid fa-magnifying-glass"></i> {{ _("View Details") }}</a>
                                                               <a class="dropdown-item" style="color: #7A7A7A; cursor: pointer" href="/virtual_desktops/{{ session_data.session_uuid }}/timeline"><i class="fa-solid fa-timeline"></i> {{ _("View Timeline") }}</a>
                                                           </li>
@@ -328,7 +371,7 @@
                                                         <i class="fa-solid fa-3x {% if session_data.session_state == 'interrupting' %}fa-bolt{% else %}fa-hourglass-half{% endif %}"></i>
                                                         <p class="m-0">
                                                             <br>
-                                                            {% if session_data.session_state == 'interrupting' %}{{ _("Your session is being interrupted \u2014 saving your desktop. It will appear under Saved Desktops when ready.") }}{% else %}{{ _("Your virtual desktop is stopping. This may take a few minutes.") }}{% endif %}
+                                                            {% if session_data.session_state == 'interrupting' %}{{ _("Your session is being interrupted \u2014 saving your desktop. It will appear under Saved Desktops when ready.") }}{% elif session_data.support_hibernation %}{{ _("Your virtual desktop is hibernating. This may take a few minutes.") }}{% else %}{{ _("Your virtual desktop is stopping. This may take a few minutes.") }}{% endif %}
                                                         </p>
                                                     </div>
                                                 </div>
@@ -381,7 +424,9 @@
                                                     </div>
                                                     <hr>
                                                     <a href="https://aws.amazon.com/hpc/dcv/" target="_blank">{{ _("Amazon DCV") }}</a> {{ _("is running but EDH could not validate your session via") }} <code>dcv describe-session {{ session_data.session_uuid }}</code>.
-                                                    <br> {{ _("EDH tried to restart the session automatically, but was unable to do so. Please contact your EDH administrator for further troubleshooting.") }}
+                                                    {# Block set => Markup, so newstyle gettext keeps the link while escaping plain-string args. #}
+                                                    {% set _timeline_link %}<a href="/virtual_desktops/{{ session_data.session_uuid }}/timeline" class="alert-link">{{ _("View Timeline") }}</a>{% endset %}
+                                                    <br> {{ _("EDH tried to restart the session automatically, but was unable to do so. Click %(timeline_link)s to see the session history and the error message. Please contact your EDH administrator for further troubleshooting.", timeline_link=_timeline_link) }}
                                                     <hr>
                                                 </div>
                                             </div>
@@ -393,12 +438,20 @@
                                                             <i class="fa-solid fa-3x fa-pause"></i>
                                                             <p class="m-0">
                                                                 <br>
+                                                                {% if session_data.is_hibernated %}
+                                                                {{ _("Your virtual desktop is hibernated.") }}
+                                                                {% else %}
                                                                 {{ _("Your virtual desktop is stopped.") }}
+                                                                {% endif %}
                                                             </p>
                                                        </div>
                                                       <hr>
+                                                      {% if session_data.is_hibernated %}
+                                                      {{ _("Your open applications were written to disk and are restored when you start the desktop again. No compute charges apply while it is hibernated. Storage fees continue to apply.") }}
+                                                      {% else %}
                                                       The data remains available on the system without incurring compute charges. Storage fees continue to apply.
-                                                  {% if TERMINATE_STOPPED_SESSION > 0 %}
+                                                      {% endif %}
+                                                  {% if TERMINATE_STOPPED_SESSION > 0 and not session_data.is_hibernated %}
                                                  <hr>
                                                 <small class="text-muted">
                                                     {% trans n=TERMINATE_STOPPED_SESSION %}Your session will be automatically deleted <strong>after {{ n }} hour</strong> if you do not restart it.{% pluralize %}Your session will be automatically deleted <strong>after {{ n }} hours</strong> if you do not restart it.{% endtrans %}
@@ -457,7 +510,14 @@
                                                 {% endif %}
 
                                                 <div class="d-flex flex-wrap">
+                                                    {# A running desktop keeps the name the user chose alongside the
+                                                       type it landed on. By `running` the `placed` event has written
+                                                       the real type, so both are true. #}
+                                                    {% if session_data.capacity_group_name %}
+                                                    <span class="badge rounded-pill bg-secondary text-white mr-1 mb-1" data-toggle="tooltip" title="{{ _('Capacity group, and the instance type it placed on') }}"><i class="fas fa-layer-group me-1"></i>{{ session_data.capacity_group_name }} ({{ session_data.instance_type }})</span>
+                                                    {% else %}
                                                     <span class="badge rounded-pill bg-secondary text-white mr-1 mb-1" data-toggle="tooltip" title="{{ _('Instance Type') }}">{{ session_data.instance_type }}</span>
+                                                    {% endif %}
                                                     <span class="badge rounded-pill bg-secondary text-white mr-1 mb-1" data-toggle="tooltip" title="{{ _('Operating System') }}">{{ session_data.instance_base_os }}</span>
                                                     {% if session_data.instance_private_ip %}
                                                     <span class="badge rounded-pill bg-secondary text-white mr-1 mb-1 vdi-card-ip" style="cursor: pointer;" data-ip="{{ session_data.instance_private_ip }}" onclick="navigator.clipboard.writeText(this.dataset.ip || '')" data-toggle="tooltip" title="{{ _('Instance IP - Click to copy') }}"><span class="vdi-card-ip-value">{{ session_data.instance_private_ip }}</span> <i class="fa-regular fa-copy fa-xs"></i></span>
@@ -500,7 +560,21 @@
                                                 {% endif %}
                                             {% else %}
                                             <div class="card-footer">
+                                                    {# While `placing`, instance_type still holds the candidate at
+                                                       priority 1 and the walk may never reach it, so only the group
+                                                       is named. The `placed` event writes the real type AND flips
+                                                       placing->pending in one transaction, so from `pending` onward
+                                                       the type is true and the badge carries both: the group the
+                                                       user chose, and what it landed on. #}
+                                                    {% if session_data.capacity_group_name %}
+                                                      {% if session_data.session_state == 'placing' %}
+                                                    <span class="badge rounded-pill bg-secondary" style="color: white" data-toggle="tooltip" title="{{ _('Capacity group - an instance type is being selected from its priority list') }}"><i class="fas fa-layer-group me-1"></i>{{ session_data.capacity_group_name }}</span>
+                                                      {% else %}
+                                                    <span class="badge rounded-pill bg-secondary" style="color: white" data-toggle="tooltip" title="{{ _('Capacity group, and the instance type it placed on') }}"><i class="fas fa-layer-group me-1"></i>{{ session_data.capacity_group_name }} ({{ session_data.instance_type }})</span>
+                                                      {% endif %}
+                                                    {% else %}
                                                     <span class="badge rounded-pill bg-secondary" style="color: white">{{ session_data.instance_type }}</span>
+                                                    {% endif %}
                                                     <span class="badge rounded-pill bg-secondary" style="color: white">{{ session_data.instance_base_os }}</span>
                                                     {# Live IP pill: hidden until the EC2 identity is stamped during
                                                        provisioning, then the 30s compareStates poll un-hides + fills it
@@ -509,6 +583,45 @@
                                             </div>
                                             {% endif %}
                                             <!-- /card footer-->
+
+                                            {% if "rename" in DISPLAY_MODALS %}
+                                            <!-- modal Rename. Offered in every session state: the title is a
+                                                 description, nothing derives an identifier from it, and the
+                                                 rename is a single database write that leaves the running
+                                                 instance alone. See api/v1/dcv/rename_virtual_desktop. -->
+                                            <div class="modal fade" id="rename-{{DCV_CARD_UUID}}" tabindex="-1" role="dialog" aria-hidden="true">
+                                                  <div class="modal-dialog" role="document">
+                                                      <div class="modal-content">
+                                                          <div class="modal-header">
+                                                              <h5 class="modal-title">{{ _("Rename") }} {{ session_data.session_name }}</h5>
+                                                              <button type="button" class="close" data-bs-dismiss="modal" aria-label="{{ _("Close") }}">
+                                                                  <span aria-hidden="true">{{ _("&times;") }}</span>
+                                                              </button>
+                                                          </div>
+                                                          <div class="modal-body">
+                                                              <form method="post" action="/virtual_desktops/rename">
+                                                                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                                                  <input type="hidden" name="session_uuid" value="{{ session_data.session_uuid }}">
+                                                                  <div class="form-group">
+                                                                      <label for="rename_input-{{DCV_CARD_UUID}}" class="col-form-label"><i class="fa-solid fa-tag"></i> {{ _("Session Name") }}</label>
+                                                                      <div class="vdi-title-field">
+                                                                          <input id="rename_input-{{DCV_CARD_UUID}}" class="form-control vdi-title-input" data-counter="rename_count-{{DCV_CARD_UUID}}" dir="auto" type="text" name="session_name" value="{{ session_data.session_name }}" required autocomplete="off" aria-describedby="rename_count-{{DCV_CARD_UUID}}">
+                                                                          <small class="vdi-title-counter" id="rename_count-{{DCV_CARD_UUID}}" aria-live="polite"></small>
+                                                                      </div>
+                                                                  </div>
+                                                                  <div align="center" class="mt-3">
+                                                                      <button type="submit" class="btn btn-primary btn-icon-split">
+                                                                          <span class="icon text-white-50"><i class="fa-solid fa-pen"></i></span>
+                                                                          <span style="margin-top:5px;margin-right:10px; margin-left:10px">{{ _("Rename") }}</span>
+                                                                      </button>
+                                                                  </div>
+                                                              </form>
+                                                          </div>
+                                                      </div>
+                                                  </div>
+                                            </div>
+                                            <!-- /modal Rename -->
+                                            {% endif %}
 
                                             {% if "terminate" in DISPLAY_MODALS %}
                                                 <!-- modal Terminate -->
@@ -960,7 +1073,10 @@
                                                 {% else %}
                                                 <span class="badge rounded-pill bg-info text-white" title="{{ _('User Save & Shut Down capture') }}">{{ _("Saved") }}</span>
                                                 {% endif %}
-                                                {% if img.state == 'available' %}
+                                                {% if img.golden_locked %}
+                                                <span class="badge rounded-pill bg-primary text-white ml-1" title="{{ img.golden_lock_text }}"><i class="fa-solid fa-star mr-1"></i>{{ _("Golden Image") }}</span>
+                                                {% endif %}
+                                                {% if img.state == 'available' and not img.golden_locked %}
                                                 <div class="dropdown ml-2">
                                                     <button class="btn btn-sm dropdown-toggle p-0" type="button" data-bs-toggle="dropdown" aria-expanded="false"><i class="fa-solid fa-bars"></i></button>
                                                     <ul class="dropdown-menu dropdown-menu-end">
@@ -979,7 +1095,10 @@
                                                 {% if img.stack %}<span class="badge rounded-pill bg-secondary text-white mr-1 mb-1">{{ img.stack }}</span>{% endif %}
                                             </div>
                                             <p class="text-muted small mb-2">{{ _("captured") }} {{ img.captured }}{% if img.capture_duration %} &middot; {{ _("took") }} {{ img.capture_duration }}{% endif %}</p>
-                                            {% if img.state == 'available' %}
+                                            {% if img.golden_locked %}
+                                            <button class="btn btn-primary btn-sm" disabled><i class="fa-solid fa-star mr-1"></i>{{ _("Golden Image") }}</button>
+                                            <p class="small text-muted mt-2 mb-0">{{ img.golden_lock_text }}</p>
+                                            {% elif img.state == 'available' %}
                                             <button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#resumemodal-{{ img.id }}"><i class="fa-solid fa-play mr-1"></i>{{ _("Resume") }}</button>
                                             <!-- modal Resume (choose compatible instance type + capacity) -->
                                             <div class="modal fade" id="resumemodal-{{ img.id }}" tabindex="-1" role="dialog" aria-hidden="true">
@@ -997,6 +1116,11 @@
                                                                 <p class="small text-muted mb-3">
                                                                     {{ img.os }}{% if img.stack %} &middot; {{ img.stack }}{% endif %} &middot; {{ img.size_gib }} GiB &middot; {{ _("captured") }} {{ img.captured }}
                                                                 </p>
+                                                                <label for="resume-name-{{ img.id }}" class="small font-weight-bold mb-1 d-block">{{ _("Session Name") }}</label>
+                                                                <div class="vdi-title-field mb-3">
+                                                                    <input id="resume-name-{{ img.id }}" class="form-control vdi-title-input" data-counter="resume-name-count-{{ img.id }}" dir="auto" type="text" name="session_name" value="{{ img.name }}" required autocomplete="off" aria-describedby="resume-name-count-{{ img.id }}">
+                                                                    <small class="vdi-title-counter" id="resume-name-count-{{ img.id }}" aria-live="polite"></small>
+                                                                </div>
                                                                 <label class="small font-weight-bold mb-1 d-block">{{ _("Capacity") }}</label>
                                                                 <div class="btn-group btn-group-sm mb-3" role="group" aria-label="{{ _('capacity') }}">
                                                                     <button type="button" class="btn btn-outline-secondary active" onclick="edhResumeCap(this,'{{ img.id }}','false')">{{ _("On-Demand") }}</button>
@@ -1202,7 +1326,8 @@
                                         data.push({ label: '<span style="color:#000000;font-weight:bold;">' + escapeHtml(fam) + '</span>', id: '__fam_' + fam, disabled: true });
                                         groups[fam].forEach(function(tn){
                                             var t = byType[tn];
-                                            data.push({ value: tn, label: mkLabel(t), selected: (tn === origin) });
+                                            data.push({ value: tn, label: mkLabel(t), selected: (tn === origin),
+                                                customProperties: { searchText: tn + ' ' + fam } });
                                         });
                                     });
                                     if (edhResumeChoices[imgId]) { try { edhResumeChoices[imgId].destroy(); } catch (e) {} }
@@ -1210,6 +1335,15 @@
                                     edhResumeChoices[imgId] = new Choices(sel, {
                                         searchEnabled: true, itemSelectText: '', shouldSort: false,
                                         allowHTML: true, searchResultLimit: -1,
+                                        // Labels are HTML, so the default
+                                        // ["label","value"] matches markup
+                                        // (bg-primary on "pri"). Search a
+                                        // plain-text field instead, and turn
+                                        // off Fuse's fuzzy matching and
+                                        // location penalty so a query is a
+                                        // plain substring match.
+                                        searchFields: ["customProperties.searchText"],
+                                        fuseOptions: {threshold: 0, ignoreLocation: true},
                                         searchPlaceholderValue: '{{ _("Search instance types") }}'
                                     });
                                     edhResumeChoices[imgId].setChoices(data, 'value', 'label', true);
@@ -1392,11 +1526,26 @@
                                         </ul>
                                         <div class="tab-content" id="pills-tabContent">
                                             <div class="tab-pane fade show active" id="pills-home" role="tabpanel" aria-labelledby="pills-home-tab">
-                                                <form method="POST" action="/virtual_desktops/create">
+                                                <!-- Filled by launchSimilarTo() when this modal was opened from a
+                                                     desktop's "Launch Similar Desktop" menu item; hidden otherwise. -->
+                                                <!-- No px-* here on purpose. app.css gives .alert-warning (and
+                                                     -primary, -success, -danger) "padding-left: 2.5rem" plus an
+                                                     absolutely positioned ::before icon at left:12px. Bootstrap's
+                                                     px-2 is "padding-left: .5rem !important", which wins and runs
+                                                     the text underneath the icon. -->
+                                                <div class="alert alert-info py-1 mb-2 small" role="status" id="launchSimilarNotice" style="display: none;"></div>
+                                                <form method="POST" action="/virtual_desktops/create" id="createVirtualDesktopForm">
                                                     <div class="form-group row">
                                                         <label for="session_name" data-toggle="tooltip" data-placement="top" title="{{ _("Pick a simple name to identify your graphical session") }}" class="col-sm-2 col-form-label"><i class="fa-solid fa-tag"></i> {{ _("Session Name") }}</label>
                                                         <div class="col-sm-10">
-                                                            <input id="session_name" class="form-control" value="My Virtual Desktop #{{ CURRENT_SESSION_COUNT + 1 }}" type="text" name="session_name" required maxlength="30" oninput="checkSessionName()">
+                                                            <!-- No maxlength: it counts UTF-16 code units, so it stopped
+                                                                 emoji at 32 and flag sequences at 16 while the server
+                                                                 accepts 64 CODEPOINTS. enforceTitleLimit() below counts
+                                                                 the same unit the server does. -->
+                                                            <div class="vdi-title-field">
+                                                                <input id="session_name" class="form-control vdi-title-input" data-counter="session_name_count" dir="auto" value="My Virtual Desktop #{{ CURRENT_SESSION_COUNT + 1 }}" type="text" name="session_name" required oninput="checkSessionName()" aria-describedby="session_name_count">
+                                                                <small class="vdi-title-counter" id="session_name_count" aria-live="polite"></small>
+                                                            </div>
                                                         </div>
                                                     </div>
 
@@ -1435,6 +1584,9 @@
                                                         .pool-badge.pb-now { background:#e7f7ed; color:#15803d; border:1px solid #abe4c0; }
                                                         .pool-badge.pb-warm { background:#eaf2fe; color:#1d4ed8; border:1px solid #b6cffb; }
                                                         .pool-badge.pb-cold { background:#f1f2f4; color:#6b7280; border:1px solid #d6d9e0; }
+                                                        .pool-badge.pb-block { background:#fdf0e6; color:#92400e; border:1px solid #f3c99a; }
+                                                        .pool-chip[disabled] { border-color:#d6d9e0; background:#f1f2f4; cursor:not-allowed; }
+                                                        .pool-chip[disabled] .pc-type, .pool-chip[disabled] .pc-qty { color:#6b7280; }
                                                         .pool-chip .pc-specs { display:block; font-size:10.5px; color:#4b5563; margin-top:2px; }
                                                         .pool-specs { font-size:10.5px; color:#6b7280; margin-left:6px; }
                                                         /* Choices.js adds margin-bottom:24px to its wrapper, leaving a blank line
@@ -1459,7 +1611,16 @@
                                                         <label for="selectInstanceType" data-toggle="tooltip" data-placement="top" title="{{ _("Select the instance type to provision") }}" class="col-sm-2 col-form-label"><i class="fa-solid fa-microchip"></i> {{ _("Session Type") }}</label>
                                                         <div class="col-sm-10" id="divSelectInstanceType" style="display: none;">
                                                             <select name="instance_type" required class="form-control" id="selectInstanceType"></select>
-                                                            <div class="alert alert-warning py-1 px-2 mt-2 mb-0 small" role="alert" id="instanceSpecsWarning" style="display: none;"></div>
+                                                            <!-- Set by the submit handler when an "Auto-select" capacity group
+                                                                 is chosen. The create API refuses instance_type and
+                                                                 capacity_group together, so the handler also disables the
+                                                                 select above (a disabled control is not submitted). -->
+                                                            <input type="hidden" name="capacity_group" id="selectedCapacityGroup" value="">
+                                                            <input type="hidden" name="capacity_group_floor" id="selectedCapacityGroupFloor" value="">
+                                                            <!-- px-2 dropped: it overrode the 2.5rem padding-left that
+                                                                 app.css reserves for .alert-warning's ::before icon, so
+                                                                 this message rendered on top of the warning triangle. -->
+                                                            <div class="alert alert-warning py-1 mt-2 mb-0 small" role="alert" id="instanceSpecsWarning" style="display: none;"></div>
                                                             <small class="form-text text-muted">{{ _("EC2 Instance Types you are authorized to deploy for this software stack. Manage list via") }} <a href="/admin/virtual_desktops/profiles">{{ _("EDH VDI Profiles.") }}</a></small>
                                                         </div>
                                                         <!-- Shown while updateInstanceTypes() fetches pool availability + instance specs -->
@@ -1493,7 +1654,7 @@
                                                                     <div class="invalid-feedback" id="disk_size_feedback" role="alert"></div>
                                                                 </div>
                                                                 <small class="form-text d-block fw-semibold" id="disk_size_hint" aria-live="polite"></small>
-                                                                <small class="form-text text-muted">{% trans linux_path="<kbd>/</kbd>"|safe, windows_path="<kbd>C:</kbd>"|safe %}Storage Size for your main partition ({{ linux_path }} for Linux, {{ windows_path }} for Windows){% endtrans %}</small>
+                                                                <small class="form-text text-muted">{% trans linux_path="<kbd>/</kbd>"|safe, windows_path="<kbd>C:</kbd>"|safe %}User storage* for your main partition ({{ linux_path }} for Linux, {{ windows_path }} for Windows){% endtrans %} {{ _("* Enlarged automatically to hold the memory image when hibernation applies, which is billed whether or not the desktop ever hibernates.") }}</small>
                                                             </div>
                                                             <hr>
 
@@ -1515,16 +1676,30 @@
                                                                          <small class="form-text text-muted">{{ _("Assign this desktop to an existing capacity reservation id") }}</small>
                                                                     </div>
                                                                 </div>
-                                                                <select class="form-control" name="tenancy">
-                                                                    <option value="default" selected>{{ _("Default Tenancy") }}</option>
-                                                                    <option value="dedicated">{{ _("Dedicated Instance Tenancy") }}</option>
-                                                                    <option value="host">{{ _("Dedicated Host Tenancy") }}</option>
-                                                                </select>
-                                                                <small class="form-text text-muted">{{ _("Tenancy defines how EC2 instances are distributed across physical hardware.") }}</small>
+                                                                <input type="hidden" name="tenancy" value="">
+                                                                <small class="form-text text-muted">{{ _("Tenancy is set by the administrator on the software stack and cannot be changed per session.") }}</small>
+                                                                {% if auto_enable_hibernation %}
+                                                                <div class="mt-2 mb-1">
+                                                                    <span>{{ _("Hibernation") }} <a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/Hibernate.html" target="_blank" title="{{ _("See AWS Hibernation documentation") }}"><i class="fa-solid fa-circle-info fa-xs"></i></a></span>
+                                                                    <div class="form-check">
+                                                                        <input class="form-check-input" type="radio" name="hibernate" id="hibernate_auto" value="auto" checked>
+                                                                        <label class="form-check-label" for="hibernate_auto">{{ _("Automatic") }}</label>
+                                                                    </div>
+                                                                    <div class="form-check">
+                                                                        <input class="form-check-input" type="radio" name="hibernate" id="hibernate_on" value="true">
+                                                                        <label class="form-check-label" for="hibernate_on">{{ _("Enabled") }}</label>
+                                                                    </div>
+                                                                    <div class="form-check">
+                                                                        <input class="form-check-input" type="radio" name="hibernate" id="hibernate_off" value="false">
+                                                                        <label class="form-check-label" for="hibernate_off">{{ _("Disabled") }}</label>
+                                                                    </div>
+                                                                </div>
+                                                                {% else %}
                                                                 <div class="d-flex align-items-center mt-2 mb-1">
                                                                     <input type="checkbox" name="hibernate" value="true" style="width:1.1rem; height:1.1rem; margin-right:0.5rem;">
                                                                     <span>{{ _("Enable Hibernation") }} <a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/Hibernate.html" target="_blank" title="{{ _("See AWS Hibernation documentation") }}"><i class="fa-solid fa-circle-info fa-xs"></i></a></span>
                                                                 </div>
+                                                                {% endif %}
                                                                 <div class="d-flex align-items-center mt-2 mb-1">
                                                                     <input type="checkbox" name="nested_virtualization" value="true" style="width:1.1rem; height:1.1rem; margin-right:0.5rem;">
                                                                     <span title="{{ _("Requires an 8th generation AWS Instance Type Family (e.g. c8i, r8i, m8i)") }}">{{ _("Nested Virtualization") }} <i class="fa-solid fa-circle-info fa-xs text-muted"></i></span>
@@ -1587,7 +1762,33 @@
         <i class="fas fa-angle-up"></i>
     </a>
 
-        {% include 'common/footer.html' %}
+        
+<script>
+// An "Auto-select" entry in the instance-type picker carries value group:<id>.
+// The create API takes capacity_group as its OWN field and refuses it together
+// with instance_type, so translate here at submit time: fill the hidden field
+// and disable the select, since a disabled control is not submitted.
+(function () {
+    var form = document.getElementById("createVirtualDesktopForm");
+    if (!form) { return; }
+    form.addEventListener("submit", function () {
+        var sel = document.getElementById("selectInstanceType");
+        var hidden = document.getElementById("selectedCapacityGroup");
+        if (!sel || !hidden) { return; }
+        var v = String(sel.value || "");
+        if (v.indexOf("group:") === 0) {
+            hidden.value = v.slice("group:".length);
+            // required would block submission once the select is disabled
+            sel.required = false;
+            sel.disabled = true;
+        } else {
+            hidden.value = "";
+        }
+    });
+})();
+</script>
+
+{% include 'common/footer.html' %}
 
     <script>
         const softwareStack = {{ software_stacks | tojson }};
@@ -1596,6 +1797,25 @@
         // Subnet id -> {name, az, az_id} for friendly dropdown labels.
         // Best-effort: any id missing here falls back to the raw subnet id.
         const SUBNET_INFO = {{ subnet_info | tojson }};
+        // base_os -> session types create_virtual_desktop accepts for it.
+        const DCV_SESSION_TYPES_BY_BASE_OS = {{ dcv_session_types_by_base_os | tojson }};
+        const DCV_SESSION_TYPES_ALL = {{ allowed_dcv_session_types | tojson }};
+
+        function filterSessionTypes() {
+            const sessionTypeEl = document.querySelector('select[name="session_type"]');
+            if (!sessionTypeEl) return;
+            const selectedOS = document.getElementById('selectBaseOS')?.value || '';
+            const allowed = DCV_SESSION_TYPES_BY_BASE_OS[selectedOS] || DCV_SESSION_TYPES_ALL;
+            const previous = sessionTypeEl.value;
+            sessionTypeEl.innerHTML = '';
+            allowed.forEach(sessionType => {
+                const option = document.createElement('option');
+                option.value = sessionType;
+                option.textContent = ' ' + sessionType;
+                sessionTypeEl.appendChild(option);
+            });
+            sessionTypeEl.value = allowed.includes(previous) ? previous : allowed[0];
+        }
 
         function flushSelectMenus() {
             const selectedOS = document.getElementById('selectBaseOS')?.value || '';
@@ -1606,6 +1826,56 @@
             selectInstanceType.innerHTML = '<option value="" selected disabled>' + i18n.choose_instance_for_stack + '</option>';
             selectProject.innerHTML = '<option value="" selected disabled>' + i18n.select_project + '</option>'
         }
+
+        // ------------------------------------------------------------------
+        // Title length, counted the way the server counts it.
+        //
+        // The HTML maxlength attribute counts UTF-16 CODE UNITS. An emoji
+        // outside the BMP is two of them and a flag is four, so maxlength=64
+        // cut a pure-emoji title at 32 and a flag title at 16, while
+        // utils.session_naming.DISPLAY_NAME_MAX_CHARS allows 64 CODEPOINTS.
+        // Array.from() iterates by codepoint, which is the same unit.
+        //
+        // Trimming can still split a multi-codepoint grapheme, for instance
+        // between the two halves of a flag. The server repairs that in
+        // _strip_dangling_joiners rather than storing an orphan.
+        //
+        // Delegated from document so the per-card rename inputs are covered
+        // without wiring each one.
+        // ------------------------------------------------------------------
+        const TITLE_MAX_CHARS = {{ vdi_title_max_chars | default(64) }};
+
+        function enforceTitleLimit(el) {
+            if (!el) return;
+            let chars = Array.from(el.value);
+            if (chars.length > TITLE_MAX_CHARS) {
+                const start = el.selectionStart;
+                el.value = chars.slice(0, TITLE_MAX_CHARS).join('');
+                // Keep the caret where the user was typing rather than
+                // throwing it to the end on every keystroke past the limit.
+                if (start !== null && start <= el.value.length) {
+                    try { el.setSelectionRange(start, start); } catch (e) {}
+                }
+                chars = Array.from(el.value);
+            }
+            const counter = el.dataset.counter
+                ? document.getElementById(el.dataset.counter) : null;
+            if (counter) {
+                counter.textContent = chars.length + ' / ' + TITLE_MAX_CHARS;
+                counter.classList.toggle('vdi-title-counter-full',
+                                         chars.length >= TITLE_MAX_CHARS);
+            }
+        }
+
+        document.addEventListener('input', function (ev) {
+            if (ev.target && ev.target.classList
+                    && ev.target.classList.contains('vdi-title-input')) {
+                enforceTitleLimit(ev.target);
+            }
+        });
+        document.addEventListener('DOMContentLoaded', function () {
+            document.querySelectorAll('.vdi-title-input').forEach(enforceTitleLimit);
+        });
 
         function checkSessionName() {
             const sessionNameInput = document.getElementById('session_name').value.trim();
@@ -1632,6 +1902,7 @@
 
 
         function filterAMIbyOS() {
+            filterSessionTypes();
             const selectedOS = document.getElementById('selectBaseOS').value;
             const divSelectAMI = document.getElementById('divSelectAMI');
             const selectAMI = document.getElementById('selectAMI');
@@ -1754,13 +2025,46 @@
             const txt = specText(t);
             return txt ? ' <span class="pool-specs">' + escapeHtml(txt) + '</span>' : '';
         }
-        async function fetchInstanceSpecs(types) {
+        // ---- AMI firmware compatibility ------------------------------------
+        // The server annotates a type the stack's AMI cannot run (UEFI or TPM
+        // requirement unmet) with incompatible_text. EC2 refuses RunInstances
+        // outright on such a pair, so offering it as selectable would produce
+        // a launch failure the user cannot act on.
+        //
+        // These types stay VISIBLE and greyed with the reason in the row text,
+        // rather than being filtered out: a type that silently vanishes is
+        // indistinguishable from a bug to the person hunting for it, and the
+        // reason is the only thing that tells an admin what to fix. The reason
+        // goes in the text, not a title attribute, because a disabled <option>
+        // does not fire hover events in most browsers.
+        //
+        // Absent annotation means compatible. The server fails open on any
+        // data gap, so this never hides a type on missing information.
+        function firmwareBlockText(t) {
+            const _s = (POOL_AVAIL.specs || {})[t];
+            return (_s && _s.incompatible_text) || '';
+        }
+        function isFirmwareBlocked(t) {
+            return !!firmwareBlockText(t);
+        }
+        function firmwareBadgeHtml(t) {
+            const _txt = firmwareBlockText(t);
+            return _txt ? ' <span class="pool-badge pb-block">' + escapeHtml(_txt) + '</span>' : '';
+        }
+        async function fetchInstanceSpecs(types, stackId) {
             // fetchInstanceSpecs.failed lets the wizard tell the user specs are missing,
             // while still degrading gracefully (rows/chips render without specs).
             fetchInstanceSpecs.failed = false;
             try {
                 const q = encodeURIComponent((types || []).join(','));
-                const r = await fetch('/api/dcv/virtual_desktops/instance_type_specs?instance_types=' + q,
+                // software_stack_id is what makes the response carry per-type
+                // firmware compatibility for THIS stack's AMI. Without it the
+                // endpoint returns bare specs and nothing is greyed out.
+                let _url = '/api/dcv/virtual_desktops/instance_type_specs?instance_types=' + q;
+                if (stackId !== undefined && stackId !== null && stackId !== '') {
+                    _url += '&software_stack_id=' + encodeURIComponent(stackId);
+                }
+                const r = await fetch(_url,
                     { credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest' } });
                 if (!r.ok) { fetchInstanceSpecs.failed = true; return {}; }
                 const j = await r.json();
@@ -1800,6 +2104,7 @@
                 const av = types[t];
                 if (av && av.ready_now > 0) {
                     any = true;
+                    const _blocked = isFirmwareBlocked(t);
                     const chip = document.createElement('button');
                     chip.type = 'button';
                     chip.className = 'pool-chip';
@@ -1809,8 +2114,18 @@
                         (_cpuText(t) ? '<span class="pc-cpu">' + escapeHtml(_cpuText(t)) + '</span>' : '') +
                         '<span class="pc-qty">\u00D7' + av.ready_now + ' ready</span></span>' +
                         (_restSpecs(t) ? '<span class="pc-specs">' + escapeHtml(_restSpecs(t)) + '</span>' : '') +
-                        (_gpuDisk(t) ? '<span class="pc-gpu">' + escapeHtml(_gpuDisk(t)) + '</span>' : '');
-                    chip.addEventListener('click', function () { selectPoolType(t); });
+                        (_gpuDisk(t) ? '<span class="pc-gpu">' + escapeHtml(_gpuDisk(t)) + '</span>' : '') +
+                        (_blocked ? '<span class="pc-gpu">' + escapeHtml(firmwareBlockText(t)) + '</span>' : '');
+                    // A chip is a one-click launch, so an incompatible type
+                    // must lose the handler as well as the styling -- greying
+                    // it while leaving it clickable would be worse than either.
+                    // It stays on screen because a ready pool of a type this
+                    // AMI cannot run is exactly what an admin needs told.
+                    if (_blocked) {
+                        chip.disabled = true;
+                    } else {
+                        chip.addEventListener('click', function () { selectPoolType(t); });
+                    }
                     chips.appendChild(chip);
                 }
             });
@@ -1829,7 +2144,12 @@
         }
         (function () {
             const _m = document.getElementById('launchNewDesktopModal');
-            if (_m) _m.addEventListener('hidden.bs.modal', stopPoolPoll);
+            if (_m) _m.addEventListener('hidden.bs.modal', function () {
+                stopPoolPoll();
+                // So the next plain "Launch a new desktop" does not still
+                // claim to be pre-filled from somebody's old session.
+                _launchSimilarNotice('');
+            });
         })();
         // --------------------------------------------------------------------
 
@@ -2020,7 +2340,7 @@
                 const _specTargets = Array.from(new Set(
                     sortedInstanceTypes.concat(Object.keys(poolTypes || {}))
                 ));
-                POOL_AVAIL.specs = await fetchInstanceSpecs(_specTargets);
+                POOL_AVAIL.specs = await fetchInstanceSpecs(_specTargets, selectedAMI.id);
 
                 selectInstanceType.innerHTML = '<option value="" selected disabled>' + i18n.choose_instance_type + '</option>';
 
@@ -2066,6 +2386,13 @@
                         const option = document.createElement('option');
                         option.value = type;
                         option.text = type;
+                        // Keep the pre-Choices DOM in agreement with the
+                        // Choices list below, so the native select is never
+                        // briefly offering something the enhanced one refuses.
+                        if (isFirmwareBlocked(type)) {
+                            option.disabled = true;
+                            option.text = type + ' -- ' + firmwareBlockText(type);
+                        }
                         optgroup.appendChild(option);
                     });
 
@@ -2083,10 +2410,106 @@
                     searchPlaceholderValue: i18n.search_instance_type,
                     allowHTML: true,
                     searchResultLimit: -1,
+                    // Default is ["label","value"], and every label here is
+                    // HTML -- so typing "pri" matched bg-primary in every row
+                    // and "bad" matched every badge. Search a plain-text field
+                    // instead. Choices hands searchFields to Fuse as keys and
+                    // Fuse resolves dotted paths.
+                    searchFields: ["customProperties.searchText"],
+                    // Fuse defaults to approximate matching (threshold 0.6)
+                    // with a location penalty (location 0, distance 100), so
+                    // "acc" matched "NVIDIA CAE Medium" on one substitution
+                    // while "g6f" matched nothing at all because it sits too
+                    // far into the text. threshold 0 + ignoreLocation makes it
+                    // a case-insensitive substring match anywhere in the
+                    // field: what you type is what it finds.
+                    fuseOptions: {threshold: 0, ignoreLocation: true},
                 });
 
                 // Prepare Choices data
                 const choicesData = [];
+
+                // Capacity groups first: an admin-defined priority list of
+                // instance types. Picking one means "let EDH choose" -- the
+                // placement pipeline walks the list in order, so a capacity
+                // refusal on the preferred size falls through instead of
+                // dropping the launch. Value is group:<id>; the form's submit
+                // handler turns that into the capacity_group field and stops
+                // instance_type from being posted (the API refuses both).
+                const _capGroups = (selectedAMI.capacity_groups || []).filter(
+                    g => g && (g.instance_types || []).length
+                );
+                // Shown on a group that holds a spot priority. A spot desktop
+                // is interruptible and the UI already refuses to pause or
+                // schedule one, so this has to be visible before the launch.
+                const CAPGROUP_SPOT_TITLE =
+                    {{ _("One or more priorities in this group use Spot capacity. If the launch lands on one, AWS can reclaim the desktop at any time and it cannot be paused or scheduled.")|tojson }};
+                // What this stack lets a user choose: both | group | type.
+                // Set per stack by an admin on the Capacity Groups page.
+                const _selectionMode = selectedAMI.instance_type_selection || 'both';
+
+                if (_capGroups.length && _selectionMode !== 'type') {
+                    choicesData.push({
+                        label: '<span style="color:#000000; font-weight:bold;">\u2B50 {{ _("Recommended: let EDH pick a size that is available") }}</span>',
+                        id: '__capacity_groups__',
+                        disabled: true,
+                    });
+                    _capGroups.forEach(g => {
+                        const _types = g.instance_types || [];
+                        const _lives = g.lifecycles || [];
+                        // "c8i.2xlarge > c8i.2xlarge (spot)": the same shape
+                        // can appear twice, bought two ways, so the order is
+                        // only readable with the lifecycle on it.
+                        const _order = _types.map(function (t, i) {
+                            return _lives[i] === 'spot' ? t + ' (spot)' : t;
+                        });
+                        const _first = _types[0];
+                        const _spec = (POOL_AVAIL.specs || {})[_first];
+                        // Lead with the admin's name, then what you actually
+                        // get first and how many fallbacks sit behind it. The
+                        // whole order goes in the title so it is one hover away
+                        // without making every row a wall of text.
+                        let _line = '<strong>' + escapeHtml(g.group_name) + '</strong>';
+                        if (_spec && typeof edhFormatInstanceSpecs === 'function') {
+                            const _s = edhFormatInstanceSpecs(_spec, {omit: {clock: 1, mfr: 1}});
+                            if (_s) {
+                                _line += ' <span class="text-muted" style="font-size:.85em;">'
+                                    + escapeHtml(_s) + '</span>';
+                            }
+                        }
+                        _line += ' <span class="badge bg-primary text-white" style="font-size:.7em;">'
+                            + escapeHtml(_first) + ' {{ _("first") }}</span>';
+                        if (_types.length > 1) {
+                            _line += ' <span class="badge bg-secondary text-white" style="font-size:.7em;">+'
+                                + (_types.length - 1) + ' {{ _("fallback") }}</span>';
+                        }
+                        // A group holding a spot priority can land on an
+                        // interruptible desktop, which cannot be paused or
+                        // scheduled. Say so before the launch, not after.
+                        if (g.has_spot) {
+                            _line += ' <span class="badge bg-warning text-dark" style="font-size:.7em;"'
+                                + ' title="' + escapeHtml(CAPGROUP_SPOT_TITLE) + '">'
+                                + '{{ _("May be interruptible") }}</span>';
+                        }
+                        if (g.description) {
+                            _line += ' <span class="text-muted" style="font-size:.8em;">'
+                                + escapeHtml(g.description) + '</span>';
+                        }
+                        choicesData.push({
+                            label: _line,
+                            value: 'group:' + g.id,
+                            customProperties: {
+                                group: '__capacity_groups__',
+                                title: '{{ _("Tried in this order") }}: ' + _order.join(' > '),
+                                // What the search box matches: the group name,
+                                // its description, its instance types and the
+                                // word spot when a priority uses it.
+                                searchText: [g.group_name, g.description || '']
+                                    .concat(_order).join(' '),
+                            },
+                        });
+                    });
+                }
 
                 // Pin pool-backed types (hot ready-now first, then MEASURED
                 // promotable warm) at the TOP under a combined "Ready now &
@@ -2107,7 +2530,7 @@
                     if (aw !== bw) return bw - aw;          // then more pre-warmed
                     return sizeRank(b) - sizeRank(a);       // then by size
                 });
-                if (pinned.length) {
+                if (pinned.length && _selectionMode !== 'group') {
                     choicesData.push({
                         label: '<span style="color:#000000; font-weight:bold;">\u2605 Ready now &amp; pre-warmed</span>',
                         id: '__pool_pinned__',
@@ -2116,14 +2539,16 @@
                     pinned.forEach(type => {
                         const _av = (poolTypes || {})[type];
                         choicesData.push({
-                            label: poolLabelTag(_av) + escapeHtml(type) + poolBadgeHtml(_av) + specBadgeHtml(type),
+                            label: poolLabelTag(_av) + escapeHtml(type) + poolBadgeHtml(_av) + specBadgeHtml(type) + firmwareBadgeHtml(type),
                             value: type,
-                            customProperties: { group: '__pool_pinned__' },
+                            disabled: isFirmwareBlocked(type),
+                            customProperties: { group: '__pool_pinned__', searchText: type },
                         });
                     });
                 }
 
-                sortedGroupKeys.forEach(group => {
+                // Group-only stacks render no raw instance types at all.
+                (_selectionMode === 'group' ? [] : sortedGroupKeys).forEach(group => {
                     choicesData.push({
                         label: `<span style="color:#000000; font-weight:bold;">=== ${i18n.instance_family}: ${group} ===</span>`,
                         id: group,
@@ -2133,9 +2558,10 @@
                     groupedInstances[group].forEach(type => {
                         const _av = (poolTypes || {})[type];
                         choicesData.push({
-                            label: poolLabelTag(_av) + escapeHtml(type) + poolBadgeHtml(_av) + specBadgeHtml(type),
+                            label: poolLabelTag(_av) + escapeHtml(type) + poolBadgeHtml(_av) + specBadgeHtml(type) + firmwareBadgeHtml(type),
                             value: type,
-                            customProperties: { group },
+                            disabled: isFirmwareBlocked(type),
+                            customProperties: { group, searchText: type + ' ' + group },
                         });
                     });
                 });
@@ -2152,7 +2578,7 @@
                     const option = document.createElement('option');
                     option.value = subnetId;
                     if (subnetId === 'auto') {
-                        option.textContent = 'Automatic (let SOCA pick an available subnet)';
+                        option.textContent = 'Automatic (let EDH pick an available subnet)';
                     } else {
                         // textContent (not innerHTML) -> the Name tag is auto-escaped, no XSS.
                         const info = (typeof SUBNET_INFO !== 'undefined' ? SUBNET_INFO : {})[subnetId];
@@ -2229,6 +2655,257 @@
             selectProject.onchange = function () {
                 updateProject(); // Re-check value and update visibility
             };
+        }
+
+        // ------------------------------------------------------------------
+        // Launch Similar Desktop
+        //
+        // Reads what an existing desktop was launched with and drives the
+        // STANDARD launch form to the same state, then stops. The user
+        // reviews and presses Launch themselves, so nothing here bypasses a
+        // single server-side check in create_virtual_desktop -- this can only
+        // reach states the form could already reach by hand.
+        //
+        // The form reveals itself one step at a time, each step's handler
+        // populating the next, so the chain has to be walked in order:
+        //
+        //   session_name -> checkSessionName()  reveals the OS row
+        //   base_os      -> filterAMIbyOS()     fills the stack list
+        //   stack        -> updateInstanceTypes()  async: pool availability,
+        //                                          instance specs, subnets,
+        //                                          disk bounds
+        //   type         -> selectInstanceType.onchange  fills projects
+        //   project      -> updateProject()     reveals Review + Launch
+        //
+        // Anything that cannot be applied is NAMED in the notice rather than
+        // quietly defaulted: a stack the user has lost access to, a type the
+        // profile no longer offers, a type the stack's AMI firmware rules out,
+        // or a field that predates launch_parameters being recorded.
+        // ------------------------------------------------------------------
+        function _launchSimilarNotice(text, kind) {
+            const el = document.getElementById('launchSimilarNotice');
+            if (!el) return;
+            // No px-* class: see the comment on the div in the markup. The
+            // theme owns the horizontal padding so its ::before icon has room.
+            el.className = 'alert py-1 mb-2 small alert-' + (kind || 'info');
+            el.textContent = text || '';
+            el.style.display = text ? 'block' : 'none';
+        }
+
+        // The i18n strings use gettext's %(name)s placeholders.
+        function _fillNamed(template, values) {
+            let out = String(template);
+            Object.keys(values).forEach(function (key) {
+                out = out.split('%(' + key + ')s').join(String(values[key]));
+            });
+            return out;
+        }
+
+        function _setCheckbox(name, value) {
+            // Returns false when the control is absent, which is normal:
+            // the spot checkbox only renders when the cluster allows spot.
+            const el = document.querySelector('input[type="checkbox"][name="' + name + '"]');
+            if (!el) return false;
+            el.checked = value === true || value === 'true';
+            return true;
+        }
+
+        function _resetAdvancedLaunchOptions() {
+            // The advanced options live in one shared modal form that nothing
+            // resets between prefills. The happy path sets every one of them,
+            // but the three early returns all happen before that, so an
+            // aborted prefill left the previous desktop's subnet, session
+            // type, hibernate choice, nested virtualization and spot flags
+            // sitting in a form now titled for a different desktop. Clearing
+            // them up front means an abort leaves no other desktop's values.
+            const subnetEl = document.getElementById('subnet_id');
+            if (subnetEl && subnetEl.options && subnetEl.options.length) {
+                subnetEl.value = subnetEl.options[0].value;
+            }
+            const typeEl = document.querySelector('select[name="session_type"]');
+            if (typeEl && typeEl.options && typeEl.options.length) {
+                typeEl.value = typeEl.options[0].value;
+            }
+            _setHibernate(null);
+            _setCheckbox('nested_virtualization', false);
+            _setCheckbox('spot', false);
+            // The capacity reservation is deliberately never copied: a
+            // reservation is consumed and scoped, so it has to be chosen again.
+            const crEl = document.getElementById('capacity_reservation_id');
+            if (crEl) crEl.value = '';
+        }
+
+        function _setHibernate(value) {
+            // Two shapes depending on the AutoEnableHibernation policy: three
+            // radios (auto / true / false) or a single checkbox.
+            const radios = document.querySelectorAll('input[type="radio"][name="hibernate"]');
+            if (radios.length) {
+                let _want = 'auto';
+                if (value === true || value === 'true') _want = 'true';
+                else if (value === false || value === 'false') _want = 'false';
+                radios.forEach(function (r) { r.checked = (r.value === _want); });
+                return true;
+            }
+            return _setCheckbox('hibernate', value);
+        }
+
+        function _selectIfPresent(selectEl, value) {
+            if (!selectEl || value === null || value === undefined || value === '') return false;
+            const _found = Array.from(selectEl.options).some(o => o.value === String(value));
+            if (!_found) return false;
+            selectEl.value = String(value);
+            return true;
+        }
+
+        async function launchSimilarTo(sessionUuid) {
+            // Reopen on Standard Launch at the normal dialog size. Bootstrap
+            // leaves the active pill and the dialog's size class in the DOM
+            // after a hide, so a user whose last visit was the Browse
+            // Software Stacks tab would get this pre-filled form behind a
+            // fullscreen Browse pane. Same reset the .select-ami-btn handler
+            // performs when it hands a stack back to this form.
+            const homeTab = document.getElementById('pills-home-tab');
+            if (homeTab) {
+                new bootstrap.Tab(homeTab).show();
+            }
+            const launchDialog = document.getElementById('modal-dialog-launch');
+            if (launchDialog) {
+                launchDialog.classList.remove('modal-fullscreen');
+                launchDialog.classList.add('modal-xl');
+            }
+            _resetAdvancedLaunchOptions();
+
+            const modalEl = document.getElementById('launchNewDesktopModal');
+            if (modalEl) {
+                bootstrap.Modal.getOrCreateInstance(modalEl).show();
+            }
+            _launchSimilarNotice(i18n.launch_similar_loading, 'info');
+
+            let src;
+            try {
+                const r = await fetch(
+                    '/api/dcv/virtual_desktops/launch_parameters?session_uuid=' + encodeURIComponent(sessionUuid),
+                    { credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest' } }
+                );
+                if (!r.ok) throw new Error('HTTP ' + r.status);
+                const j = await r.json();
+                src = j && j.message;
+                if (!src) throw new Error('empty response');
+            } catch (e) {
+                console.error('launchSimilarTo: unable to read launch parameters', e);
+                // The form is already open and usable by hand, which is the
+                // whole fallback: say so and leave it alone.
+                _launchSimilarNotice(i18n.launch_similar_failed, 'warning');
+                return;
+            }
+
+            const missing = [];
+
+            // Step 1: the title. The server already suggested one, derived
+            // from the source title with its trailing counter incremented.
+            const nameInput = document.getElementById('session_name');
+            if (nameInput && src.session_name) {
+                nameInput.value = src.session_name;
+            }
+            checkSessionName();
+
+            // Step 2: the operating system.
+            const selectBaseOS = document.getElementById('selectBaseOS');
+            if (!_selectIfPresent(selectBaseOS, src.base_os)) {
+                _launchSimilarNotice(
+                    _fillNamed(i18n.launch_similar_partial, {
+                        name: src.source_session_name || '',
+                        missing: i18n.launch_similar_no_os,
+                    }),
+                    'warning'
+                );
+                return;
+            }
+            filterAMIbyOS();
+
+            // Step 3: the software stack. Absent means deleted, or the user
+            // is no longer in a project that grants it.
+            const selectAMI = document.getElementById('selectAMI');
+            if (!_selectIfPresent(selectAMI, src.software_stack_id)) {
+                _launchSimilarNotice(
+                    _fillNamed(i18n.launch_similar_partial, {
+                        name: src.source_session_name || '',
+                        missing: i18n.launch_similar_no_stack,
+                    }),
+                    'warning'
+                );
+                return;
+            }
+
+            // Step 4: instance types, subnets, disk bounds. Async, and it is
+            // what populates POOL_AVAIL.specs, so the firmware check below
+            // has to come after it.
+            await updateInstanceTypes();
+
+            // Step 5: the instance type. Two separate reasons it may not be
+            // selectable, and the user needs to know which.
+            const selectInstanceType = document.getElementById('selectInstanceType');
+            if (src.instance_type && isFirmwareBlocked(src.instance_type)) {
+                missing.push(i18n.launch_similar_blocked_type);
+            } else if (!_selectIfPresent(selectInstanceType, src.instance_type)) {
+                missing.push(i18n.launch_similar_no_type);
+            } else {
+                // Goes through selectPoolType so the Choices.js widget and the
+                // underlying select agree, and so the onchange that fills the
+                // project list actually fires.
+                selectPoolType(src.instance_type);
+            }
+
+            // Step 6: the project, which the instance type handler populated.
+            const selectProject = document.getElementById('project');
+            if (_selectIfPresent(selectProject, src.project)) {
+                updateProject();
+            }
+
+            // Review-step fields. The disk size is only applied when it still
+            // fits this stack's bounds: a recorded size below the stack
+            // minimum would hand back a form that cannot be submitted, and
+            // the default already in the field is what a fresh launch of the
+            // same stack would offer.
+            const diskInput = document.getElementById('disk_size');
+            if (diskInput && src.disk_size) {
+                const _min = parseInt(diskInput.min, 10);
+                const _max = parseInt(diskInput.max, 10);
+                const _want = parseInt(src.disk_size, 10);
+                const _tooSmall = !Number.isNaN(_min) && _want < _min;
+                const _tooBig = !Number.isNaN(_max) && _want > _max;
+                if (!_tooSmall && !_tooBig) {
+                    diskInput.value = _want;
+                }
+                validateDiskSize();
+            }
+
+            _selectIfPresent(document.getElementById('subnet_id'), src.subnet_id);
+            _selectIfPresent(document.querySelector('select[name="session_type"]'), src.session_type);
+            _setHibernate(src.hibernate);
+            _setCheckbox('nested_virtualization', src.nested_virtualization);
+            _setCheckbox('spot', src.spot);
+
+            if ((src.unavailable || []).length) {
+                missing.push(i18n.launch_similar_not_recorded);
+            }
+
+            if (missing.length) {
+                _launchSimilarNotice(
+                    _fillNamed(i18n.launch_similar_partial, {
+                        name: src.source_session_name || '',
+                        missing: missing.join('; '),
+                    }),
+                    'warning'
+                );
+            } else {
+                _launchSimilarNotice(
+                    _fillNamed(i18n.launch_similar_prefilled, {
+                        name: src.source_session_name || '',
+                    }),
+                    'info'
+                );
+            }
         }
 
         // generate software stack grid view
@@ -2823,6 +3500,26 @@ document.addEventListener("DOMContentLoaded", function () {
 .health-yellow { background-color: #ffc107; }
 .health-red { background-color: #dc3545; }
 .health-grey { background-color: #6c757d; }
+/* Session-name character counter, floated inside the input's right edge
+   instead of a text line under it. padding-right (not padding-inline-end)
+   on purpose: the input is dir="auto", so a logical padding would flip to
+   the left for an RTL title while the counter stays on the right.
+   pointer-events:none so clicks on the counter still focus the input. */
+.vdi-title-field { position: relative; }
+.vdi-title-field > .vdi-title-input { padding-right: 4.5rem; }
+.vdi-title-counter {
+    position: absolute;
+    top: 50%;
+    right: 0.75rem;
+    transform: translateY(-50%);
+    font-size: 0.75rem;
+    line-height: 1;
+    color: var(--bs-secondary-color, #6c757d);
+    pointer-events: none;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+.vdi-title-counter.vdi-title-counter-full { color: var(--bs-danger, #dc3545); }
 </style>
 
 <script>

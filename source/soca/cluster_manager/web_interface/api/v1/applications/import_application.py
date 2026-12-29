@@ -17,8 +17,8 @@ logger = logging.getLogger("soca_logger")
 
 
 class ImportApplication(Resource):
-    @feature_flag(flag_name="HPC", mode="api")
     @admin_api
+    @feature_flag(flag_name="HPC", mode="api")
     def post(self):
         """
         Import application profile
@@ -38,7 +38,7 @@ class ImportApplication(Resource):
               minLength: 1
               maxLength: 100
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication (must be admin)
+            description: EDH username for authentication (must be admin)
             example: "admin.user"
           - in: header
             name: X-EDH-TOKEN
@@ -47,7 +47,7 @@ class ImportApplication(Resource):
               type: string
               minLength: 10
               maxLength: 1000
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
         requestBody:
           required: true

@@ -194,9 +194,13 @@
                                                                     <strong>{{ _("Attention") }}</strong><br>
                                                                     {{ _("You are about to remove this job from your EKS cluster.") }}
                                                                 </div>
-                                                                <a href="/containers/delete_job/eks?job_name={{ job_info.get('metadata', {}).get('name') }}&eks_cluster={{ job_info.get('eks_cluster') }}&namespace={{ job_info.get('metadata').get('namespace')}}">
-                                                                    <button type="button" class="btn btn-danger form-control">Delete Job: {{ job_info.get('metadata', {}).get('name') }}</button>
-                                                                </a>
+                                                                <form action="/containers/eks/delete" method="post">
+                                                                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                                                    <input type="hidden" name="job_name" value="{{ job_info.get('metadata', {}).get('name') }}">
+                                                                    <input type="hidden" name="eks_cluster" value="{{ job_info.get('eks_cluster') }}">
+                                                                    <input type="hidden" name="namespace" value="{{ job_info.get('metadata', {}).get('namespace') }}">
+                                                                    <button type="submit" class="btn btn-danger form-control">Delete Job: {{ job_info.get('metadata', {}).get('name') }}</button>
+                                                                </form>
                                                             </div>
                                                         </div>
                                                     </div>

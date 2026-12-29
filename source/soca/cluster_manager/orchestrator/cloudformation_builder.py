@@ -64,7 +64,7 @@ from utils.cast import SocaCastEngine
 from utils.aws.ec2_helper import (
     is_ebs_optimized,
     describe_instance_types,
-    describe_images,
+    describe_trusted_image,
 )
 from utils.aws.boto3_wrapper import get_boto
 from utils.aws.cfn_tag_helper import (
@@ -95,6 +95,23 @@ def sanitize_user_data(text_to_remove: list, user_data: str) -> str:
     user_data = re.sub(r"^\s*\n", "", user_data, flags=re.MULTILINE)
 
     return user_data
+
+
+def users_info_needs_refresh(
+    users_info: dict, job_owner: str, max_age_minutes: int = 60
+) -> bool:
+    _last_sync = datetime.datetime.fromisoformat(users_info["last_sync"])
+    if _last_sync.tzinfo is None:
+        _last_sync = _last_sync.replace(tzinfo=datetime.timezone.utc)
+    if datetime.datetime.now(datetime.timezone.utc) - _last_sync > datetime.timedelta(
+        minutes=max_age_minutes
+    ):
+        return True
+    return job_owner not in {
+        _user.get("username")
+        for _user in users_info.get("users") or []
+        if Validators.is_dict(value=_user)
+    }
 
 
 class CustomResourceSendAnonymousMetrics(AWSCustomObject):
@@ -143,10 +160,14 @@ class SocaCloudFormationBuilderHpc:
         keep_forever: bool = False,
         terminate_when_idle: int = 0,
         placement_group_name: Optional[str] = None,
+        shared_capacity_key: Optional[str] = None,
+        node_labels: Optional[list] = None,
     ):
         self.job = job
         self.keep_forever = keep_forever
         self.terminate_when_idle = terminate_when_idle
+        self.shared_capacity_key = shared_capacity_key
+        self.node_labels = node_labels
         self.stack_name = stack_name
         self.placement_group_name = placement_group_name
         self.bootstrap_uuid = str(bootstrap_uuid)
@@ -183,7 +204,7 @@ class SocaCloudFormationBuilderHpc:
 
             ltd = LaunchTemplateData("NodeLaunchTemplateData")
 
-            _get_ami_info = describe_images(image_ids=[_job.instance_ami])
+            _get_ami_info = describe_trusted_image(image_id=_job.instance_ami)
             if _get_ami_info.get("success") is False:
                 return SocaError.GENERIC_ERROR(
                     helper=f"Unable to retrieve AMI information for {_job.instance_ami} due to {_get_ami_info.get('message')}"
@@ -283,39 +304,38 @@ class SocaCloudFormationBuilderHpc:
             # template so the queue-dependent rule lives in one place, and exported
             # as /job/JoinNodeToAD for the bootstrap to branch on.
             #
-            # Always-on nodes get their own flag, defaulting to True. The local-user
-            # dump that JoinEphemeralNodesToAD=False selects is append-only
-            # (useradd plus usermod -aG, no userdel, no group removal), so a user
-            # removed from AD or from a group is never removed from the node. An
-            # ephemeral node dies with its job so that cannot accumulate; an
-            # always-on node is long-lived by definition and would keep stale
-            # accounts and un-revoked group membership for its whole life.
-            # Always-on is detected from EITHER signal, because --job-queue is a CLI
-            # argument and an operator can name the queue anything: create_alwayson
-            # always sets job_scheduler_state to "alwayson", while the rest of the
-            # bootstrap (00_session_env.sh.j2) keys off the queue name.
-            _queue_cast = SocaCastEngine(
-                data=_soca_parameters.get("/job/JobQueue")
-            ).cast_as(expected_type=str)
-            _state_cast = SocaCastEngine(
-                data=getattr(_job, "job_scheduler_state", "")
-            ).cast_as(expected_type=str)
-            _queue_name = (
-                _queue_cast.get("message") if _queue_cast.get("success") else ""
+            # Long-lived nodes get their own flag, defaulting to True. The
+            # local-user dump that JoinEphemeralNodesToAD=False selects is
+            # append-only (useradd plus usermod -aG, no userdel, no group
+            # removal), so a user removed from AD or from a group is never
+            # removed from the node. A node that dies with its job cannot
+            # accumulate those; one that outlives the job that provisioned it
+            # keeps stale accounts and un-revoked group membership for its
+            # whole life.
+            #
+            # Long-lived is read off the node's own properties, not the queue
+            # name: keep_forever is admin-provisioned capacity, and a positive
+            # terminate_when_idle is capacity that survives its first job and
+            # is released on an idle timer instead.
+            _idle_timer_cast = SocaCastEngine(data=self.terminate_when_idle).cast_as(
+                expected_type=int
             )
-            _scheduler_state = (
-                _state_cast.get("message") if _state_cast.get("success") else ""
+            _idle_timer = (
+                _idle_timer_cast.get("message")
+                if _idle_timer_cast.get("success")
+                else 0
             )
-            _is_alwayson = (
-                _queue_name.lower() == "alwayson"
-                or _scheduler_state.lower() == "alwayson"
-            )
+            _is_long_lived = self.keep_forever is True or _idle_timer > 0
+            # Exported because the bootstrap branches on it too: a node shared
+            # by several job owners must sync every user, not just the owner of
+            # the job that provisioned it.
+            _soca_parameters["/job/LongLived"] = _is_long_lived
             _join_ad_flag = (
                 "/configuration/FeatureFlags/Hpc/JoinAlwaysOnNodesToAD"
-                if _is_alwayson
+                if _is_long_lived
                 else "/configuration/FeatureFlags/Hpc/JoinEphemeralNodesToAD"
             )
-            _join_ad_default = True if _is_alwayson else False
+            _join_ad_default = True if _is_long_lived else False
             _check_join_ad = SocaCastEngine(
                 data=_soca_parameters.get(_join_ad_flag)
             ).cast_as(expected_type=bool)
@@ -334,9 +354,9 @@ class SocaCloudFormationBuilderHpc:
             )
 
             # Which OU this node's computer object goes in. Ephemeral and
-            # alwayson nodes share NodeType compute_node, so the bootstrap
+            # long-lived nodes share NodeType compute_node, so the bootstrap
             # cannot derive the class; it reads /job/ComputerOU instead.
-            _ou_class = "alwayson" if _is_alwayson else "ephemeral"
+            _ou_class = "alwayson" if _is_long_lived else "ephemeral"
             _computer_ou = (
                 _soca_parameters.get(
                     f"/configuration/UserDirectory/computer_ou/hpc/{_ou_class}"
@@ -384,23 +404,14 @@ class SocaCloudFormationBuilderHpc:
                             )
                     else:
                         logger.info(f"Found {_json_output_file}")
-                        # Update the file if older than 60 minutes
                         with open(_json_output_file) as f:
                             _local_user_to_sync = json.load(f)
 
-                        last_sync_str = _local_user_to_sync["last_sync"]
-                        last_sync_dt = datetime.datetime.fromisoformat(last_sync_str)
-
-                        if last_sync_dt.tzinfo is None:
-                            last_sync_dt = last_sync_dt.replace(
-                                tzinfo=datetime.timezone.utc
-                            )
-
-                        now_utc = datetime.datetime.now(datetime.timezone.utc)
-                        age = now_utc - last_sync_dt
-                        if age > datetime.timedelta(minutes=60):
+                        if users_info_needs_refresh(
+                            users_info=_local_user_to_sync, job_owner=_job.job_owner
+                        ):
                             logger.info(
-                                "AD Local User Last sync is older than 60 minutes, updating file ..."
+                                f"AD local user file is stale or lacks {_job.job_owner}, updating file ..."
                             )
                             _create_user_mapping_file = SocaSubprocessClient(
                                 run_command=f"/opt/edh/{_cluster_id}/cluster_manager/edhctl ad export"
@@ -528,6 +539,22 @@ class SocaCloudFormationBuilderHpc:
                 "edh:SchedulerEndpoint": _job.job_scheduler_info.endpoint,
                 "edh:SchedulerIdentifier": _job.job_scheduler_info.identifier,
             }
+
+            # Set only when this node serves a multiple_jobs queue. The nodes
+            # manager registers it as resources_available.compute_node in place
+            # of the job id, which is what lets several jobs of the same shape
+            # run here. Absent rather than "None" when unset, following
+            # edh:JobProject below.
+            if self.shared_capacity_key:
+                # Already a string: shared_capacity_key() builds it as one and
+                # the field is typed Optional[str]. The "Absent rather than
+                # None" hazard above is handled by this guard, not by a cast.
+                _base_tags["edh:ComputeNodeKey"] = self.shared_capacity_key
+
+            # Comma-separated: a tag value is one string, and the nodes manager
+            # registers it as resources_available.node_label in that same form
+            if self.node_labels:
+                _base_tags["edh:NodeLabel"] = ",".join(self.node_labels)
 
             # Only tag a project when the job actually has one. str(None) would write
             # the literal string "None" into cost allocation, which is worse than an
@@ -700,7 +727,7 @@ class SocaCloudFormationBuilderHpc:
                         )
 
             # When using nested virt, the Lambda calls RunInstances with the launch
-            # template directly — subnet must be in NetworkInterfaces
+            # template directly -- subnet must be in NetworkInterfaces
             if _job.nested_virtualization:
                 for ni in ltd.NetworkInterfaces:
                     ni.SubnetId = _job.subnet_ids[0]
@@ -708,7 +735,15 @@ class SocaCloudFormationBuilderHpc:
             # Configure EBS Root Device
             _ebs_root_device_name = _ami_information["Images"][0].get("RootDeviceName")
             _ebs_scratch_device_name = "/dev/xvdbx"
-            _volume_type: str = _soca_parameters.get("VolumeType", "gp3")
+            _volume_type: str = _soca_parameters.get(
+                "/configuration/DefaultVolumeType", "gp3"
+            )
+            # Root device sets no Iops, which every other type either requires or bills for
+            if _volume_type not in ("gp2", "gp3"):
+                logger.warning(
+                    f"Unsupported compute node root volume type: {_volume_type} - using gp3"
+                )
+                _volume_type = "gp3"
             ltd.BlockDeviceMappings = [
                 LaunchTemplateBlockDeviceMapping(
                     DeviceName=_ebs_root_device_name,

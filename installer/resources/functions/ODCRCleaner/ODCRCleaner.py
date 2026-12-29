@@ -3,6 +3,7 @@
 
 import os
 import sys
+from datetime import datetime, timezone
 from botocore.exceptions import ClientError
 import boto3
 import logging
@@ -19,9 +20,54 @@ ec2_client = boto3.client("ec2")
 
 logging.getLogger().setLevel(logging.INFO)
 
+# Must exceed the worst-case activation wait plus settle buffer.
+GRACE_PERIOD_SECONDS_DEFAULT = 1800
+
 
 class CleanupFailed(Exception):
     pass
+
+
+def grace_period_seconds() -> int:
+    _raw = os.environ.get("EDH_ODCR_GRACE_PERIOD_SECONDS")
+    if not _raw:
+        return GRACE_PERIOD_SECONDS_DEFAULT
+    try:
+        _value = int(_raw)
+    except (TypeError, ValueError):
+        logging.warning(
+            f"EDH_ODCR_GRACE_PERIOD_SECONDS={_raw} is not an integer, using {GRACE_PERIOD_SECONDS_DEFAULT}"
+        )
+        return GRACE_PERIOD_SECONDS_DEFAULT
+    if _value < 0:
+        logging.warning(
+            f"EDH_ODCR_GRACE_PERIOD_SECONDS={_raw} is negative, using {GRACE_PERIOD_SECONDS_DEFAULT}"
+        )
+        return GRACE_PERIOD_SECONDS_DEFAULT
+    return _value
+
+
+def is_within_grace_period(reservation: dict) -> bool:
+    _reservation_id = reservation.get("CapacityReservationId")
+    _create_date = reservation.get("CreateDate")
+    if not _create_date:
+        # Fail closed: a wrong cancel kills a live launch.
+        logging.warning(
+            f"Reservation {_reservation_id} has no CreateDate, treating it as within the grace period"
+        )
+        return True
+
+    if getattr(_create_date, "tzinfo", None) is None:
+        _create_date = _create_date.replace(tzinfo=timezone.utc)
+
+    _grace = grace_period_seconds()
+    _age_seconds = (datetime.now(timezone.utc) - _create_date).total_seconds()
+    if _age_seconds < _grace:
+        logging.info(
+            f"Reservation {_reservation_id} is {int(_age_seconds)}s old, within the {_grace}s grace period"
+        )
+        return True
+    return False
 
 
 def cancel_reservation(reservation_id: str) -> bool:
@@ -131,10 +177,10 @@ def clean_orphaned_odcr_on_schedule() -> bool:
                             f"Associated CloudFormation stack state being created, waiting ... "
                         )
                         continue
-                    elif _stack_status == ["CREATE_COMPLETE"]:
-                        if _available_instance_count == _total_instance_count:
+                    elif _stack_status == "CREATE_COMPLETE":
+                        if _available_instance_count == 0:
                             logging.info(
-                                f"Associated CloudFormation stack is active and all capacity is provisioned: {_available_instance_count=} / {_total_instance_count=}, we can cancel the reservation ID as it's no longer needed"
+                                f"Reservation capacity is fully claimed: {_available_instance_count=} / {_total_instance_count=}, cancelling"
                             )
                             if (
                                 cancel_reservation(reservation_id=_reservation_id)
@@ -143,8 +189,19 @@ def clean_orphaned_odcr_on_schedule() -> bool:
                                 _success = False
                         else:
                             logging.info(
-                                f"Associated CloudFormation stack is active but capacity is not yet fully provisioned: {_available_instance_count=} / {_total_instance_count=}, we can cancel the reservation ID as it's no longer needed, skipping ..."
+                                f"Reservation capacity is not fully claimed: {_available_instance_count=} / {_total_instance_count=}, keeping"
                             )
+                    elif _stack_status.startswith("DELETE_"):
+                        logging.info(
+                            f"Associated CloudFormation stack is being deleted {_stack_status=}, cancelling reservation "
+                        )
+                        if not cancel_reservation(reservation_id=_reservation_id):
+                            _success = False
+                    elif _stack_status.endswith("_IN_PROGRESS"):
+                        logging.info(
+                            f"Associated CloudFormation stack is mid-transition {_stack_status=}, waiting ... "
+                        )
+                        continue
                     else:
                         logging.info(
                             f"Associated CloudFormation stack is not active {_stack_status=}, cancelling reservation "
@@ -158,8 +215,13 @@ def clean_orphaned_odcr_on_schedule() -> bool:
                         error_code == "ValidationError"
                         and "does not exist" in e.response["Error"]["Message"]
                     ):
+                        if is_within_grace_period(reservation=res):
+                            logging.info(
+                                f"{_stack_name_tag} does not exist yet, keeping ODCR {_reservation_id}, skipping ..."
+                            )
+                            continue
                         logging.info(
-                            f"_stack_name_tag does NOT exist. Cancelling ODCR {_reservation_id}..."
+                            f"{_stack_name_tag} does NOT exist. Cancelling ODCR {_reservation_id}..."
                         )
                         if not cancel_reservation(reservation_id=_reservation_id):
                             _success = False

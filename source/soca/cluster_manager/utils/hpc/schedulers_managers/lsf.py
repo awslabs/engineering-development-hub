@@ -44,6 +44,10 @@ class SocaSchedulerLSFNodesManager:
 
     @staticmethod
     def delete_associated_capacity(stack_name: str) -> SocaResponse:
+        if not stack_name:
+            logger.info("No associated stack to delete")
+            return SocaResponse(success=True, message="no associated stack to delete")
+
         logger.info(f"About to delete {stack_name=}")
         _delete_stack_request = SocaCfnClient(stack_name=stack_name).delete_stack(
             ignore_missing_stack=True
@@ -249,19 +253,19 @@ class SocaSchedulerLSFNodesManager:
                 RESOURCE
                     compute_node
                         VALUE: 12
-                        LOCATION: ip-147-0-106-3.us-east-2.compute.internal
+                        LOCATION: ip-10-0-106-3.us-east-2.compute.internal
                         NAMES: -
                     compute_node
                         VALUE: 13
-                        LOCATION: ip-147-0-97-139.us-east-2.compute.internal
+                        LOCATION: ip-10-0-97-139.us-east-2.compute.internal
                         NAMES: -
                     availability_zone
                         VALUE: us-east-2c
-                        LOCATION: ip-147-0-219-126.us-east-2.compute.internal
+                        LOCATION: ip-10-0-219-126.us-east-2.compute.internal
                         NAMES: -
                     instance_id
-                        VALUE: i-03f968b3e275e8cc4
-                        LOCATION: ip-147-0-219-126.us-east-2.compute.internal
+                        VALUE: i-1234567890abcdef0
+                        LOCATION: ip-10-0-219-126.us-east-2.compute.internal
                         NAMES: -
                     ....
                 """

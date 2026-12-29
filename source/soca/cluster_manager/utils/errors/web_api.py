@@ -35,6 +35,30 @@ def CLIENT_MISSING_PARAMETER(
     )
 
 
+def CLIENT_INVALID_PARAMETER(
+    parameter: str,
+    reason: Optional[str] = None,
+    helper: Optional[str] = None,
+    status_code: Optional[int] = 400,
+):
+    """The parameter WAS supplied; its value is not acceptable.
+
+    Separate from CLIENT_MISSING_PARAMETER, whose message says the parameter is
+    absent. Overloading that one with a sentence produces text like "session_name
+    must contain at least one visible character parameter is missing in the
+    request", which describes neither the problem nor the fix.
+    """
+    _message = f"{parameter} parameter is invalid."
+    if reason:
+        _message = f"{parameter} parameter is invalid: {reason}"
+    return SocaError.return_error(
+        error_id=inspect.currentframe().f_code.co_name,
+        error_message=_message,
+        helper=helper,
+        status_code=status_code,
+    )
+
+
 def CLIENT_MISSING_HEADER(
     header: str,
     helper: Optional[str] = None,
@@ -55,6 +79,30 @@ def API_KEY_ERROR(
     return SocaError.return_error(
         error_id=inspect.currentframe().f_code.co_name,
         error_message=f"Error managing API Key for user: ",
+        helper=helper,
+        status_code=status_code,
+    )
+
+
+def CROSS_SITE_REQUEST(
+    helper: Optional[str] = None,
+    status_code: Optional[int] = 403,
+):
+    return SocaError.return_error(
+        error_id=inspect.currentframe().f_code.co_name,
+        error_message="Cross-site request rejected.",
+        helper=helper,
+        status_code=status_code,
+    )
+
+
+def SSO_REQUIRED(
+    helper: Optional[str] = None,
+    status_code: Optional[int] = 403,
+):
+    return SocaError.return_error(
+        error_id=inspect.currentframe().f_code.co_name,
+        error_message="This cluster requires single sign-on.",
         helper=helper,
         status_code=status_code,
     )

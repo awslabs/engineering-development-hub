@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Golden Image Lineage — Background CopyImage for account ownership.
+Golden Image Lineage -- Background CopyImage for account ownership.
 
 After a golden image is published, this module copies the AMI into
 account ownership so that:
@@ -14,7 +14,7 @@ source AMI. When CopyImage completes, the stack's active_ami_id is
 swapped to the owned copy.
 
 If CopyImage fails (e.g. Marketplace AMI, access denied), the publish
-succeeds regardless — the admin gets an advisory notification and the
+succeeds regardless -- the admin gets an advisory notification and the
 version record is stamped copy_failed.
 """
 
@@ -120,8 +120,11 @@ def _do_copy(stack_id: int, version_id: int, ami_id: str, source_ami_id: str) ->
         raise RuntimeError(f"AMI {ami_id} not found")
 
     _owner = _image_info["Images"][0].get("OwnerId", "")
-    if _owner == _account_id:
-        # Already account-owned — no copy needed
+    # An account-owned AMI that is still the publish source is the nominator's saved-desktop
+    # image, whose lifetime that user controls (resume and recycle both deregister it). Copy it
+    # so the stack runs on an image no user can consume. An AMI the sysprep flow already created
+    # differs from the source and needs no second copy.
+    if _owner == _account_id and ami_id != source_ami_id:
         logger.info(f"Golden lineage: {ami_id} already owned by {_account_id}, skip copy")
         _mark_copy_complete(stack_id, version_id, ami_id)
         return
@@ -154,7 +157,7 @@ def _do_copy(stack_id: int, version_id: int, ami_id: str, source_ami_id: str) ->
         # CopyImage can fail for Marketplace AMIs, access denied, etc.
         raise RuntimeError(f"CopyImage call failed: {err}")
 
-    logger.info(f"Golden lineage: CopyImage initiated → {_new_ami_id}")
+    logger.info(f"Golden lineage: CopyImage initiated to {_new_ami_id}")
 
     # Wait for the copy to complete
     _deadline = time.time() + _COPY_WAIT_TIMEOUT
@@ -185,6 +188,8 @@ def _mark_copy_complete(stack_id: int, version_id: int, owned_ami_id: str) -> No
     if _version:
         _version.owned_ami_id = owned_ami_id
         _version.lineage_status = "owned"
+        # Rollback repoints the stack at this field, so it has to name the owned copy too.
+        _version.ami_id = owned_ami_id
 
     # Only swap the stack AMI if this version is still the active one
     _stack = SoftwareStacks.query.filter_by(id=stack_id, is_active=True).first()

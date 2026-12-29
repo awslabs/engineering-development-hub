@@ -3,21 +3,26 @@
 
 # Begin - Install AMD Drivers
 function Install-AMDGpuDrivers {
+    # Driver package selected at RENDER time from the node's base OS, matching
+    # the Linux templates' /job/BaseOS pattern rather than string-matching
+    # (Get-ComputerInfo).OsName at runtime. AMD publishes no Windows client
+    # package, so windows11 is a deliberate no-driver case, named explicitly so
+    # it reads as a decision rather than an unlisted OS falling through.
     $keyPrefix = $false
-    $operatingSystem = (Get-ComputerInfo).OsName.ToLower()
 
-    if ($operatingSystem -like "*windows server 2019*") {
-       $keyPrefix = "AMD_GPU_WINDOWS_2K19"
-    }
-    elseif ($operatingSystem -like "*windows server 2022*") {
-       $keyPrefix = "AMD_GPU_WINDOWS_2K22"
-    }
-    elseif ($operatingSystem -like "*windows server 2025*") {
-        Log-Warning -Message "No AMD driver for Windows 2025, skipping GPU Drivers install ... "
-    }
-    else {
-        Log-Warning "BaseOS must be windows2019, windows2022 or windows2025, detected  ${operatingSystem}, skipping GPU Drivers install"
-    }
+{% if context.get("/job/BaseOS") == "windows2019" %}
+    $keyPrefix = "AMD_GPU_WINDOWS_2K19"
+{% elif context.get("/job/BaseOS") == "windows2022" %}
+    $keyPrefix = "AMD_GPU_WINDOWS_2K22"
+{% elif context.get("/job/BaseOS") == "windows2025" %}
+    Log-Warning -Message "No AMD driver for Windows Server 2025, skipping GPU Drivers install"
+{% elif context.get("/job/BaseOS") == "windows2028" %}
+    Log-Warning -Message "No AMD driver for Windows Server 2028 (preview), skipping GPU Drivers install"
+{% elif context.get("/job/BaseOS") == "windows11" %}
+    Log-Warning -Message "AMD publishes no Windows 11 client driver package, skipping GPU Drivers install"
+{% else %}
+    Log-Warning -Message "No AMD driver mapping for base OS '{{ context.get("/job/BaseOS") }}', skipping GPU Drivers install"
+{% endif %}
 
     if ($keyPrefix -ne $false) {
         $checkExistingDrivers = Get-PnpDevice -Class "Display"  | Where-Object { $_.FriendlyName -like "*AMD*" }

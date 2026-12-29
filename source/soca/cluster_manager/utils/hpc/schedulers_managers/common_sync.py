@@ -36,6 +36,45 @@ _PROVIDERS_WITH_PER_NODE_RECLAIM = frozenset(
     }
 )
 
+
+def _has_no_work(node) -> bool:
+    """
+    Whether the node is carrying no jobs at all.
+
+    The reaper cannot use the scheduler's state for this. PBS reports a node
+    as "free" whenever it has a slot to give, and that maps to IDLE, so a
+    shared node running two of its four jobs read as idle. The reaper then
+    tried to delete it on every cycle and PBS refused with "Cannot delete busy
+    object" -- ten times in one measured run, while two jobs ran on it. The
+    only reason nothing was lost is that the consumer deletes the stack solely
+    when de-registration succeeded.
+
+    Unknown counts as busy. Reaping on a guess terminates running work.
+    """
+    _assigned = node.assigned_cpu_slots()
+    if _assigned is None:
+        logger.debug(
+            "Keeping %s: cannot tell how many slots are assigned, so it is "
+            "treated as busy",
+            getattr(node, "instance_id", "?"),
+        )
+        return False
+    return _assigned == 0
+
+
+def _reclaimable_when_idle(node) -> bool:
+    """
+    True when an idle timer governs this node's lifetime.
+
+    Covers AlwaysOn capacity an admin provisioned and shared capacity the
+    orchestrator grew for a multiple_jobs queue. Capacity provisioned for one
+    job carries no timer: it is released when that job finishes.
+    """
+    if node.terminate_when_idle is None or node.terminate_when_idle <= 0:
+        return False
+    return True
+
+
 logger = logging.getLogger("soca_logger")
 
 
@@ -168,17 +207,23 @@ def sync_scheduler_config(
             )
         # End: Register EC2 nodes to PBS
 
-        # Begin: De-register EC2 Always-On nodes assigned to finished jobs
+        # Begin: De-register EC2 nodes owned by a single job, once that job is gone
         try:
+            # Shared capacity, like an AlwaysOn node, is not owned by any one
+            # job: it registers a key several jobs request, which is never an
+            # active job id, so matching on the key alone would de-register it
+            # on the first sync before any job reached it. An idle timer is what
+            # marks such capacity, and the idle reaper below is what releases it.
             _scheduler_nodes_assigned_to_finished_jobs = [
                 _scheduler_node
                 for _scheduler_node in scheduler_registered_nodes
                 if capacity_key(_scheduler_node.job_id).get("message")
                 not in _active_job_ids
                 and _scheduler_node.keep_forever is False
+                and not _reclaimable_when_idle(node=_scheduler_node)
             ]
             logger.debug(
-                f"De-registering EC2 nodes with KeepForever set to False assigned to finished jobs: {_scheduler_nodes_assigned_to_finished_jobs}: {_active_job_ids=}"
+                f"De-registering EC2 nodes owned by a finished job (keep_forever False, no idle timer): {_scheduler_nodes_assigned_to_finished_jobs}: {_active_job_ids=}"
             )
             for _scheduler_node in _scheduler_nodes_assigned_to_finished_jobs:
                 _scheduler_sync_actions.get(
@@ -282,20 +327,29 @@ def sync_scheduler_config(
                 )
 
             logger.debug(
-                "Checking AlwaysOn nodes idle past their own terminate_when_idle"
+                "Checking reclaimable nodes idle past their own terminate_when_idle"
             )
             for _stack_id, _stack_nodes in _registered_per_stack.items():
                 if not any(
-                    _node.keep_forever is True and _node.terminate_when_idle > 0
-                    for _node in _stack_nodes
+                    _reclaimable_when_idle(node=_node) for _node in _stack_nodes
                 ):
                     continue
 
                 _live_ec2_ids = _ec2_ids_per_stack.get(_stack_id, set())
                 _eligible = []
                 _idle_minutes = []
+                # Only PBS node models implement assigned_cpu_slots(); the base
+                # model returns None. The work check below reads None as busy,
+                # which is right on PBS -- an unreadable count must not get a
+                # running node reclaimed -- but on LSF or Slurm EVERY node
+                # returns None, so applying it there empties _eligible and the
+                # whole-stack delete further down never fires. That delete is
+                # not provider-gated and worked before this check existed, so
+                # gating the check is what keeps it working.
+                _stack_provider = _stack_nodes[0].scheduler_info.provider
+                _can_report_work = _stack_provider in _PROVIDERS_WITH_PER_NODE_RECLAIM
                 for _node in _stack_nodes:
-                    if _node.keep_forever is not True or _node.terminate_when_idle <= 0:
+                    if not _reclaimable_when_idle(node=_node):
                         logger.debug(
                             "Keeping %s: no idle timer, so it is reclaimed only "
                             "when its stack is deleted",
@@ -313,22 +367,50 @@ def sync_scheduler_config(
                             _node.node_state.value,
                         )
                         continue
+                    if _can_report_work and not _has_no_work(node=_node):
+                        # PBS calls a node with a spare slot "free", which maps
+                        # to IDLE, so the state check above passes for a shared
+                        # node that is running jobs. Only an empty node may be
+                        # reclaimed.
+                        logger.debug(
+                            "Keeping %s: %s slot(s) still carrying work",
+                            _node.instance_id,
+                            _node.assigned_cpu_slots(),
+                        )
+                        continue
                     # Through the cast engine, not a bare int(): this value is
                     # read off a scheduler payload, so it is exactly the
                     # untrusted-input case the cast engine exists for -- and it
                     # matches how is_dependency_casualty() converts the substate
                     # it reads from the same source.
-                    _cast = SocaCastEngine(
-                        data=_node.last_state_change_timestamp
-                    ).cast_as(int)
+                    #
+                    # idle_since(), not last_state_change_timestamp: on PBS
+                    # that is when the node last CHANGED STATE, and draining
+                    # from one job to none is free to free, so it does not
+                    # stamp. See SocaHpcNodePBS.idle_since.
+                    _idle_since = _node.idle_since()
+                    # Absent goes no further: the cast engine's failure path
+                    # logs at ERROR with a stack trace, and a node with no
+                    # idle clock yet is an ordinary cycle, not a fault.
+                    if _idle_since is None:
+                        logger.debug(
+                            "Keeping %s: no idle clock yet",
+                            _node.instance_id,
+                        )
+                        continue
+                    _cast = SocaCastEngine(data=_idle_since).cast_as(
+                        expected_type=int
+                    )
                     if _cast.get("success") is not True:
                         # Kept, not reclaimed: without a readable timestamp
                         # there is no evidence it has been idle at all, and
                         # guessing in the reclaim direction terminates a node
                         # that might be seconds old.
                         logger.warning(
-                            "Keeping %s: unreadable last_state_change_timestamp %r",
+                            "Keeping %s: no readable idle clock (last_used_time "
+                            "%r, last_state_change_timestamp %r)",
                             _node.instance_id,
+                            getattr(_node, "pbs_last_used_time", None),
                             _node.last_state_change_timestamp,
                         )
                         continue

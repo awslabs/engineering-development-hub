@@ -896,6 +896,12 @@ def _peer_to_item(peer: Peer) -> dict:
         # entirely, the field round-tripped to None on every write, so a value
         # set on a Peer was silently discarded rather than stored.
         item["endpoint_ipv6"] = peer.endpoint_ipv6
+    if peer.psk_fingerprint:
+        # Conditional rather than always written, so a cluster with no PSK
+        # leaves the attribute absent instead of storing an empty string. The
+        # validator reads an absent attribute and an empty one identically, and
+        # an absent one is what every row written before this field looks like.
+        item["psk_fingerprint"] = peer.psk_fingerprint
     if peer.decommissioned_at:
         item["decommissioned_at"] = peer.decommissioned_at
     if peer.tombstoned_at:

@@ -5,6 +5,7 @@ import click
 
 import re
 from commands.common import print_output, is_controller_instance, confirm
+from commands.filesystems_snapshot import snapshot as snapshot_group
 from commands.config import set as config_set
 from commands.config import get as config_get
 from commands.config import key_exists as config_key_exists
@@ -12,7 +13,7 @@ from utils.aws.ec2_helper import describe_instances_paginate
 from utils.aws.ssm_helper import describe_instance_platforms, execute_ssm_document
 from utils.cast import SocaCastEngine
 from utils.config import SocaConfig
-from utils.datamodels.constants import SocaLinuxBaseOS
+from utils.datamodels.constants import LINUX_BASE_OS_VALUES
 from utils.jinjanizer import SocaJinja2Generator
 from utils.validators import Validators
 
@@ -42,6 +43,8 @@ _MOUNT_TARGET_REGEX = {
     "s3": r"(?!(^(xn--|sthree-|sthree-configurator)|.+(-s3alias|--ol-s3)$))^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$",
 }
 
+_SECRET_ARN_REGEX = r"^arn:[a-z0-9-]+:secretsmanager:[a-z0-9-]+:\d{12}:secret:\S+$"
+
 # Node types whose bootstrap runs filesystems_automount.sh. dcv_broker and
 # dcv_gateway are absent on purpose: their user_data never mounts an EDH
 # filesystem, so applying to them would add a mount rather than repair one.
@@ -68,6 +71,9 @@ _APPLY_S3_PREFIX = "config/do_not_delete/bootstrap/apply"
 def filesystems():
     """Manage the cluster's mounted filesystem definitions."""
     pass
+
+
+filesystems.add_command(snapshot_group)
 
 
 @filesystems.command()
@@ -351,8 +357,8 @@ def set(
 @click.option(
     "-k",
     "--key",
-    type=click.Choice(["mount_options", "enabled", "mount_path", "mount_target", "mount_drive_letter", "cifs_share_name", "svm_netbios_name", "svm_organizational_unit", "svm_file_system_administrators_group"]),
-    help="You can only update mount_options, enabled, mount_path, mount_target, mount_drive_letter, cifs_share_name, svm_netbios_name, svm_organizational_unit or svm_file_system_administrators_group key for an existing filesystem.",
+    type=click.Choice(["mount_options", "enabled", "mount_path", "mount_target", "mount_drive_letter", "cifs_share_name", "svm_netbios_name", "svm_organizational_unit", "svm_file_system_administrators_group", "svm_service_account_secret_arn"]),
+    help="You can only update mount_options, enabled, mount_path, mount_target, mount_drive_letter, cifs_share_name, svm_netbios_name, svm_organizational_unit, svm_file_system_administrators_group or svm_service_account_secret_arn key for an existing filesystem.",
     required=True,
 )
 @click.option("-v", "--value", help="New value", required=True)
@@ -426,6 +432,13 @@ def update(ctx, filesystem_name, key, value, provider, force):
         if Validators.is_string_length_greater_than(value, 256) or not value.strip():
             print_output(
                 message="svm_file_system_administrators_group must be a non-empty AD group name, 256 chars max",
+                error=True,
+            )
+
+    if key == "svm_service_account_secret_arn":
+        if not re.match(_SECRET_ARN_REGEX, value):
+            print_output(
+                message=f"svm_service_account_secret_arn must be a Secrets Manager secret ARN. Expected Regex: {_SECRET_ARN_REGEX}",
                 error=True,
             )
 
@@ -633,7 +646,7 @@ def _apply_node_result(node: dict) -> dict:
 )
 @click.option(
     "--base-os",
-    type=click.Choice(SocaLinuxBaseOS),
+    type=click.Choice(LINUX_BASE_OS_VALUES),
     default=None,
     help="Base OS to render for. Defaults to /configuration/BaseOS. Set it when a target's AMI OS differs from the controller's, since package manager and Lustre client selection are rendered from it.",
 )

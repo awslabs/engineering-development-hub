@@ -1,3 +1,7 @@
+---
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 # EDH site configuration overlay -- EXAMPLE
 #
 # This file ships with EDH and is never loaded. Copy it to a name matching
@@ -67,6 +71,18 @@ Config:
   #   # creating a second rule for the same domain on the same VPC collides.
   #   create_route53_resolver: true
   #
+  #   # Where EDH creates computer objects, per class of node. Unset uses the
+  #   # directory default container, which AWS Managed AD does not let you
+  #   # delegate to a least-privilege account, so a scoped service account
+  #   # needs an OU here that it has rights on.
+  #   #
+  #   # Resolution for a node: its own key, then its group's "default", then
+  #   # this top-level "default". One OU for everything is "default" alone.
+  #   computer_ou:
+  #     default: "OU=Computers,OU=HPC,DC=ad,DC=example,DC=com"
+  #     # Per class, when site policy separates them: controller, login_node,
+  #     # storage, vdi.default/windows/linux, hpc.default/ephemeral/alwayson/pcs
+  #
   #   existing_active_directory:
   #     # The slice of the directory EDH works in. Full DNs are clearer than
   #     # relying on base_dn being appended.
@@ -113,11 +129,97 @@ Config:
   #       # Where the SVM's computer object is created. Point this at the OU
   #       # the service account was delegated on, not the domain-wide
   #       # Computers container.
+  #       # AWS Managed AD: defaults to that directory's Computers container.
+  #       # Self-managed AD: unset here falls back to
+  #       # Config.directoryservice.computer_ou.storage, then .default.
   #       organizational_unit_distinguished_name: "OU=Computers,OU=HPC,DC=ad,DC=example,DC=com"
   #
-  #       # On AWS Managed AD this is "AWS Delegated FSx Administrators".
-  #       # On a self-managed directory, name the group you delegated.
-  #       file_system_administrators_group: "AWS Delegated FSx Administrators"
+  #       # A dedicated account for this SVM's domain join, instead of
+  #       # Config.directoryservice.service_account_secret_arn. Same secret
+  #       # shape: a JSON string with username and password. Named here, the
+  #       # controller role is granted it at install; a secret named later
+  #       # with edhctl is readable only if it is one this cluster owns.
+  #       service_account_secret_arn: "arn:aws:secretsmanager:us-east-1:111122223333:secret:hpc/fsx-join-AbCdEf"
+  #
+  #       # The group granted administrative privileges on the file system.
+  #       # It MUST already exist in the directory: FSx creates the SVM's
+  #       # computer object before it validates this group, so a name that
+  #       # does not resolve leaves an orphan object behind in AD.
+  #       # AWS Managed AD: "AWS Delegated FSx Administrators" (the default).
+  #       # Self-managed AD: that group does not exist, so the default is
+  #       # "Domain Admins". Name a dedicated group here to narrow it.
+  #       file_system_administrators_group: "HPC FSx Administrators"
+
+  # ===================================================================
+  # TLS certificates for the browser-facing endpoints
+  # ===================================================================
+  #
+  # Each target defaults to whatever needs no decision: the DCV gateway
+  # self-signs, and the web UI keeps the certificate --tls-certificate set at
+  # install. Both make browsers warn, so set a target here to serve a trusted
+  # certificate instead.
+  #
+  # The installer prompts for these, so this file is for unattended installs
+  # and for recording the choice in version control. A CLI flag wins over this
+  # file, which wins over the prompt.
+  #
+  # tls_certs:
+  #   # Shared ACME settings, read by any target with provider: letsencrypt.
+  #   acme:
+  #     # Empty inherits Config.email[0]. Set it here to use a different
+  #     # address for CA expiry notices than for cluster mail.
+  #     email: "tls-admin@example.com"
+  #
+  #     # Pins the Route 53 zone for the DNS-01 challenge and skips public SOA
+  #     # discovery, which can SERVFAIL on split-horizon or corporate
+  #     # resolvers. Worth setting whenever you know the zone.
+  #     hosted_zone_id: "Z0123456789ABCDEFGHIJ"
+  #
+  #     # ALWAYS point a first install at staging. Production allows five
+  #     # duplicate certificates per week and a few failed attempts will spend
+  #     # that; a staging certificate is untrusted by browsers but proves the
+  #     # whole path works.
+  #     directory_url: "https://acme-staging-v02.api.letsencrypt.org/directory"
+  #
+  #     # How many certificates are issued across the targets using ACME.
+  #     #   discrete (default)  one per target. The private key found on one
+  #     #                       host authenticates that host and nothing else.
+  #     #   shared              one certificate naming every target. One
+  #     #                       issuance, but the same key everywhere.
+  #     #   wildcard            one "*.example.com". Also covers names that
+  #     #                       have nothing to do with the cluster.
+  #     # discrete is the default because it is the only one that keeps a key
+  #     # compromise to the endpoint that leaked it.
+  #     mode: "discrete"
+  #
+  #   # The browser-facing DCV streaming gateway.
+  #   dcv_gateway:
+  #     # self_signed (default) | acm | acm_acme | byo | letsencrypt
+  #     # acm needs an EXPORTABLE certificate: TLS terminates on the gateway
+  #     # host, so the private key has to be retrievable. acm_acme does not:
+  #     # ACM issues over ACME and the key is generated on the gateway.
+  #     provider: "letsencrypt"
+  #
+  #     # The name browsers connect to. Point it at the DCV frontend NLB after
+  #     # the install; EDH does not create the record.
+  #     hostname: "dcv.example.com"
+  #
+  #     # true hard-fails the bootstrap when the certificate does not validate.
+  #     # false (default) warns and falls back to self-signed, so streaming
+  #     # stays up. Set true if a trusted certificate is mandatory.
+  #     strict: false
+  #
+  #   # The cluster web UI, served by the ALB.
+  #   web_ui:
+  #     # existing (default) | byo | letsencrypt
+  #     # No acm option: --tls-certificate already takes an ACM ARN directly,
+  #     # and no self_signed either, because --tls-certificate auto is what
+  #     # produces one. An ALB never sees a private key, so nothing here needs
+  #     # an exportable certificate.
+  #     provider: "letsencrypt"
+  #
+  #     # The name browsers use for the web UI. Point it at the cluster ALB.
+  #     hostname: "edh.example.com"
 
   # ===================================================================
   # Anything else in default_config.yml can be overridden the same way

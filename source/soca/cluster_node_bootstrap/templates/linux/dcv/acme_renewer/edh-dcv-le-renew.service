@@ -1,0 +1,10 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+[Unit]
+Description=EDH DCV gateway Let's Encrypt (ACME) auto-renewer
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/environment
+ExecStart=/usr/local/sbin/edh-dcv-le-renew.sh

@@ -129,6 +129,28 @@ confirm() {
     done
 }
 
+# True when $1 is a version string at or above SOCA_CDK_VERSION. Compares
+# numerically per component, so 2.1149.0 sorts above 2.176.0 where a string
+# compare does not.
+cdk_version_at_least() {
+    [[ -n "$1" ]] || return 1
+    python3 - "$1" "$SOCA_CDK_VERSION" <<'PY'
+import re
+import sys
+
+
+def parts(value):
+    return [int(_p) for _p in re.findall(r"\d+", value)]
+
+
+_found, _want = parts(sys.argv[1]), parts(sys.argv[2])
+_width = max(len(_found), len(_want))
+_found += [0] * (_width - len(_found))
+_want += [0] * (_width - len(_want))
+sys.exit(0 if _found >= _want else 1)
+PY
+}
+
 run_cmd() {
     local msg="$1"
     shift
@@ -203,6 +225,12 @@ SOCA_PYTHON_SKIP_VENV=${SOCA_PYTHON_SKIP_VENV:-"false"}
 # not affect deployed compute.
 SOCA_PYTHON_VERSION=${SOCA_PYTHON_VERSION:-"3.14"}
 export SOCA_PYTHON_VERSION
+
+# Minimum AWS CDK CLI. Raise it with the aws-cdk-lib pin in
+# resources/src/requirements.txt: 2.278.0 writes cloud assembly schema 55.0.0,
+# which no CLI below 2.1149.0 can read. Keep in step with AWS_CDK_VERSION in
+# deployment/codebuild/buildspec.yml.
+SOCA_CDK_VERSION=${SOCA_CDK_VERSION:-"2.1149.0"}
 
 PYENV_URL="https://pyenv.run"
 INSTALLER_DIRECTORY=$(dirname $(realpath "$0"))
@@ -484,13 +512,79 @@ if [[ ! -d $NVM_DIR ]]; then
 
     run_cmd "Installing Node.js ${SOCA_NODE_VERSION}" nvm install "${SOCA_NODE_VERSION}"
     log_step "Node.js ${SOCA_NODE_VERSION} installed"
-
-    run_cmd "Installing AWS CDK" npm install -g aws-cdk
-    log_step "AWS CDK installed"
 else
     source "$NVM_DIR/nvm.sh"
     source "$NVM_DIR/bash_completion"
     log_step "NVM loaded (Node.js $(node --version 2>/dev/null || echo 'unknown'))"
+fi
+
+# === AWS CDK CLI =============================================================
+# The CLI reads the cloud assembly schema aws-cdk-lib writes, and that schema
+# moves with the library pin, so a CLI older than SOCA_CDK_VERSION fails at
+# synth after the venv and dependency install have been paid for. This runs on
+# every invocation: the install above only provisions the CLI when NVM_DIR is
+# created, so later runs kept whatever cdk sat on PATH.
+CDK_RESOLVED="$(cdk --version 2>/dev/null | awk '{print $1}')"
+
+if ! cdk_version_at_least "$CDK_RESOLVED"; then
+    run_cmd "Installing AWS CDK ${SOCA_CDK_VERSION}" npm install -g "aws-cdk@${SOCA_CDK_VERSION}"
+    hash -r 2>/dev/null || true
+    CDK_RESOLVED="$(cdk --version 2>/dev/null | awk '{print $1}')"
+fi
+
+if ! cdk_version_at_least "$CDK_RESOLVED"; then
+    log_fail "AWS CDK CLI ${SOCA_CDK_VERSION} or newer required to read aws-cdk-lib's cloud assembly schema"
+    log_info "  resolved: ${CDK_RESOLVED:-not found} from $(command -v cdk 2>/dev/null || echo PATH)"
+    log_info "  a cdk installed outside this installer (homebrew, system npm) takes precedence on PATH"
+    exit 1
+fi
+log_step "AWS CDK ${CDK_RESOLVED}"
+
+# === jsii package cache ======================================================
+# jsii verifies that its package cache, and every directory above it, is owned
+# by the current user and not writable by group or others, and aborts the
+# aws_cdk import when it is not. The default cache location lives under $HOME,
+# so a managed environment that provisions a group- or world-writable home
+# directory can never satisfy that check: the installer dies while importing
+# the CDK, naming jsii rather than anything an operator can act on, and it
+# does so after the venv and the dependency install have already been paid for.
+#
+# jsii skips that verification for a cache root supplied through
+# JSII_RUNTIME_PACKAGE_CACHE_ROOT, so redirect the cache to a directory the
+# installer owns, created with mode 0700. jsii trusts a configured path without
+# checking it -- anyone who can write there can change the code the CDK loads
+# -- so refuse any path that is a symlink or that we do not own.
+#
+# The default location is probed by running jsii's own check (the CDK import
+# the installer performs first) rather than by reimplementing its rules here,
+# and is redirected only when it actually fails, so a host with a private home
+# directory keeps both jsii's verification and its existing warm cache. An
+# operator who has already chosen a cache root, or disabled the cache, is left
+# alone.
+if [[ -z "${JSII_RUNTIME_PACKAGE_CACHE_ROOT:-}" && "${JSII_RUNTIME_PACKAGE_CACHE:-enabled}" != "disabled" ]]; then
+    JSII_PROBE_RC=0
+    JSII_PROBE_OUTPUT="$(python3 -c 'import aws_cdk.aws_logs' 2>&1)" || JSII_PROBE_RC=$?
+    if [[ $JSII_PROBE_RC -eq 0 ]]; then
+        log_step "jsii package cache usable at its default location"
+    elif grep -q 'jsii package cache' <<< "$JSII_PROBE_OUTPUT"; then
+        JSII_CACHE_ROOT="$INSTALLER_DIRECTORY/resources/src/envs/jsii-cache"
+        log_warn "jsii rejected its default package cache (it sits under a directory writable by group or others)"
+        if mkdir -p "$JSII_CACHE_ROOT" 2>/dev/null &&
+            [[ ! -L "$JSII_CACHE_ROOT" && -O "$JSII_CACHE_ROOT" ]] &&
+            chmod 0700 "$JSII_CACHE_ROOT" 2>/dev/null; then
+            export JSII_RUNTIME_PACKAGE_CACHE_ROOT="$JSII_CACHE_ROOT"
+            log_step "jsii package cache ${SYMBOL_ARROW} ${JSII_CACHE_ROOT}"
+        else
+            log_fail "Unable to create a private jsii package cache at ${JSII_CACHE_ROOT}"
+            log_info "Create that directory owned by you with mode 0700, or set JSII_RUNTIME_PACKAGE_CACHE_ROOT to one that is, then re-run."
+            exit 1
+        fi
+    else
+        # The CDK import failed for some other reason. Leave the cache alone so
+        # the installer reports the real error with its own context.
+        log_info "jsii package cache not verified (CDK import failed for another reason)"
+    fi
+    unset JSII_PROBE_OUTPUT JSII_PROBE_RC
 fi
 
 # === AWS CLI =================================================================

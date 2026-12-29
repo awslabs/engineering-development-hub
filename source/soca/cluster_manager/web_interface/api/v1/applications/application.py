@@ -21,8 +21,8 @@ logger = logging.getLogger("soca_logger")
 
 
 class Application(Resource):
-    @feature_flag(flag_name="HPC", mode="api")
     @admin_api
+    @feature_flag(flag_name="HPC", mode="api")
     def post(self):
         """
         Create application profile
@@ -42,7 +42,7 @@ class Application(Resource):
               minLength: 1
               maxLength: 100
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication (must be admin)
+            description: EDH username for authentication (must be admin)
             example: "admin.user"
           - in: header
             name: X-EDH-TOKEN
@@ -51,7 +51,7 @@ class Application(Resource):
               type: string
               minLength: 10
               maxLength: 1000
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
         requestBody:
           required: true
@@ -263,7 +263,7 @@ class Application(Resource):
               minLength: 1
               maxLength: 100
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication (must be admin)
+            description: EDH username for authentication (must be admin)
             example: "admin.user"
           - in: header
             name: X-EDH-TOKEN
@@ -272,7 +272,7 @@ class Application(Resource):
               type: string
               minLength: 10
               maxLength: 1000
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
         requestBody:
           required: true
@@ -469,8 +469,8 @@ class Application(Resource):
                 helper=f"Unable to edit existing application db entry due to {err}",
             ).as_flask()
 
-    @feature_flag(flag_name="HPC", mode="api")
     @admin_api
+    @feature_flag(flag_name="HPC", mode="api")
     def delete(self):
         """
         Delete application profile
@@ -490,7 +490,7 @@ class Application(Resource):
               minLength: 1
               maxLength: 100
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication (must be admin)
+            description: EDH username for authentication (must be admin)
             example: "admin.user"
           - in: header
             name: X-EDH-TOKEN
@@ -499,7 +499,7 @@ class Application(Resource):
               type: string
               minLength: 10
               maxLength: 1000
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
         requestBody:
           required: true

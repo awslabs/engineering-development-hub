@@ -1,24 +1,27 @@
 ---
-# SOCA AMI List for govcloud partition generated 2026-07-29 19:05:34 UTC
+# SOCA AMI List for govcloud partition generated 2026-12-22 19:52:49 UTC
 us-gov-west-1:
   x86_64:
-    amazonlinux2: ami-02bcbe19c350dab35
-    amazonlinux2023: ami-0d76eb8117b66866e
-    rhel10: ami-0e24ca09e911f51c4
-    rhel7: ami-0f89fe9d39cd3e03a
-    rhel8: ami-0c1af1ea393b4bc82
-    rhel9: ami-08725d2d127a77155
-    ubuntu2204: ami-0c8beb8664e2478c5
-    ubuntu2404: ami-07d2565c72ff658f3
+    amazonlinux2: ami-0424fcbbf8ef76f7e
+    amazonlinux2023: ami-0bafc9cc1fce8ac61
+    amazonlinux2027: ami-0b0639a50b775ba97
+    rhel10: ami-0d54e43fe64bb9512
+    rhel8: ami-00c462e48f35d932a
+    rhel9: ami-0ca9ca7bc7ac1e676
+    ubuntu2204: ami-0ef402064106f7563
+    ubuntu2404: ami-047312c440af0701d
+    ubuntu2604: ami-0499fce91072f21af
     windows2019: /aws/service/ami-windows-latest/Windows_Server-2019-English-Full-Base
     windows2022: /aws/service/ami-windows-latest/Windows_Server-2022-English-Full-Base
     windows2025: /aws/service/ami-windows-latest/Windows_Server-2025-English-Full-Base
   arm64:
-    amazonlinux2: ami-07c285c9bf93f49cc
-    amazonlinux2023: ami-094dfc475e64dc3f3
-    rhel10: ami-07489310ac549e527
-    rhel8: ami-09e308f7a34ed6f95
-    rhel9: ami-07f237a4173a414dc
-    ubuntu2204: ami-01322c1fed711bf4c
-    ubuntu2404: ami-0442dedcdf8aa6f99
-# SOCA AMI List for govcloud partition generated 2026-07-29 19:05:34 UTC
+    amazonlinux2: ami-08b90faa51747dedf
+    amazonlinux2023: ami-097c9c4422df5fd50
+    amazonlinux2027: ami-0da2a69d9a5782c21
+    rhel10: ami-0c3a073bb4c7a8c6c
+    rhel8: ami-060db65c9a69b047b
+    rhel9: ami-080258684806fcc05
+    ubuntu2204: ami-0983e2883151703a1
+    ubuntu2404: ami-0f277c50497d8db9d
+    ubuntu2604: ami-0368d56e452c6cf10
+# SOCA AMI List for govcloud partition generated 2026-12-22 19:52:49 UTC

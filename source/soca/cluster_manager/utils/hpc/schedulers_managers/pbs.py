@@ -25,6 +25,10 @@ from utils.datamodels.hpc.pbs.node import SocaHpcNodePBS
 from utils.aws.cloudformation_client import SocaCfnClient
 from utils.aws.boto3_wrapper import get_boto
 from utils.hpc.scheduler_command_builder import SocaHpcPBSJobCommandBuilder
+from utils.hpc.node_characteristics import (
+    is_external_node,
+    node_characteristic_assignments,
+)
 
 logger = logging.getLogger("soca_logger")
 
@@ -40,6 +44,11 @@ class SocaSchedulerPBSNodesManager:
 
     @staticmethod
     def delete_associated_capacity(stack_name: str) -> SocaResponse:
+        if not stack_name:
+            # Nodes EDH did not provision, such as the controller's default node.
+            logger.info("No associated stack to delete")
+            return SocaResponse(success=True, message="no associated stack to delete")
+
         logger.info(f"About to delete {stack_name=}")
         _delete_stack_request = SocaCfnClient(stack_name=stack_name).delete_stack(
             ignore_missing_stack=True
@@ -180,9 +189,7 @@ class SocaSchedulerPBSNodesManager:
                             f"Unable to delete associated capacity {_pbs_nodes.stack_id} due to {_delete_associated_capacity.get('message')}"
                         )
                     else:
-                        logger.info(
-                            f"Associated capacity {_pbs_nodes.stack_id} deleted successfully"
-                        )
+                        logger.info(_delete_associated_capacity.get("message"))
 
         _deregister_scheduler_nodes_finished_jobs = _sync_actions.get(
             "deregister_scheduler_nodes_finished_jobs"
@@ -361,6 +368,11 @@ class SocaSchedulerPBSNodesManager:
                 )
 
                 for _node_name, node_info in _pbsnodes_output.get("nodes", {}).items():
+                    if is_external_node(
+                        resources_available=node_info.get("resources_available", {})
+                    ).get("message"):
+                        logger.debug("Skipping external node %s", _node_name)
+                        continue
                     try:
 
                         if node_info.get("state") in [
@@ -448,9 +460,14 @@ class SocaSchedulerPBSNodesManager:
                             pbs_last_state_change_time=node_info.get(
                                 "last_state_change_time", None
                             ),
+                            # When a job last stopped using this vnode. Absent
+                            # until one has, so it stays None on a node that
+                            # has never run anything.
+                            pbs_last_used_time=node_info.get("last_used_time", None),
                         )
 
-                        logger.debug(f"Found {_node} on pbsnodes")
+                        # Lazy %s: renders a whole node model, once per node.
+                        logger.debug("Found %s on pbsnodes", _node)
                         _registered_nodes_on_scheduler.append(_node)
 
                     except ValidationError as ve:
@@ -576,12 +593,25 @@ class SocaSchedulerPBSNodesManager:
                 f"resources_available.keep_forever={soca_node.keep_forever}",  # mandatory
                 f"resources_available.terminate_when_idle={soca_node.terminate_when_idle}",  # mandatory
                 f"resources_available.stack_id={soca_node.stack_id}",  # mandatory
-                f"resources_available.compute_node={soca_node.job_id}",  # mandatory
+                # The shared key when this node serves a multiple_jobs queue,
+                # otherwise the job id. Jobs match on this resource, so a shared
+                # key is what lets several of them run here.
+                f"resources_available.compute_node={soca_node.compute_node_key or soca_node.job_id}",  # mandatory
                 f"resources_available.instance_id={soca_node.instance_id}",  # mandatory
                 f"resources_available.instance_type={soca_node.instance_type}",  # mandatory
                 f"resources_available.availability_zone={soca_node.availability_zone}",
                 f"resources_available.subnet_id={soca_node.subnet_id}",
             ]
+
+            # Hardware characteristics a job can match on. Never mandatory: the
+            # call returns an empty list when the catalog cannot be read, so the
+            # node still registers with the resources above.
+            _characteristics = node_characteristic_assignments(
+                instance_type=soca_node.instance_type,
+                node_labels=soca_node.node_labels,
+                architecture=soca_node.architecture,
+            )
+            _node_resources_available.extend(_characteristics.get("message"))
 
             logger.info(
                 f"Node {_pbs_mom} successfully registered, adding custom node_resources: {_node_resources_available} "

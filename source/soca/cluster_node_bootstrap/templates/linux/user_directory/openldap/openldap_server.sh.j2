@@ -6,7 +6,7 @@ function openldap_server_install () {
   log_info "Configuring OpenLDAP Server"
   pushd ${EDH_BOOTSTRAP_ASSETS_FOLDER}
 
-  {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+  {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
     # Debian Based Distro
     if ! verify_package_installed slapd; then
       log_info "slapd not installed, installing it "
@@ -35,6 +35,10 @@ function openldap_server_install () {
   local SOCA_LDAP_DOMAIN_NAME="{{ context.get("/configuration/UserDirectory/domain_name") }}"
   local SOCA_LDAP_BASE="{{ context.get("/configuration/UserDirectory/domain_base") }}"
   local SOCA_LDAP_ENDPOINT="{{ context.get("/configuration/UserDirectory/endpoint") }}"
+  # No override_homedir here: EDH writes homeDirectory itself for OpenLDAP.
+{%- set _unix_home_root = (context.get("/configuration/UserDirectory/unix_home_root") or "/data/home") | string -%}
+{%- set _unix_home_root = _unix_home_root.rstrip("/") or "/data/home" %}
+  local UNIX_HOME_ROOT={{ _unix_home_root | sh_quote }}
   local SOCA_LDAP_PEOPLE_SEARCH_BASE="{{ context.get("/configuration/UserDirectory/people_search_base") | lower }}"
   local SOCA_LDAP_GROUP_SEARCH_BASE="{{ context.get("/configuration/UserDirectory/group_search_base") | lower }}"
   local SOCA_LDAP_ADMINS_SEARCH_BASE="{{ context.get("/configuration/UserDirectory/admins_search_base") | lower }}"
@@ -51,7 +55,7 @@ function openldap_server_install () {
   local ADMIN_LDAP_SERVICE_ACCOUNT_PASSWORD_ENCRYPTED=$(/sbin/slappasswd -s "${ADMIN_LDAP_SERVICE_ACCOUNT_PASSWORD}" -h "{SSHA}")
 
   local OPENLDAP_PATH_PREFIX
-  {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+  {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
     OPENLDAP_PATH_PREFIX="/etc/ldap"
   {% else %}
     OPENLDAP_PATH_PREFIX="/etc/openldap"
@@ -72,7 +76,7 @@ function openldap_server_install () {
   {% if context.get("/job/BaseOS") in ("amazonlinux2", "amazonlinux2023", "amazonlinux2027") %}
     log_info "No SLAPD_SERVICES updates needed on Amazon Linux, services ldap:/// ldapi:/// ldaps:/// managed via /usr/lib/systemd/system/slapd.service"
   
-  {% elif context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+  {% elif context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
      ATTEMPT=1
      while [[ ${ATTEMPT} -le 5 ]]; do
         if cp /etc/default/slapd /etc/default/slapd.soca.backup; then
@@ -114,7 +118,7 @@ function openldap_server_install () {
       -subj "/CN=${SOCA_LDAP_DOMAIN_NAME}" \
       -keyout ${OPENLDAP_PATH_PREFIX}/certs/soca.key -out ${OPENLDAP_PATH_PREFIX}/certs/soca.crt
 
-  {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+  {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
     chown openldap:openldap ${OPENLDAP_PATH_PREFIX}/certs/soca.key ${OPENLDAP_PATH_PREFIX}/certs/soca.crt
     chmod 600 ${OPENLDAP_PATH_PREFIX}/certs/soca.key ${OPENLDAP_PATH_PREFIX}/certs/soca.crt
   {% else %}
@@ -122,7 +126,7 @@ function openldap_server_install () {
     chmod 600 ${OPENLDAP_PATH_PREFIX}/certs/soca.key ${OPENLDAP_PATH_PREFIX}/certs/soca.crt
   {% endif %}
 
-  {% if context.get("/job/BaseOS") in ("amazonlinux2023", "amazonlinux2027", "amazonlinux2","centos7", "rhel7", "rhel8", "rhel9", "rocky8", "rocky9")  %}
+  {% if context.get("/job/BaseOS") in ("amazonlinux2023", "amazonlinux2027", "amazonlinux2","centos7", "rhel7", "rhel8", "rhel9", "rhel10", "rocky8", "rocky9", "rocky10")  %}
       log_info "Adding OpenLDAP self-signed certificate to system CA trust store"
       cp ${OPENLDAP_PATH_PREFIX}/certs/soca.crt /etc/pki/ca-trust/source/anchors/
       log_info "Updating system CA Trust Store"
@@ -309,7 +313,7 @@ full_name_format = %2\$s\%1\$s
 domains = default
 
 [nss]
-homedir_substring = /data/home
+homedir_substring = ${UNIX_HOME_ROOT}
 
 [pam]
 

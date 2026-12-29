@@ -5,6 +5,48 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Calendar Versioning](https://calver.org/).
 
+## [26.12.0] - 2026-12-28
+
+### Features
+
+- Added single sign-on with any OpenID Connect provider, tested with Microsoft Entra ID, Keycloak and Amazon Cognito
+  - Added `edhctl sso` to check, configure and disable single sign-on
+- Added credential-free Active Directory join: nodes join the domain without holding the directory service credential
+- Added VDI capacity groups: desktops launch from an ordered list of instance types, On-Demand or Spot
+- Added desktop rename, and launching a new desktop from an existing one
+- Enhanced fair share scheduling (`queue_mode: "fairshare"`): capacity is shared in turns between users, jobs gain priority the longer they wait, and users already holding capacity yield to others.
+  New options add a malus by nodes, vCPUs and instance type and a priority bump for `priority_projects`, all configurable in the queue `fair_share` block (see `docs/HpcFairShare.md`).
+- Added job packing on `job-shared` queues, including job arrays
+- Added hardware-aware job placement: nodes publish architecture, CPU vendor and GPU details, and jobs request them in `select`
+  - Added `--node-label` to tag AlwaysOn and external capacity for jobs to target
+- Added external scheduler nodes: on-premises or lab servers join the cluster with `edhctl nodes create-external`
+- Added in-flight capacity status on queued jobs
+- Added license availability metrics in CloudWatch
+- Added pagination, a status filter and an output viewer to My HPC Jobs
+- Added an OpenPBS datastore on Aurora PostgreSQL (Preview), controlled via `edhctl schedulers datastore`
+- Added an Operations page and service quota monitoring, with quota increase requests from the web interface
+- Added `edhctl tui` full-screen tools for Active Directory and client prefix lists
+  - Added `edhctl prefix-lists`, `edhctl ad` and `edhctl logs alb`
+- Added Ubuntu 26.04, RHEL 10 and Rocky Linux 10 for every role, plus Windows 11 and Windows Server 2028 (Preview) desktops
+- Added post-quantum TLS on the web interface and nodes, managed with `edhctl crypto`
+- Added browser-trusted TLS certificates for the DCV streaming gateway and the cluster web UI, configured per endpoint in the new `Config.tls_certs` block.
+  - Added the `edhctl cert` command group to manage endpoint certificates on a running cluster.
+- Added per-base-OS EFA installer pins: a `base_os` group under `system.efa`.
+
+### Changed
+
+- Updated Amazon DCV to 2026.0
+- Updated the EFA installer to 1.52.1, which adds EFA on Amazon Linux 2027 and Ubuntu 26.04. Amazon Linux 2 stays on 1.49.0 as it is now EOL.
+- Virtual desktops only offer session types valid for their base OS
+- Load balancer access logs are on by default for new clusters
+
+### Fixes
+
+- Fixed Apptainer EFA container builds being handed an incorrect EFA installer tree.
+- During installation - fixed `--fs-apps-provider` and `--fs-data-provider` not suppressing the filesystem prompts.
+- Fixed the installer aborting while importing the AWS CDK on hosts whose home directory is writable by group (e.g. CloudShell)
+- Fixed the virtual desktop and target node session-state endpoints not scoping their response to the requesting user.
+
 ## [26.11.0] - 2026-11-05
 
 ### Features
@@ -37,6 +79,7 @@ and this project adheres to [Calendar Versioning](https://calver.org/).
 - Updated the installer to Python 3.14 and the cluster Python to 3.13
 - Updated GPU drivers (GRID 20.2 default, per-family NVIDIA driver pins, `g7` support) and the AMI list (new Rocky and Ubuntu versions)
 - Bootstrap logs are now stored per instance (`<hostname>/<instance_id>/`)
+- The installer now fails fast when `directoryservice.provider` is `existing_active_directory` or `existing_openldap` and `domain_name` or `base_dn` (or, for Active Directory, `short_name`) is not set, instead of silently deriving values that do not match the existing directory.
 
 ### Fixes
 
@@ -61,6 +104,10 @@ and this project adheres to [Calendar Versioning](https://calver.org/).
 - Fixed the WebUI footer cluster name and version not being translatable in any locale.
 - Fixed compiled translation catalogs (`.mo`) being included in release packages. They are rebuilt automatically when the web tier starts.
 - Fixed a non-inclusive term in a code comment that failed the release build's inclusive-words check.
+- Fixed file browser uploads letting a user make the web server write a file anywhere on the controller, either through a symlink in their home folder (for example to `/etc/cron.d/`) or by sending a folder path without a trailing slash. Uploads (classic and resumable) now check the real target folder against `PATH_TO_RESTRICT` and the user's write permission, never write through a symlink, and only replace an existing file if it is a regular file owned by the uploader.
+- Fixed the file browser "download all" and multi-file downloads letting any user archive files outside the browsable area, for example through a symlink in their home folder pointing to `/etc/passwd`. Downloads now refuse symlinks and special files, check the directory and every file against `PATH_TO_RESTRICT` and the user's read permission based on the file actually opened, and store only file names (not full controller paths) in the archive.
+- Fixed the admin-configured API token policy never taking effect. Saving it through `PUT /api/admin/tokens/policy` was rejected by the configuration validator while the endpoint still returned success, and reading it returned the configuration editor metadata instead of the policy, so `global_deny`, `require_expiration` and every limit always used the built-in defaults. The policy is now saved and applied, and a failed save returns an error.
+- Fixed Active Directory users not getting sudo when their group `member` DN uses a display name (for example `CN=John Doe` for login `user123`). The sudo check now looks up the user by `sAMAccountName` and checks (nested) membership of the admin group. `GET /api/ldap/sudo` also rejects usernames that do not match the username pattern.
 - Fixed resource mirroring rejecting correct downloads with a SHA-256 mismatch when a configuration block pins several artifacts, such as `apptainer`. Installs with mirroring enabled rolled back.
 
 ## [26.8.0] - 2026-08-14

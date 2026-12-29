@@ -186,6 +186,10 @@ def _get_authorized_application_profile(app_id: str) -> dict | None:
     return _profiles[0] if _profiles else None
 
 
+# Characters a job script would interpret if a path were rendered into it unquoted.
+_SHELL_UNSAFE_PATH = re.compile(r"[$`;|&<>()'\"\\*?!{}\[\]~#\s\x00]")
+
+
 def _validate_file_picker_values(profile_form: list, form, user: str) -> tuple[dict, str | None]:
     """
     Validate every EDH file picker value submitted for this workflow against the field
@@ -231,6 +235,12 @@ def _validate_file_picker_values(profile_form: list, form, user: str) -> tuple[d
                 return {}, _("%(label)s: %(path)s must be an absolute path.", label=_label, path=_path)
 
             _real = pathlib.Path(_path).resolve()
+            if _SHELL_UNSAFE_PATH.search(_path) or _SHELL_UNSAFE_PATH.search(str(_real)):
+                return {}, _(
+                    "%(label)s: %(path)s contains characters that are not allowed in a job path.",
+                    label=_label,
+                    path=_path,
+                )
             # Same generic message for missing / denied paths so the check does not reveal
             # whether a path the user cannot read exists.
             _denied = _(
@@ -715,13 +725,13 @@ def send_job():
                     _job_to_submit = _job_to_submit.replace(
                         _shebang,
                         _shebang
-                        + "\n#Added by SOCA Web UI \n"
+                        + "\n#Added by EDH Web UI \n"
                         + f"#PBS -l select={_requested_node_count}:ncpus={_cpu_per_system}:mpiprocs={_cpu_per_system}\n",
                     )
                 else:
                     # Add first line
                     _job_to_submit = (
-                        "# Added by SOCA Web UI \n"
+                        "# Added by EDH Web UI \n"
                         f"#PBS -l select={_requested_node_count}:ncpus={_cpu_per_system}:mpiprocs={_cpu_per_system}\n"
                         + _job_to_submit
                     )

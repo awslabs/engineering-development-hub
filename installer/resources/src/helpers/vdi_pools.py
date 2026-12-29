@@ -189,7 +189,7 @@ def setup_reconciler(scope, soca_resources, user_specified_variables, lambda_run
     templates, scheduled actions, alarms) at RUNTIME via boto3. Its role is
     scoped per-function (auditable in isolation): DDB on the pool tables;
     autoscaling/ec2 mutations tag-gated to this cluster; iam:PassRole limited
-    to the EC2/ASG services.
+    to the VDI node role and to the EC2/ASG services.
     """
     _cid = user_specified_variables.cluster_id
     _runtime = lambda_runtime
@@ -330,10 +330,22 @@ def setup_reconciler(scope, soca_resources, user_specified_variables, lambda_run
                     ],
                     resources=["*"],
                 ),
-                # Pass the VDI node instance role to EC2/ASG only.
+                # Pass the VDI node instance role to EC2/ASG only. Scoped to
+                # that one role ARN rather than "*": the pool launch templates
+                # carry /configuration/VdiNodeInstanceProfileArn
+                # (vdi_pool_render.py), so it is the only role this function
+                # ever passes. With "*" this function was a confused deputy:
+                # the controller role can write the pool config table and
+                # invoke the reconciler, so a holder of the controller role
+                # could set a launch_spec instance profile for any EC2-trusted
+                # role in the account and have this function pass it, getting
+                # around the controller's own PassRole, which is limited to the
+                # node roles in ControllerEC2Write.json. On the BYO-role
+                # path vdi_node_role aliases the operator's compute-node role
+                # (helpers/iam.py), which is the role those VDIs launch under.
                 iam.PolicyStatement(
                     actions=["iam:PassRole"],
-                    resources=["*"],
+                    resources=[soca_resources["vdi_node_role"].role_arn],
                     conditions={
                         "StringEquals": {
                             "iam:PassedToService": [
@@ -388,7 +400,10 @@ def setup_reconciler(scope, soca_resources, user_specified_variables, lambda_run
     if _relay_lambda is not None:
         _err_targets.append(("DcvEventRelay", _relay_lambda.log_group))
     for _label, _lg in _err_targets:
-        _metric_name = f"{_label}Errors"
+        # The namespace is shared by every cluster in the account and a log
+        # metric filter can only dimension on fields its pattern extracts,
+        # which this one has none of, so the cluster goes in the metric name.
+        _metric_name = f"{_cid}-{_label}Errors"
         logs.MetricFilter(
             scope,
             f"{_cid}-{_label}ErrorMetricFilter",

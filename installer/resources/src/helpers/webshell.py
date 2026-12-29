@@ -336,13 +336,13 @@ def setup_webshell(
         key_name="Config.webshell.port",
         expected_type=int,
         required=False,
-        default=7681,
+        default=918,
     )
     _webshell_health_port: int = get_config_key(
         key_name="Config.webshell.health_port",
         expected_type=int,
         required=False,
-        default=7682,
+        default=919,
     )
     cluster_id = user_specified_variables.cluster_id
     logger.debug(

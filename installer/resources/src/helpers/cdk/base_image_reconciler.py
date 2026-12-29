@@ -40,6 +40,7 @@ def build_base_image_reconciler(
     database_name: str,
     region: str,
     get_lambda_runtime_version,
+    user_specified_variables=None,
 ):
     """Create the base image reconciler Lambda + EventBridge rules.
 
@@ -49,6 +50,8 @@ def build_base_image_reconciler(
         database_name: Aurora default database name.
         region: cluster region (source/dest of copies, resolution key).
         get_lambda_runtime_version: shared runtime helper (keeps the fleet on one version).
+        user_specified_variables: installer CLI variables; pins the subnet
+            selection to the operator's private subnets in an existing VPC.
     """
     vpc = scope.soca_resources["vpc"]
     database = scope.soca_resources["database"]
@@ -153,7 +156,9 @@ def build_base_image_reconciler(
         log_group=scope.generate_log_group(name="BaseImageReconcilerLambda"),
         role=role,
         vpc=vpc,
-        vpc_subnets=ec2_helper.private_subnet_type_selection(vpc),
+        vpc_subnets=ec2_helper.private_subnet_type_selection(
+            vpc, user_specified_variables=user_specified_variables
+        ),
         security_groups=[sg],
         environment={
             "EDH_CLUSTER_ID": cluster_id,

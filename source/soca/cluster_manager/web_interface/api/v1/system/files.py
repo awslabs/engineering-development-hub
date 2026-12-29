@@ -17,13 +17,13 @@ from flask_restful import Resource, reqparse
 import logging
 from decorators import admin_api, restricted_api, private_api, feature_flag
 import os
-import stat
 import sys
 import base64
 import binascii
 from utils.error import SocaError
 from utils.response import SocaResponse
-from utils.user_filesystems_acls import check_user_permission, Permissions
+from utils.user_filesystems_acls import Permissions
+from utils.validators import Validators
 from pathlib import Path
 import config
 
@@ -48,7 +48,7 @@ class Files(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: admin
           - name: X-EDH-TOKEN
             in: header
@@ -56,7 +56,7 @@ class Files(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA authentication token
+            description: EDH authentication token
             example: abc123token
           - name: file
             in: query
@@ -103,38 +103,51 @@ class Files(Resource):
                 logger.error(f"{file_to_read} is not a file")
                 return SocaError.GENERIC_ERROR(helper=_generic_error_message).as_flask()
 
-            _folder = file_to_read.parent.resolve()
-            if any(_folder.is_relative_to(Path(_p).resolve()) for _p in config.Config.PATH_TO_RESTRICT):
-                logger.error(f"{file_to_read=} is in a restricted path")
-                return SocaError.GENERIC_ERROR(helper=_generic_error_message).as_flask()
+            # Open and reauthorize the real inode (see _open_authorized_file): the pre-open
+            # path checks can be raced by a symlink swapped into an intermediate path component,
+            # which O_NOFOLLOW does not catch. The helper authorizes the real /proc/self/fd path
+            # for READ against PATH_TO_RESTRICT. Imported locally to avoid an api -> views cycle.
+            from views.file_explorer import _open_authorized_file
 
-            if (
-                check_user_permission(
-                    user=request.headers.get("X-EDH-USER"),
-                    permissions=Permissions.READ,
-                    path=file_to_read,
-                    paths_to_restrict=config.Config.PATH_TO_RESTRICT,
-                )
-                is True
-            ):
-                try:
-                    # Atomic open; O_NOFOLLOW refuses a symlink swapped in after the permission check, O_NONBLOCK avoids a FIFO block (uwsgi runs as root).
-                    _fd = os.open(file_to_read, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                    if not stat.S_ISREG(os.fstat(_fd).st_mode):
-                        os.close(_fd)
-                        return SocaError.GENERIC_ERROR(helper=_generic_error_message).as_flask()
-                    with os.fdopen(_fd, "r", closefd=True) as file:
-                        return SocaResponse(
-                            success=True, message=file.read()
-                        ).as_flask()
-                except Exception as err:
-                    logger.error(f"Unable to read {file_to_read} due to {err}")
-                    return SocaError.GENERIC_ERROR(
-                        helper=_generic_error_message
-                    ).as_flask()
-            else:
+            _opened = _open_authorized_file(
+                file_path=file_to_read,
+                user=request.headers.get("X-EDH-USER"),
+                permissions=Permissions.READ,
+            )
+            if _opened.get("success") is not True:
                 logger.error("User does not have the permission to read this file.")
                 return SocaError.GENERIC_ERROR(helper=_generic_error_message).as_flask()
+            _fd = _opened["fd"]
+            _max_size = config.Config.MAX_SIZE_ONLINE_PREVIEW
+            _too_large_message = _(
+                "File is larger than the {max_size} byte read limit"
+            ).format(max_size=_max_size)
+            try:
+                # Size comes from the fstat of the authorized descriptor, and the read is
+                # bounded, so a file that grows between the two is refused, not read whole.
+                if Validators.is_int_greater_than(
+                    value=_opened["stat"].st_size, other=_max_size
+                ):
+                    os.close(_fd)
+                    logger.error(f"{file_to_read} is above the read limit {_max_size}")
+                    return SocaError.GENERIC_ERROR(
+                        helper=_too_large_message
+                    ).as_flask()
+                with os.fdopen(_fd, "r", closefd=True) as file:
+                    _content = file.read(_max_size + 1)
+                    if Validators.is_string_length_greater_than(
+                        value=_content, number=_max_size
+                    ):
+                        logger.error(f"{file_to_read} grew above the read limit {_max_size}")
+                        return SocaError.GENERIC_ERROR(
+                            helper=_too_large_message
+                        ).as_flask()
+                    return SocaResponse(success=True, message=_content).as_flask()
+            except Exception as err:
+                logger.error(f"Unable to read {file_to_read} due to {err}")
+                return SocaError.GENERIC_ERROR(
+                    helper=_generic_error_message
+                ).as_flask()
 
         except UnicodeDecodeError:
             return SocaError.GENERIC_ERROR(
@@ -164,7 +177,7 @@ class Files(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: admin
           - name: X-EDH-TOKEN
             in: header
@@ -172,7 +185,7 @@ class Files(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA authentication token
+            description: EDH authentication token
             example: abc123token
         requestBody:
           required: true
@@ -239,48 +252,49 @@ class Files(Resource):
             return SocaError.GENERIC_ERROR(helper=_generic_error_message).as_flask()
         except Exception as err:
             logger.error(f"Unable to decode payload due to {err}")
-            return SocaError.GENERIC_ERROR(helper=_generic_error_message)
+            return SocaError.GENERIC_ERROR(helper=_generic_error_message).as_flask()
 
         logger.info(f"Receive file Update request for _{file_name}_")
 
         try:
-            if not file_name.is_file():
-                return SocaError.GENERIC_ERROR(
-                    helper=f"{file_name} does not sems to be a file."
-                ).as_flask()
+            # No stat before authorization: this process runs as root, so a pre-check here
+            # answers for paths the caller cannot reach. Every denial below returns the same
+            # message, so a missing file and an unauthorized one are indistinguishable.
+            # Authorize the file that is actually opened, not its parent directory. A user with
+            # write access to a directory must not thereby overwrite a file inside it that they may
+            # not write (for example a root-owned file), and the parent-only check also skipped
+            # PATH_TO_RESTRICT entirely. _open_authorized_file opens the existing file O_WRONLY with
+            # O_NOFOLLOW|O_NONBLOCK, then authorizes the real /proc/self/fd inode for WRITE against
+            # PATH_TO_RESTRICT, which also defeats a symlink swapped into any path component between
+            # a path check and the open. Imported locally to avoid an api -> views import cycle.
+            from views.file_explorer import _open_authorized_file
 
-            if (
-                check_user_permission(
-                    user=request.headers.get("X-EDH-USER"),
-                    permissions=Permissions.WRITE,
-                    path=file_name.parent,  # validate if user has write permission to the folder where the file will be created/updated
-                )
-                is True
-            ):
-                try:
-                    # O_NOFOLLOW refuses a symlink swapped in after the parent-dir permission check, O_NONBLOCK avoids a FIFO block (uwsgi runs as root).
-                    _fd = os.open(file_name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644)
-                    if not stat.S_ISREG(os.fstat(_fd).st_mode):
-                        os.close(_fd)
-                        return SocaError.GENERIC_ERROR(helper=_generic_error_message).as_flask()
-                    with os.fdopen(_fd, "w", closefd=True) as file:
-                        file.write(file_content)
-                    return SocaResponse(
-                        success=True, message=_("File Updated.")
-                    ).as_flask()
-                except Exception as err:
-                    logger.error(f"Unable to create {file_name} due to {err}")
-                    return SocaError.GENERIC_ERROR(
-                        helper=f"Unable to create file"
-                    ).as_flask()
-            else:
+            _opened = _open_authorized_file(
+                file_path=file_name,
+                user=request.headers.get("X-EDH-USER"),
+                permissions=Permissions.WRITE,
+            )
+            if _opened.get("success") is not True:
+                logger.error(f"Not authorized to update {file_name}")
+                return SocaError.GENERIC_ERROR(helper=_generic_error_message).as_flask()
+            _fd = _opened["fd"]
+            try:
+                # Wrap the fd first so the with-block owns it for the truncate too: if truncate
+                # raised before fdopen, the fd would leak in this long-lived root process.
+                with os.fdopen(_fd, "w", closefd=True) as file:
+                    file.truncate(0)
+                    file.write(file_content)
+                return SocaResponse(
+                    success=True, message=_("File Updated.")
+                ).as_flask()
+            except Exception as err:
+                logger.error(f"Unable to update {file_name} due to {err}")
                 return SocaError.GENERIC_ERROR(
-                    helper="You do not have permission to update this file"
+                    helper="Unable to update file"
                 ).as_flask()
 
         except Exception as err:
             exc_type, exc_obj, exc_tb = sys.exc_info()
             fname = os.path.split(exc_tb.tb_frame.f_code.co_filename)[1]
-            return SocaError.GENERIC_ERROR(
-                helper=f"Unable to update {file_name}: {err}, {exc_type}, {fname}, {exc_tb.tb_lineno}"
-            ).as_flask()
+            logger.error(f"{err}, {exc_type}, {fname}, {exc_tb.tb_lineno}")
+            return SocaError.GENERIC_ERROR(helper=_generic_error_message).as_flask()

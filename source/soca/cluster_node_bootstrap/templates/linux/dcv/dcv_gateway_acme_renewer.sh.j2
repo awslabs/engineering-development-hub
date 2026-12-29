@@ -1,0 +1,105 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# ---- On-controller ACME certificate renewer ----
+# Installed on every cluster. The renewer reads each target's provider from SSM
+# on every run and does nothing unless one is letsencrypt or acm_acme, so the
+# provider can be changed with `edhctl config set` without a reinstall.
+log_info "Configuring the on-controller ACME certificate renewer"
+
+lego_unavailable() {
+  local _target _provider
+  for _target in dcv_gateway web_ui; do
+    _provider=$(aws_cli --quiet-error ssm get-parameter --name "/edh/{{ context.get("/configuration/ClusterId") }}/tls_certs/${_target}/provider" \
+      --query 'Parameter.Value' --output text 2>/dev/null | tr '[:upper:]' '[:lower:]')
+    case "${_provider}" in
+      letsencrypt|acm_acme) exit_fail "$1" ;;
+    esac
+  done
+  log_warning "$1; needed once a target's provider is letsencrypt or acm_acme"
+}
+
+LEGO_VERSION="{{ context.get("/system/lego/version") }}"
+LEGO_MACHINE=$(uname -m)
+LEGO_URL=""
+if [[ ${LEGO_MACHINE} == "x86_64" ]]; then
+  LEGO_URL="{{ context.get("/system/lego/x86_64/url") }}"
+  LEGO_SHA256="{{ context.get("/system/lego/x86_64/sha256") }}"
+elif [[ ${LEGO_MACHINE} == "aarch64" ]]; then
+  LEGO_URL="{{ context.get("/system/lego/aarch64/url") }}"
+  LEGO_SHA256="{{ context.get("/system/lego/aarch64/sha256") }}"
+else
+  lego_unavailable "ACME renewer: unsupported architecture ${LEGO_MACHINE} for lego install"
+fi
+
+if [[ -z "${LEGO_URL}" ]]; then
+  :
+elif /usr/local/bin/lego --version 2>/dev/null | grep -q "lego version ${LEGO_VERSION}"; then
+  log_info "lego ${LEGO_VERSION} already installed, skipping download"
+else
+  log_info "Installing lego ${LEGO_VERSION} ACME client from ${LEGO_URL}"
+  # edh_temp_dir (templates/linux/common/temp_files.sh.j2, pulled in by
+  # common.sh.j2) instead of bare mktemp: the bootstrap runs as root and /tmp is
+  # world-writable, so a predictable name there can be pre-created as a symlink
+  # for a root write to follow (CWE-377).
+  # The subshell keeps a file_download failure from ending the bootstrap.
+  LEGO_TMP=$(edh_temp_dir) || LEGO_TMP=""
+  if [[ -n "${LEGO_TMP}" ]]; then
+    ( cd "${LEGO_TMP}" \
+      && file_download --download-url="${LEGO_URL}" --save-as="lego.tar.gz" --sha256-checksum="${LEGO_SHA256}" \
+      && tar -xzf lego.tar.gz lego \
+      && install -m 755 lego /usr/local/bin/lego )
+    rm -rf "${LEGO_TMP}"
+  fi
+  if ! /usr/local/bin/lego --version >/dev/null 2>&1; then
+    lego_unavailable "lego install failed (binary not runnable at /usr/local/bin/lego)"
+  fi
+fi
+
+# jq is required by the renewer / edhctl apply path.
+if ! verify_package_installed jq; then packages_install jq; fi
+
+# Install the renewer script + units (single source of truth: the standalone
+# artifacts under templates/linux/dcv/acme_renewer are included verbatim as the
+# heredoc bodies, so there is no second copy to drift).
+cat > /usr/local/sbin/edh-dcv-le-renew.sh <<'EDH_LE_RENEW_EOF'
+{% include "templates/linux/dcv/acme_renewer/edh-dcv-le-renew.sh" %}
+EDH_LE_RENEW_EOF
+chmod 750 /usr/local/sbin/edh-dcv-le-renew.sh
+
+cat > /etc/systemd/system/edh-dcv-le-renew.service <<'EDH_LE_SVC_EOF'
+{% include "templates/linux/dcv/acme_renewer/edh-dcv-le-renew.service" %}
+EDH_LE_SVC_EOF
+
+cat > /etc/systemd/system/edh-dcv-le-renew.timer <<'EDH_LE_TMR_EOF'
+{% include "templates/linux/dcv/acme_renewer/edh-dcv-le-renew.timer" %}
+EDH_LE_TMR_EOF
+
+systemctl daemon-reload 2>/dev/null || true
+# enable --now so the timer is both enabled AND started in this boot (enable
+# alone leaves it inactive until the next reboot).
+systemctl enable --now edh-dcv-le-renew.timer 2>/dev/null || \
+    log_warning "Failed to enable edh-dcv-le-renew.timer; DCV cert auto-renewal will not run"
+# Issue the cert NOW rather than waiting for the daily OnCalendar fire, otherwise
+# the gateway boots with an empty secret and self-signs for up to ~24h.
+# Non-fatal: a transient DNS-01 failure must not fail the whole install; the
+# timer retries daily and the gateway's own poll timer picks the cert up later.
+if ! /usr/local/sbin/edh-dcv-le-renew.sh; then
+    # The renewer drives EVERY ACME target and exits non-zero when ANY of them
+    # fails, so its exit status alone does not say whether the GATEWAY got a
+    # certificate. Ask the authority for this target rather than reporting the
+    # aggregate: on a cluster where only another target failed, the gateway is
+    # already serving a CA-issued certificate, and telling the operator it will
+    # self-sign sends them to debug a gateway that is working.
+    EDH_GW_SHOW=$(/opt/edh/{{ context.get("/configuration/ClusterId") }}/cluster_manager/edhctl cert show --target dcv-gateway --output json 2>/dev/null || echo "")
+    EDH_GW_CA_ISSUED="unknown"
+    if [[ -n "${EDH_GW_SHOW}" ]]; then
+        EDH_GW_CA_ISSUED=$(jq -r 'if .self_signed == false then "yes" else "no" end' <<< "${EDH_GW_SHOW}" 2>/dev/null || echo "unknown")
+    fi
+    if [[ "${EDH_GW_CA_ISSUED}" == "yes" ]]; then
+        log_warning "An ACME target did not complete; see the renewer output above. The DCV gateway itself holds a CA-issued certificate, so DCV streaming is unaffected"
+    else
+        log_warning "Initial ACME issuance did not complete for the DCV gateway; it will self-sign until the daily timer succeeds"
+    fi
+fi
+log_info "ACME certificate renewer installed (daily timer active)"

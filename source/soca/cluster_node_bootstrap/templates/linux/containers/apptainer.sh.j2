@@ -130,7 +130,7 @@ function edh_install_apptainer () {
   #    via unprivileged user namespaces. Leaving it out also avoids depending on a
   #    package whose availability differs across the RHEL-family distros.
   log_info "Installing Apptainer build dependencies"
-  {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+  {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
     packages_install build-essential libseccomp-dev cryptsetup-bin uidmap \
       squashfs-tools fuse3 libfuse3-dev pkg-config
   {% else %}
@@ -219,7 +219,7 @@ function edh_apptainer_ensure_squashfuse () {
   # the pinned version -- a pre-baked AMI carrying apptainer but not squashfuse
   # would otherwise configure squashfuse with no fuse3 headers available.
   log_info "Installing squashfuse build dependencies"
-  {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+  {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
     packages_install liblz4-dev liblzo2-dev libzstd-dev fuse3 libfuse3-dev \
       pkg-config
   {% else %}
@@ -300,8 +300,25 @@ function edh_apptainer_configure () {
   else
     CACHE_ROOT="/var/tmp/apptainer"
   fi
-  mkdir -p "${CACHE_ROOT}/cache" "${CACHE_ROOT}/tmp" 2>/dev/null || true
-  chmod 1777 "${CACHE_ROOT}" "${CACHE_ROOT}/cache" "${CACHE_ROOT}/tmp" 2>/dev/null || true
+
+  # Both candidates are world-writable, so this path can be pre-created by an
+  # unprivileged user. chmod and mkdir -p both follow a symlink, so without
+  # these guards `chmod 1777` below would apply to whatever it points at.
+  # Failures here are fatal rather than suppressed: a cache root we cannot
+  # vouch for is not one to widen permissions on.
+  if [[ -L "${CACHE_ROOT}" ]]; then
+    exit_fail "Apptainer cache root ${CACHE_ROOT} is a symlink; refusing to create or chmod through it"
+  fi
+  if [[ -e "${CACHE_ROOT}" ]] && [[ "$(stat -c '%U' "${CACHE_ROOT}" 2>/dev/null)" != "root" ]]; then
+    exit_fail "Apptainer cache root ${CACHE_ROOT} already exists and is not owned by root; refusing to use it"
+  fi
+  if ! mkdir -p "${CACHE_ROOT}/cache" "${CACHE_ROOT}/tmp"; then
+    exit_fail "Unable to create the Apptainer cache root under ${CACHE_ROOT}"
+  fi
+  # Shared on purpose: every user's image pulls land here.
+  if ! chmod 1777 "${CACHE_ROOT}" "${CACHE_ROOT}/cache" "${CACHE_ROOT}/tmp"; then
+    exit_fail "Unable to set permissions on the Apptainer cache root ${CACHE_ROOT}"
+  fi
   log_info "Apptainer cache root: ${CACHE_ROOT}"
 
   set_environment_variable "APPTAINER_CACHEDIR" "${CACHE_ROOT}/cache"

@@ -30,6 +30,7 @@ from utils.session_keys import EncryptedSerializer, install_signed_session, ensu
 from flask_babel import Babel, gettext as _
 from werkzeug.debug import DebuggedApplication
 from urllib.parse import urlparse
+from helpers import csrf_guard
 import validators
 
 from api.v1.scheduler.job import Job
@@ -43,6 +44,9 @@ from api.v1.ldap.users import Users
 from api.v1.ldap.group import Group
 from api.v1.ldap.groups import Groups
 from api.v1.ldap.authenticate import Authenticate
+from api.v1.ad.offline_join import AdOfflineJoin
+from api.v1.ad.computer_ou import AdComputerOu
+from api.v1.ad.offline_join_rotation_test import AdOfflineJoinRotationTest
 from api.v1.login_nodes.list import ListLoginNodes
 from api.v1.system.files import Files
 from api.v1.ai_assistant.converse import AiAssistantConverse
@@ -54,6 +58,7 @@ from api.v1.user.resources_permissions import GetUserResourcesPermissions
 from api.v1.user.run_command import RunRemoteCommand
 from api.v1.user.preferences import UserPreferences
 from api.v1.user.api_key import ApiKey
+from api.v1.user.webshell_validate import WebshellValidate
 from api.v1.token.user_tokens import UserTokens
 from api.v1.token.user_token_detail import UserTokenDetail
 from api.v1.token.user_token_renew import UserTokenRenew
@@ -84,6 +89,8 @@ from api.v1.dcv.saved_images_progress import SavedImagesProgress
 from api.v1.dcv.start_virtual_desktop import StartVirtualDesktop
 from api.v1.dcv.resize_virtual_desktop import ResizeVirtualDesktop
 from api.v1.dcv.update_virtual_desktop_schedule import UpdateVirtualDesktopSchedule
+from api.v1.dcv.rename_virtual_desktop import RenameVirtualDesktop
+from api.v1.dcv.session_launch_parameters import SessionLaunchParameters
 from api.v1.dcv.get_virtual_desktops_session_state import GetVirtualDesktopsSessionState
 from api.v1.dcv.software_stacks import SoftwareStacksManager
 from api.v1.dcv.golden_images import (
@@ -130,6 +137,19 @@ from api.v1.dcv.hardware_profiles import (
     HardwareProfileSubProfileTypes,
     HardwareProfilePreview,
 )
+from api.v1.dcv.capacity_groups import (
+    CapacityGroupsManager,
+    CapacityGroupDetail,
+    CapacityGroupEntries,
+    CapacityGroupBinding,
+    CapacityGroupBindingsList,
+    CapacityGroupAutoPermit,
+    CapacityGroupReservations,
+    CapacityGroupRevalidate,
+    CapacityGroupLaunchPolicy,
+    CapacityGroupStartPreference,
+)
+from api.v1.placement.history import PlacementHistory
 from api.v1.dcv.virtual_desktop_screenshot import VirtualDesktopScreenshot
 from api.v1.dcv.dcv_session_sharing import (
     DcvSessionSharingProfiles,
@@ -235,12 +255,15 @@ from views.admin.virtual_desktops.base_image_acceleration import (
 from views.admin.virtual_desktops.profiles import admin_virtual_desktops_profiles
 from views.admin.virtual_desktops.session_sharing import admin_virtual_desktops_session_sharing
 from views.admin.virtual_desktops.hardware_profiles import admin_virtual_desktops_hardware_profiles
+from views.admin.virtual_desktops.capacity_groups import admin_virtual_desktops_capacity_groups
 from views.admin.virtual_desktops.golden_images import admin_golden_images
 from views.admin.config.config_editor import admin_config_editor
 from views.admin.virtual_desktops.list_all_virtual_desktops import (
     admin_virtual_desktops_list_all,
 )
 from views.admin.cluster_status.dcv_overview import admin_cluster_status_dcv_overview
+from views.admin.cluster_status.operations import admin_cluster_status_operations
+from views.admin.service_quotas import admin_service_quotas
 from views.admin.projects.projects import admin_projects
 
 from views.admin.target_nodes.user_data import admin_target_nodes_user_data
@@ -348,27 +371,20 @@ def _safe_referrer(default: str = "/") -> str:
 
 @app.before_request
 def _apply_pref_recovery_params():
-    # One-shot login recovery for lockout-class prefs (decision #9 / §9).
-    #   ?noprefs    -> ignore the stored row for THIS render (non-destructive);
-    #                  get_raw_row returns {} so every pref resolves to its
-    #                  admin/code default -- restores a usable UI to fix a bad pref.
-    #   ?resetprefs -> clear_all (delete the row) then render from defaults.
+    # One-shot login recovery for lockout-class prefs (decision #9).
+    # ?noprefs and ?resetprefs both ignore the stored row for THIS render
+    # (non-destructive): get_raw_row returns {} so every pref resolves to its
+    # admin/code default, restoring a usable UI from which a bad pref can be
+    # fixed or the whole row cleared through DELETE /api/user/preferences.
     # Never sticky: read from request.args each request, no session writes, so a
     # plain navigation without the param restores normal pref resolution.
+    #
+    # Neither deletes anything. CSRFProtect and csrf_guard check POST, PUT,
+    # PATCH and DELETE only, so a GET carrying the parameter is reachable from
+    # a cross-site link that the session cookie still rides on.
     if "noprefs" not in request.args and "resetprefs" not in request.args:
         return
     g._skip_user_prefs = True
-    if "resetprefs" in request.args:
-        _user = session.get("user")
-        if _user:
-            try:
-                from utils import user_pref_store as _prefs
-
-                _prefs.clear_all(_user)
-            except Exception as _err:
-                logger.warning(
-                    "?resetprefs clear_all failed for %s: %s", _user, _err
-                )
 
 
 @app.before_request
@@ -533,6 +549,8 @@ def handle_csrf_error(e):
     _wants_json = (
         request.accept_mimetypes.best == "application/json"
         or request.headers.get("X-Requested-With") == "XMLHttpRequest"
+        # /api/* callers (fetch() sends Accept: */*) must get JSON, not a redirect to an HTML page
+        or request.path.startswith("/api/")
     )
     if _wants_json:
         return (
@@ -955,7 +973,19 @@ with app.app_context():
         app.wsgi_app = DebuggedApplication(app.wsgi_app, True)
 
     # Add API
+    # The RESTful resources are exempt from CSRFProtect's automatic check because most API
+    # callers authenticate with the X-EDH-USER / X-EDH-TOKEN headers (CLI, scripts, internal
+    # services) and carry no CSRF token. Requests that authenticate with the browser session
+    # cookie instead are protected by _protect_cookie_authenticated_api() below.
     api = Api(app, decorators=[csrf.exempt])
+
+    @app.before_request
+    def _protect_cookie_authenticated_api():
+        """
+        CSRF protection for state-changing /api/* requests whose only credential is the browser
+        session cookie: same-site check plus a valid CSRF token. See helpers/csrf_guard.py.
+        """
+        return csrf_guard.check_request(csrf=csrf, request=request, session=session)
 
     # Auth provider can be either openldap, or activedirectory
     api.add_resource(Sudo, "/api/ldap/sudo")
@@ -965,6 +995,12 @@ with app.app_context():
     api.add_resource(Users, "/api/ldap/users")
     api.add_resource(Group, "/api/ldap/group")
     api.add_resource(Groups, "/api/ldap/groups")
+    # Active Directory (internal service: ODJ blob minting for Windows joins)
+    api.add_resource(AdOfflineJoin, "/api/ad/offline_join")
+    api.add_resource(AdComputerOu, "/api/ad/computer_ou")
+    api.add_resource(
+        AdOfflineJoinRotationTest, "/api/ad/offline_join-rotation-test"
+    )
     # Users
     api.add_resource(Reset, "/api/user/reset_password")
     api.add_resource(GetUserResourcesPermissions, "/api/user/resources_permissions")
@@ -976,6 +1012,7 @@ with app.app_context():
     )
     # Scoped API Tokens
     api.add_resource(ApiKey, "/api/user/api_key")
+    api.add_resource(WebshellValidate, "/api/user/webshell/validate")
     api.add_resource(UserTokens, "/api/user/tokens")
     api.add_resource(UserTokenDetail, "/api/user/tokens/<int:token_id>")
     api.add_resource(UserTokenRenew, "/api/user/tokens/<int:token_id>/renew")
@@ -1037,6 +1074,10 @@ with app.app_context():
     api.add_resource(StartVirtualDesktop, "/api/dcv/virtual_desktops/start")
     api.add_resource(ResizeVirtualDesktop, "/api/dcv/virtual_desktops/resize")
     api.add_resource(UpdateVirtualDesktopSchedule, "/api/dcv/virtual_desktops/schedule")
+    api.add_resource(RenameVirtualDesktop, "/api/dcv/virtual_desktops/rename")
+    api.add_resource(
+        SessionLaunchParameters, "/api/dcv/virtual_desktops/launch_parameters"
+    )
     api.add_resource(
         GetVirtualDesktopsSessionState, "/api/dcv/virtual_desktops/session_state"
     )
@@ -1085,6 +1126,33 @@ with app.app_context():
     api.add_resource(HardwareProfileBindingsList, "/api/dcv/hardware_profiles/bindings")
     api.add_resource(HardwareProfileSubProfileTypes, "/api/dcv/hardware_profiles/sub_profile_types")
     api.add_resource(HardwareProfilePreview, "/api/dcv/hardware_profiles/preview")
+    api.add_resource(CapacityGroupsManager, "/api/dcv/capacity_groups")
+    api.add_resource(CapacityGroupBinding, "/api/dcv/capacity_groups/bind")
+    api.add_resource(CapacityGroupBindingsList, "/api/dcv/capacity_groups/bindings")
+    api.add_resource(
+        CapacityGroupReservations, "/api/dcv/capacity_groups/reservations"
+    )
+    api.add_resource(
+        CapacityGroupAutoPermit, "/api/dcv/capacity_groups/auto_permit"
+    )
+    api.add_resource(
+        CapacityGroupLaunchPolicy, "/api/dcv/capacity_groups/launch_policy"
+    )
+    api.add_resource(
+        CapacityGroupStartPreference,
+        "/api/dcv/capacity_groups/start_preference",
+    )
+    # Placement history is domain-neutral: a VDI capacity group is one
+    # subject, an HPC queue is another. Deliberately NOT under /api/dcv.
+    api.add_resource(PlacementHistory, "/api/placement/history")
+    api.add_resource(CapacityGroupDetail, "/api/dcv/capacity_groups/<int:group_id>")
+    api.add_resource(
+        CapacityGroupEntries, "/api/dcv/capacity_groups/<int:group_id>/entries"
+    )
+    api.add_resource(
+        CapacityGroupRevalidate,
+        "/api/dcv/capacity_groups/<int:group_id>/revalidate",
+    )
     api.add_resource(ConfigTree, "/api/admin/config/tree")
     api.add_resource(ConfigParams, "/api/admin/config/params")
     api.add_resource(ConfigParamDetail, "/api/admin/config/param")
@@ -1218,10 +1286,13 @@ with app.app_context():
     app.register_blueprint(admin_virtual_desktops_profiles)
     app.register_blueprint(admin_virtual_desktops_session_sharing)
     app.register_blueprint(admin_virtual_desktops_hardware_profiles)
+    app.register_blueprint(admin_virtual_desktops_capacity_groups)
     app.register_blueprint(admin_golden_images)
     app.register_blueprint(admin_config_editor)
     app.register_blueprint(admin_virtual_desktops_list_all)
     app.register_blueprint(admin_cluster_status_dcv_overview)
+    app.register_blueprint(admin_cluster_status_operations)
+    app.register_blueprint(admin_service_quotas)
     app.register_blueprint(admin_projects)
     app.register_blueprint(file_explorer)
     app.register_blueprint(tail)
@@ -1242,22 +1313,7 @@ with app.app_context():
     app.register_blueprint(containers_batch)
     app.register_blueprint(containers_eks)
 
-    # Exempt the /auth login endpoint from CSRFProtect.
-    #
-    # Reasoning: CSRF protects authenticated actions from being forged by
-    # third-party origins against a victim's logged-in session. The login
-    # form has no authenticated session yet — there is nothing for an
-    # attacker to forge against. The narrow "login CSRF" threat (forcing a
-    # victim to authenticate as the attacker so subsequent activity is
-    # logged under the attacker's account) is mitigated by the SameSite=Lax
-    # cookie attribute set on SOCA's session cookie, which prevents
-    # cross-site form POSTs from including the cookie.
-    #
-    # Keeping CSRF on /auth created two operational problems with no
-    # security upside: (a) all programmatic clients had to drive a hidden
-    # GET /login first to mint a token, and (b) a missing token returned
-    # 302 + flash, which is silently lossy when scripted clients only
-    # check the redirect cookie state.
+    # authenticate() refuses a cross-site POST itself via csrf_guard.is_cross_site.
     csrf.exempt(app.view_functions["index.authenticate"])
 
     # Logger
@@ -1306,10 +1362,23 @@ with app.app_context():
     # ~5 minutes, then bail with a clear message.
     import time as _time
     from sqlalchemy.exc import OperationalError as _OperationalError
+    from models import apply_pending_column_additions, deactivate_non_canonical_api_keys
     _max_attempts = 30  # ~5 min @ 10s
     for _attempt in range(1, _max_attempts + 1):
         try:
             db.create_all()
+            _added_columns = apply_pending_column_additions()
+            if _added_columns.get("success") is False:
+                logger.error(f"{_added_columns.get('message')}\n")
+            elif _added_columns.get("message"):
+                logger.info(
+                    f"Added missing columns: {', '.join(_added_columns.get('message'))}\n"
+                )
+            _stale_keys = deactivate_non_canonical_api_keys()
+            if _stale_keys.get("success") is False:
+                logger.error(f"{_stale_keys.get('message')}\n")
+            elif _stale_keys.get("message"):
+                logger.info(f"Deactivated {_stale_keys.get('message')} non-canonical API keys\n")
             break
         except _OperationalError as _e:
             if _attempt == _max_attempts:
@@ -1367,8 +1436,15 @@ with app.app_context():
     from scheduled_tasks.cleanup_dcv_event_log import cleanup_dcv_event_log
     from scheduled_tasks.cleanup_audit_log import cleanup_audit_log
     from scheduled_tasks.cleanup_expired_tokens import cleanup_expired_tokens
+    from scheduled_tasks.reconcile_directory_credentials import (
+        reconcile_directory_credentials,
+    )
     from scheduled_tasks.refresh_pool_specs import refresh_pool_specs
     from scheduled_tasks.refresh_api_path_stats import refresh_api_path_stats
+    from scheduled_tasks.refresh_license_metrics import (
+        metrics_interval_minutes,
+        refresh_license_metrics,
+    )
 
     # Create default content
     soca_samples.insert_default_vdi_profile()
@@ -1512,12 +1588,40 @@ with app.app_context():
         max_instances=1,
     )
 
+    # Task: Suspend credentials of users missing from or disabled in the
+    # directory, and lift the suspension once they are back.
+    scheduler.add_job(
+        reconcile_directory_credentials,
+        args=[app],
+        trigger=IntervalTrigger(hours=24),
+        id="reconcile_directory_credentials",
+        replace_existing=True,
+        max_instances=1,
+    )
+
     # Task: Refresh API path latency stats every 60s (matview) + hourly history.
     scheduler.add_job(
         refresh_api_path_stats,
         args=[app],
         trigger=IntervalTrigger(seconds=60),
         id="refresh_api_path_stats",
+        replace_existing=True,
+        max_instances=1,
+    )
+
+    # Task: Publish license availability to CloudWatch (EDH/Licenses). Default
+    # every 5 minutes; configurable via SocaConfig key
+    # /configuration/HPC/Licenses/metrics_interval_minutes, read here at
+    # registration so a change takes effect on the next web tier restart.
+    # Disable with /configuration/HPC/Licenses/metrics_enabled=false.
+    # metrics_interval_minutes() falls back to its own default on every failure
+    # path rather than failing, so its message is always a usable interval.
+    _license_metrics_interval = metrics_interval_minutes()
+    scheduler.add_job(
+        refresh_license_metrics,
+        args=[app],
+        trigger=IntervalTrigger(minutes=_license_metrics_interval.get("message")),
+        id="refresh_license_metrics",
         replace_existing=True,
         max_instances=1,
     )

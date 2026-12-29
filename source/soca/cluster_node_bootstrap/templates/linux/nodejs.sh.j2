@@ -6,8 +6,18 @@
 # Usage: Ensure NodeJS  environment is installed as SOCA Web Interface needs some specific modules
 function install_nodejs () {
   pushd "${EDH_BOOTSTRAP_ASSETS_FOLDER}"
-  local NODEJS_URL="{{ context.get("/system/nodejs/url") }}"
-  local NODEJS_SHA256="{{ context.get("/system/nodejs/sha256") }}"
+  local NODEJS_URL
+  local NODEJS_SHA256
+
+  if [[ $(uname -m) == "x86_64" ]]; then
+    NODEJS_URL="{{ context.get("/system/nodejs/x86_64/url") }}"
+    NODEJS_SHA256="{{ context.get("/system/nodejs/x86_64/sha256") }}"
+  elif [[ $(uname -m) == "aarch64" ]]; then
+    NODEJS_URL="{{ context.get("/system/nodejs/aarch64/url") }}"
+    NODEJS_SHA256="{{ context.get("/system/nodejs/aarch64/sha256") }}"
+  else
+    exit_fail "No NodeJS build configured for $(uname -m)"
+  fi
 
   # Install NodeJS/NPM if needed
   if ! command -v npm; then

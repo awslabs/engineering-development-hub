@@ -3,24 +3,24 @@
 
 # Begin - Install NVIDIA Drivers
 function Install-NvidiaGpuDrivers {
+    # The driver package is selected at RENDER time from the node's base OS, the
+    # same way linux/gpu/nvidia_drivers.sh.j2 branches on /job/BaseOS. This used
+    # to read (Get-ComputerInfo).OsName at runtime and string-match it, which
+    # meant any base OS whose display name was not already listed fell through
+    # to a warning and installed no driver at all -- a GPU desktop with no GPU
+    # driver, and nothing that failed loudly.
     $keyPrefix = $false
-    $operatingSystem = (Get-ComputerInfo).OsName.ToLower()
 
-    if ($operatingSystem -like "*windows server 2019*") {
-       $keyPrefix = "*_grid_*_server2019_*.exe"
-       $GridVersion = "{{ context.get("/system/gpu/gpu_settings/nvidia/windows/grid_drivers/version_server2019") }}" # Latest GRID driver providing WS2019 support
-    }
-    elseif ($operatingSystem -like "*windows server 2022*") {
-       $keyPrefix = "*_grid_*_server2022_*.exe"
-       $GridVersion = "{{ context.get("/system/gpu/gpu_settings/nvidia/windows/grid_drivers/version") }}"
-    }
-    elseif ($operatingSystem -like "*windows server 2025*") {
-        $keyPrefix = "*_grid_*_server2025_*.exe"
-        $GridVersion = "{{ context.get("/system/gpu/gpu_settings/nvidia/windows/grid_drivers/version") }}"
-    }
-    else {
-        Log-Warning -Message "BaseOS must be windows2019, windows2022 or windows2025, detected  ${operatingSystem}, skipping GPU Drivers install"
-    }
+{% if context.get("/job/BaseOS") == "windows2019" %}
+    $keyPrefix = "*_grid_*_server2019_*.exe"
+    $GridVersion = "{{ context.get("/system/gpu/gpu_settings/nvidia/windows/grid_drivers/version_server2019") }}" # Latest GRID driver providing WS2019 support
+{% elif context.get("/job/BaseOS") in ("windows2022", "windows2025", "windows2028", "windows11") %}
+    # The server2022 package also covers 2025, 2028 and Windows 10/11.
+    $keyPrefix = "*_grid_*_server2022_*.exe"
+    $GridVersion = "{{ context.get("/system/gpu/gpu_settings/nvidia/windows/grid_drivers/version") }}"
+{% else %}
+    Log-Warning -Message "No NVIDIA GRID driver mapping for base OS '{{ context.get("/job/BaseOS") }}', skipping GPU Drivers install"
+{% endif %}
 
     if ($keyPrefix -ne $false) {
         $checkExistingDrivers = Get-WmiObject Win32_PnPSignedDriver | Where-Object { $_.DeviceName -like "*NVIDIA*" }

@@ -40,8 +40,35 @@ from helpers.installer.install_model import (
     BASE_OS_LABELS,
     BASE_OS_PREVIEW,
     base_os_choice_rows,
+    base_os_role_target,
+    acm_cert_dcv_blockers,
+    DCV_CERT_REUSE_WEBUI,
+    DcvCertProvider,
+    dcv_cert_choice_rows,
+    dcv_hostname_prompt_validator,
     FilesystemProvider,
     InstallParameters,
+    resolve_dcv_cert_selection,
+    validate_stream_hostname,
+    WebUiCertProvider,
+    WEB_UI_CHOICE_CREATE,
+    WEB_UI_CHOICE_LETSENCRYPT,
+    WEB_UI_CHOICE_BYO,
+    AcmeMode,
+    acme_mode_choice_rows,
+    acme_requested_names,
+    resolve_web_ui_cert_selection,
+    web_ui_cert_choice_rows,
+    web_ui_choice_to_config,
+)
+from helpers.ami_launch_probe import (
+    PROBE_REJECTED,
+    all_rejected_choice_rows,
+    format_attempts,
+    infrastructure_probe_targets,
+    instance_architecture,
+    probe_candidates,
+    root_device_for_base_os,
 )
 from helpers.installer.helpers import (
     kms_prepare_account_aliases,
@@ -61,8 +88,11 @@ from helpers.installer.helpers import (
     normalize_cidr_input,
     is_private_deployment,
     existing_vpc_subnet_requirement,
+    ipv6_shortfall_reason,
+    subnets_missing_ipv6,
     supplied_subnets_error,
     check_prefix_list,
+    ensure_config_path,
     list_acm_certificates,
     create_self_signed_certificate_and_upload_to_acm,
     check_kms_key_principals,
@@ -73,6 +103,8 @@ from helpers.installer.helpers import (
 
 import helpers.installer.constants as constants
 from helpers.installer import bucket_picker
+from helpers import boto3_wrapper
+from helpers import fsx_pricing
 from helpers.installer.cdk_bootstrap import (
     CDK_BOOTSTRAP_MIN_VERSION,
     build_bootstrap_command,
@@ -85,6 +117,7 @@ from helpers.installer.existing_resources import (
     get_mount_target_security_groups,
 )
 from helpers.installer.i18n import _
+from helpers import directory_domain as directory_domain_helper
 
 console = Console()
 logger = build_logger(console=console)
@@ -231,6 +264,214 @@ def extract_kms_keys(data: dict, path: str = "") -> list[dict[str, str]]:
     return results
 
 
+def preflight_ami_launch_checks(
+    client_ec2,
+    install_properties: dict,
+    region: str,
+    base_os: str,
+    region_map: dict,
+) -> list:
+    """
+    Probe every infrastructure role's AMI against its configured instance types.
+
+    Returns the roles for which no candidate was accepted, each with its attempt
+    table. A role that found a usable candidate is logged and not returned.
+    """
+    _rejections: list = []
+    _arch_cache: dict = {}
+
+    for _target in infrastructure_probe_targets(install_properties=install_properties):
+        _role_base_os = base_os_role_target(base_os=base_os, role=_target["role"])
+        if _role_base_os is None:
+            # A role with no registered substitute for this base OS is rejected
+            # later by its own helper, with a message about the OS rather than
+            # the AMI.
+            continue
+
+        def _image_for(instance_type: str) -> str:
+            _arch = instance_architecture(
+                ec2_client=client_ec2, instance_type=instance_type, cache=_arch_cache
+            )
+            if not _arch:
+                return ""
+            _override = (_target["ami_overrides"] or {}).get(_arch, "")
+            if _override:
+                return _override
+            return ((region_map.get(region) or {}).get(_arch) or {}).get(
+                _role_base_os, ""
+            )
+
+        _walk = probe_candidates(
+            ec2_client=client_ec2,
+            image_id_for_instance=_image_for,
+            instance_types=_target["instance_types"],
+            root_device_name=root_device_for_base_os(base_os=_role_base_os),
+            volume_size=_target["volume_size"],
+        )
+
+        if _walk["instance_type"]:
+            for _attempt in _walk["attempts"]:
+                if _attempt["verdict"] == PROBE_REJECTED:
+                    logger.warning(
+                        f"{_target['role']}: {_attempt['instance_type']} is refused by the "
+                        f"configured AMI ({_attempt['code']}: {_attempt['message']})"
+                    )
+            if _walk["volume_size"] > _target["volume_size"]:
+                logger.warning(
+                    f"{_target['role']}: {_target['config_path']}.volume_size raised from "
+                    f"{_target['volume_size']} GB to {_walk['volume_size']} GB to clear the "
+                    f"AMI root snapshot"
+                )
+            logger.debug(
+                "%s: %s accepted by %s",
+                _target["role"],
+                _walk["instance_type"],
+                _walk["image_id"],
+            )
+            continue
+
+        _rejections.append({**_target, "attempts": _walk["attempts"]})
+
+    return _rejections
+
+
+def resolve_ami_launch_rejections(
+    client_ec2,
+    rejections: list,
+    install_properties: dict,
+) -> None:
+    """
+    Report roles whose AMI refused every candidate and, on a terminal, offer a
+    way out. Without a terminal the install stops here rather than synthesizing a
+    template EC2 will refuse.
+
+    An instance type or AMI entered at the prompt is re-probed: an unprobed
+    override only moves the same failure into synth.
+    """
+    _interactive = sys.stdin.isatty() and sys.stdout.isatty()
+
+    for _rejection in rejections:
+        console.print()
+        console.print(
+            Panel(
+                f"[bold #ffcc00]No instance type in {_rejection['config_path']}.instance_type "
+                f"can launch the configured AMI.[/]\n\n"
+                f"{format_attempts(attempts=_rejection['attempts'])}",
+                title=f"[bold #e8eef7]{_rejection['role']} AMI check[/]",
+                border_style="#ffcc00",
+                padding=(1, 2),
+            )
+        )
+
+        if not _interactive:
+            logger.error(
+                f"{_rejection['role']}: no configured instance type can launch the "
+                f"configured AMI. Correct {_rejection['config_path']} and re-run."
+            )
+            sys.exit(1)
+
+        _resolved = False
+        while not _resolved:
+            _choice = questionary.select(
+                _("How do you want to proceed?"),
+                choices=[
+                    questionary.Choice(title=_title, value=_value, description=_description)
+                    for _title, _value, _description in all_rejected_choice_rows(
+                        config_path=_rejection["config_path"]
+                    )
+                ],
+                style=constants.EDH_STYLE,
+            ).unsafe_ask()
+
+            if _choice == "abort":
+                logger.error(
+                    f"Aborted at the AMI check for {_rejection['role']}. No AWS resource "
+                    f"was created."
+                )
+                sys.exit(1)
+
+            if _choice == "enter_instance_type":
+                _entered = questionary.text(
+                    _("Instance type to probe:"),
+                    style=constants.EDH_STYLE,
+                ).unsafe_ask()
+                _candidates = [_entered.strip()] if _entered else []
+                # The AMI stays the one the refused candidates were probed
+                # against.
+                _image_id = next(
+                    (
+                        _attempt.get("image_id", "")
+                        for _attempt in _rejection["attempts"]
+                        if _attempt.get("image_id")
+                    ),
+                    "",
+                )
+            else:
+                _entered = questionary.text(
+                    _("AMI id to use for this role:"),
+                    style=constants.EDH_STYLE,
+                ).unsafe_ask()
+                _candidates = list(_rejection["instance_types"])
+                _image_id = _entered.strip() if _entered else ""
+
+            if not _candidates or not _image_id:
+                logger.warning("Nothing entered; asking again.")
+                continue
+
+            _walk = probe_candidates(
+                ec2_client=client_ec2,
+                image_id_for_instance=lambda instance_type: _image_id,
+                instance_types=_candidates,
+                volume_size=_rejection["volume_size"],
+            )
+            if _walk["instance_type"]:
+                _set_config_override(
+                    install_properties=install_properties,
+                    config_path=_rejection["config_path"],
+                    instance_type=_walk["instance_type"],
+                    image_id=_image_id,
+                    volume_size=_walk["volume_size"],
+                    architecture=instance_architecture(
+                        ec2_client=client_ec2,
+                        instance_type=_walk["instance_type"],
+                    ),
+                )
+                logger.info(
+                    f"{_rejection['role']}: using {_walk['instance_type']} with "
+                    f"{_image_id}"
+                )
+                _resolved = True
+            else:
+                console.print(
+                    f"[#ffcc00]{format_attempts(attempts=_walk['attempts'])}[/]"
+                )
+
+
+def _set_config_override(
+    install_properties: dict,
+    config_path: str,
+    instance_type: str,
+    image_id: str,
+    volume_size: int,
+    architecture: str = "",
+) -> None:
+    """
+    Apply an operator's answer to the merged config so the CDK app receives it.
+
+    The AMI is written under the accepted instance type's architecture only: an
+    image belongs to one architecture and writing it under both would hand the
+    other arch an image it cannot boot.
+    """
+    _node = install_properties
+    for _part in config_path.split("."):
+        _node = _node.setdefault(_part, {})
+    _node["instance_type"] = [instance_type]
+    if volume_size:
+        _node["volume_size"] = volume_size
+    if architecture:
+        _node["ami"] = {**(_node.get("ami") or {}), architecture: image_id}
+
+
 # ── AWS region discovery + grouping ─────────────────────────────────────────
 # Logical grouping used in the install-time region picker. Keys are the
 # region-code prefix (e.g. "us-east" → "Americas"). Order here defines the
@@ -370,6 +611,456 @@ def _build_region_choices(region_meta: dict[str, dict[str, str]]) -> list:
             )
             choices.append(Choice(title=pad + row, value=code))
     return choices
+
+
+_ONTAP_OPTIONS_CACHE: dict = {}
+
+
+def _fsx_region_probe(*, region: str, aws_profile: str | None) -> dict:
+    if region not in _ONTAP_OPTIONS_CACHE:
+        _ONTAP_OPTIONS_CACHE[region] = fsx_pricing.get_fsx_deployment_options_by_region(
+            region=region, profile=aws_profile
+        )
+    return _ONTAP_OPTIONS_CACHE[region]
+
+
+def _show_ontap_availability(*, region: str, probe: dict) -> None:
+    _options = probe.get(region, {}).get("ONTAP", [])
+    _available = set(fsx_pricing.ontap_deployment_choices(_options))
+
+    _table = Table(
+        title=_("FSx/ONTAP availability in {region}").format(region=region),
+        show_header=True,
+        header_style="bold #ffcc00",
+    )
+    _table.add_column(_("Deployment type"))
+    _table.add_column(_("Family"))
+    _table.add_column(_("Generation"), justify="right")
+    _table.add_column(_("Available in region"))
+
+    for _name, _spec in fsx_pricing.FSX_ONTAP_BUILDABLE.items():
+        if not probe:
+            _status = _("unverified")
+        else:
+            _status = _("yes") if _name in _available else _("no")
+        _table.add_row(
+            _name,
+            _("Multi-AZ") if _spec["multi_az"] else _("Single-AZ"),
+            str(_spec["generation"]),
+            _status,
+        )
+
+    console.print(_table)
+
+    if not probe:
+        console.print(_("Pricing API unavailable; availability unverified"))
+        return
+
+    _targets = _ontap_auto_targets(_options)
+    _lines = []
+    if _targets[fsx_pricing.AUTO_DEPLOYMENT_TYPE]:
+        _lines.append(
+            _("AUTO/AUTO-MAZ resolves to {deployment_type}").format(
+                deployment_type=_targets[fsx_pricing.AUTO_DEPLOYMENT_TYPE]
+            )
+        )
+    else:
+        _lines.append(_("No Multi-AZ type in {region}").format(region=region))
+    if _targets[fsx_pricing.AUTO_SAZ_DEPLOYMENT_TYPE]:
+        _lines.append(
+            _("AUTO-SAZ resolves to {deployment_type}").format(
+                deployment_type=_targets[fsx_pricing.AUTO_SAZ_DEPLOYMENT_TYPE]
+            )
+        )
+    else:
+        _lines.append(_("No Single-AZ type in {region}").format(region=region))
+    console.print(" | ".join(_lines))
+
+
+def _ontap_auto_targets(options) -> dict:
+    _maz = fsx_pricing.ontap_deployment_preference(options, multi_az=True)
+    _saz = fsx_pricing.ontap_deployment_preference(options, multi_az=False)
+    _maz_target = _maz[0] if _maz else None
+    return {
+        fsx_pricing.AUTO_DEPLOYMENT_TYPE: _maz_target,
+        fsx_pricing.AUTO_MAZ_DEPLOYMENT_TYPE: _maz_target,
+        fsx_pricing.AUTO_SAZ_DEPLOYMENT_TYPE: _saz[0] if _saz else None,
+    }
+
+
+def _ensure_ontap_config(install_properties: dict, mount_point: str) -> dict:
+    _config = install_properties.setdefault("Config", {})
+    if not _config.get("storage"):
+        _config["storage"] = {}
+    _fs = _config["storage"].setdefault(mount_point, {})
+    return _fs.setdefault("fsx_ontap", {})
+
+
+def _new_filesystem_provider_choices() -> list:
+    return [Choice(title=e.value, value=e.value) for e in FilesystemProvider]
+
+
+def _ensure_openzfs_config(install_properties: dict, mount_point: str) -> dict:
+    _config = install_properties.setdefault("Config", {})
+    if not _config.get("storage"):
+        _config["storage"] = {}
+    _fs = _config["storage"].setdefault(mount_point, {})
+    return _fs.setdefault("fsx_openzfs", {})
+
+
+def _openzfs_auto_targets(options) -> dict:
+    _maz = fsx_pricing.openzfs_deployment_preference(options, multi_az=True)
+    _saz = fsx_pricing.openzfs_deployment_preference(options, multi_az=False)
+    _maz_target = _maz[0] if _maz else None
+    return {
+        fsx_pricing.AUTO_DEPLOYMENT_TYPE: _maz_target,
+        fsx_pricing.AUTO_MAZ_DEPLOYMENT_TYPE: _maz_target,
+        fsx_pricing.AUTO_SAZ_DEPLOYMENT_TYPE: _saz[0] if _saz else None,
+    }
+
+
+def _ask_openzfs_deployment_type(
+    *,
+    install_properties: dict,
+    mount_point: str,
+    region: str,
+    aws_profile: str | None = None,
+) -> str:
+    _openzfs_config = _ensure_openzfs_config(install_properties, mount_point)
+    _configured = str(
+        _openzfs_config.get("deployment_type")
+        or fsx_pricing.OPENZFS_DEFAULT_DEPLOYMENT_TYPE
+    ).upper()
+
+    _probe = _fsx_region_probe(region=region, aws_profile=aws_profile)
+    _options = _probe.get(region, {}).get("OpenZFS", [])
+    _targets = _openzfs_auto_targets(_options)
+
+    _labels = {
+        "SINGLE_AZ_1": _("Single-AZ 1"),
+        "SINGLE_AZ_HA_1": _("Single-AZ HA 1"),
+        "SINGLE_AZ_2": _("Single-AZ 2"),
+        "SINGLE_AZ_HA_2": _("Single-AZ HA 2"),
+        "MULTI_AZ_1": _("Multi-AZ 1"),
+    }
+
+    def _type_choice(_name: str) -> Choice:
+        return Choice(title=f"{_name} ({_labels[_name]})", value=_name)
+
+    _choices: list = []
+    if _probe:
+        _maz_target = _targets[fsx_pricing.AUTO_DEPLOYMENT_TYPE]
+        _saz_target = _targets[fsx_pricing.AUTO_SAZ_DEPLOYMENT_TYPE]
+        if _maz_target:
+            _choices.append(
+                Choice(
+                    title=_("AUTO (recommended: {deployment_type})").format(
+                        deployment_type=_maz_target
+                    ),
+                    value=fsx_pricing.AUTO_DEPLOYMENT_TYPE,
+                )
+            )
+            _choices.append(
+                Choice(
+                    title=_("AUTO-MAZ (Multi-AZ required)"),
+                    value=fsx_pricing.AUTO_MAZ_DEPLOYMENT_TYPE,
+                )
+            )
+        if _saz_target:
+            _choices.append(
+                Choice(
+                    title=_("AUTO-SAZ (single AZ: {deployment_type})").format(
+                        deployment_type=_saz_target
+                    ),
+                    value=fsx_pricing.AUTO_SAZ_DEPLOYMENT_TYPE,
+                )
+            )
+        _available = fsx_pricing.openzfs_deployment_choices(_options)
+        _choices.extend(_type_choice(_name) for _name in _available)
+
+        _offered = {choice.value for choice in _choices}
+        if _configured in fsx_pricing.AUTO_DEPLOYMENT_TYPES:
+            if _configured not in _offered:
+                _choices.append(
+                    Choice(
+                        title=_("{deployment_type} (not offered in {region})").format(
+                            deployment_type=_configured, region=region
+                        ),
+                        value=_configured,
+                    )
+                )
+            _default = _configured
+        elif _configured in _offered:
+            _default = _configured
+        else:
+            _choices.append(
+                Choice(
+                    title=_("{deployment_type} (not offered in {region})").format(
+                        deployment_type=_configured, region=region
+                    ),
+                    value=_configured,
+                )
+            )
+            _default = _choices[0].value
+
+        _lines = []
+        if _maz_target:
+            _lines.append(
+                _("AUTO/AUTO-MAZ resolves to {deployment_type}").format(
+                    deployment_type=_maz_target
+                )
+            )
+        else:
+            _lines.append(_("No Multi-AZ type in {region}").format(region=region))
+        if _saz_target:
+            _lines.append(
+                _("AUTO-SAZ resolves to {deployment_type}").format(
+                    deployment_type=_saz_target
+                )
+            )
+        else:
+            _lines.append(_("No Single-AZ type in {region}").format(region=region))
+        console.print(" | ".join(_lines))
+    else:
+        _choices.append(
+            Choice(
+                title=_("AUTO (Pricing unavailable: {deployment_type})").format(
+                    deployment_type=fsx_pricing.OPENZFS_FALLBACK_MULTI_AZ
+                ),
+                value=fsx_pricing.AUTO_DEPLOYMENT_TYPE,
+            )
+        )
+        _choices.append(
+            Choice(
+                title=_("AUTO-MAZ (Pricing unavailable: {deployment_type})").format(
+                    deployment_type=fsx_pricing.OPENZFS_FALLBACK_MULTI_AZ
+                ),
+                value=fsx_pricing.AUTO_MAZ_DEPLOYMENT_TYPE,
+            )
+        )
+        _choices.append(
+            Choice(
+                title=_("AUTO-SAZ (Pricing unavailable: {deployment_type})").format(
+                    deployment_type=fsx_pricing.OPENZFS_FALLBACK_SINGLE_AZ
+                ),
+                value=fsx_pricing.AUTO_SAZ_DEPLOYMENT_TYPE,
+            )
+        )
+        _choices.extend(
+            _type_choice(_name) for _name in fsx_pricing.OPENZFS_DEPLOYMENT_TYPES
+        )
+        _default = (
+            _configured
+            if _configured
+            in {
+                *fsx_pricing.AUTO_DEPLOYMENT_TYPES,
+                *fsx_pricing.OPENZFS_DEPLOYMENT_TYPES,
+            }
+            else fsx_pricing.OPENZFS_DEFAULT_DEPLOYMENT_TYPE
+        )
+        console.print(_("OpenZFS auto uses Pricing; explicit types unverified"))
+
+    _answer = questionary.select(
+        _(
+            "Deployment type for the new FSx/OpenZFS filesystem for "
+            "/{mount_point} in {region}:"
+        ).format(mount_point=mount_point, region=region),
+        choices=_choices,
+        default=_default,
+        style=constants.EDH_STYLE,
+    ).unsafe_ask()
+
+    _openzfs_config["deployment_type"] = _answer
+    logger.debug(
+        f"User specified FSx/OpenZFS deployment type for /{mount_point}: {_answer}"
+    )
+
+    if _answer in fsx_pricing.AUTO_DEPLOYMENT_TYPES:
+        _target = _targets[_answer]
+        if _target:
+            _selection = _("{choice} (resolves to {deployment_type} in {region})").format(
+                choice=_answer, deployment_type=_target, region=region
+            )
+        elif not _probe:
+            _fallback = (
+                fsx_pricing.OPENZFS_FALLBACK_SINGLE_AZ
+                if _answer == fsx_pricing.AUTO_SAZ_DEPLOYMENT_TYPE
+                else fsx_pricing.OPENZFS_FALLBACK_MULTI_AZ
+            )
+            _selection = _("{choice} (unverified: {deployment_type})").format(
+                choice=_answer, deployment_type=_fallback
+            )
+        else:
+            _selection = _("{choice} (no matching type in {region})").format(
+                choice=_answer, region=region
+            )
+    else:
+        _selection = _answer
+
+    console.print(f"[#00cc66]/{mount_point}: {_selection}[/]")
+    return _answer
+
+
+def _ask_ontap_deployment_type(
+    *,
+    install_properties: dict,
+    mount_point: str,
+    region: str,
+    aws_profile: str | None,
+) -> str:
+    _ontap_config = _ensure_ontap_config(install_properties, mount_point)
+    _configured = str(
+        _ontap_config.get("deployment_type") or fsx_pricing.AUTO_DEPLOYMENT_TYPE
+    ).upper()
+
+    _probe = _fsx_region_probe(region=region, aws_profile=aws_profile)
+    _options = _probe.get(region, {}).get("ONTAP", [])
+    _available = fsx_pricing.ontap_deployment_choices(_options)
+    _targets = _ontap_auto_targets(_options)
+
+    def _type_choice(_name: str) -> Choice:
+        _spec = fsx_pricing.FSX_ONTAP_BUILDABLE[_name]
+        _family = _("Multi-AZ") if _spec["multi_az"] else _("Single-AZ")
+        return Choice(
+            title=f"{_name} ({_family}, generation {_spec['generation']})",
+            value=_name,
+        )
+
+    _choices: list = []
+    if _probe:
+        _maz_target = _targets[fsx_pricing.AUTO_DEPLOYMENT_TYPE]
+        _saz_target = _targets[fsx_pricing.AUTO_SAZ_DEPLOYMENT_TYPE]
+        if _maz_target:
+            _choices.append(
+                Choice(
+                    title=_("AUTO (recommended: {deployment_type})").format(
+                        deployment_type=_maz_target
+                    ),
+                    value=fsx_pricing.AUTO_DEPLOYMENT_TYPE,
+                )
+            )
+            _choices.append(
+                Choice(
+                    title=_("AUTO-MAZ (Multi-AZ required)"),
+                    value=fsx_pricing.AUTO_MAZ_DEPLOYMENT_TYPE,
+                )
+            )
+        if _saz_target:
+            _choices.append(
+                Choice(
+                    title=_("AUTO-SAZ (single AZ: {deployment_type})").format(
+                        deployment_type=_saz_target
+                    ),
+                    value=fsx_pricing.AUTO_SAZ_DEPLOYMENT_TYPE,
+                )
+            )
+        _choices.extend(_type_choice(_name) for _name in _available)
+
+        _offered = {choice.value for choice in _choices}
+        if _configured in fsx_pricing.AUTO_DEPLOYMENT_TYPES:
+            if _configured not in _offered:
+                _choices.append(
+                    Choice(
+                        title=_("{deployment_type} (not offered in {region})").format(
+                            deployment_type=_configured, region=region
+                        ),
+                        value=_configured,
+                    )
+                )
+            _default = _configured
+        elif _configured in _offered:
+            _default = _configured
+        else:
+            _choices.append(
+                Choice(
+                    title=_("{deployment_type} (not offered in {region})").format(
+                        deployment_type=_configured, region=region
+                    ),
+                    value=_configured,
+                )
+            )
+            _default = _choices[0].value
+    else:
+        _choices.append(
+            Choice(
+                title=_("AUTO (Pricing unavailable: {deployment_type})").format(
+                    deployment_type=fsx_pricing.ONTAP_FALLBACK_MULTI_AZ
+                ),
+                value=fsx_pricing.AUTO_DEPLOYMENT_TYPE,
+            )
+        )
+        _choices.append(
+            Choice(
+                title=_("AUTO-MAZ (Pricing unavailable: {deployment_type})").format(
+                    deployment_type=fsx_pricing.ONTAP_FALLBACK_MULTI_AZ
+                ),
+                value=fsx_pricing.AUTO_MAZ_DEPLOYMENT_TYPE,
+            )
+        )
+        _choices.append(
+            Choice(
+                title=_("AUTO-SAZ (Pricing unavailable: {deployment_type})").format(
+                    deployment_type=fsx_pricing.ONTAP_FALLBACK_SINGLE_AZ
+                ),
+                value=fsx_pricing.AUTO_SAZ_DEPLOYMENT_TYPE,
+            )
+        )
+        _choices.extend(
+            _type_choice(_name) for _name in fsx_pricing.FSX_ONTAP_BUILDABLE
+        )
+        _default = (
+            _configured
+            if _configured
+            in {
+                fsx_pricing.AUTO_DEPLOYMENT_TYPE,
+                fsx_pricing.AUTO_MAZ_DEPLOYMENT_TYPE,
+                fsx_pricing.AUTO_SAZ_DEPLOYMENT_TYPE,
+                *fsx_pricing.FSX_ONTAP_BUILDABLE,
+            }
+            else fsx_pricing.AUTO_DEPLOYMENT_TYPE
+        )
+
+    _show_ontap_availability(region=region, probe=_probe)
+
+    _answer = questionary.select(
+        _(
+            "Deployment type for the new FSx/ONTAP filesystem for "
+            "/{mount_point} in {region}:"
+        ).format(mount_point=mount_point, region=region),
+        choices=_choices,
+        default=_default,
+        style=constants.EDH_STYLE,
+    ).unsafe_ask()
+
+    _ontap_config["deployment_type"] = _answer
+    logger.debug(
+        f"User specified FSx/ONTAP deployment type for /{mount_point}: {_answer}"
+    )
+
+    if _answer in fsx_pricing.AUTO_DEPLOYMENT_TYPES:
+        _target = _targets[_answer]
+        if _target:
+            _selection = _("{choice} (resolves to {deployment_type} in {region})").format(
+                choice=_answer, deployment_type=_target, region=region
+            )
+        elif not _probe:
+            _fallback = (
+                fsx_pricing.ONTAP_FALLBACK_SINGLE_AZ
+                if _answer == fsx_pricing.AUTO_SAZ_DEPLOYMENT_TYPE
+                else fsx_pricing.ONTAP_FALLBACK_MULTI_AZ
+            )
+            _selection = _("{choice} (unverified: {deployment_type})").format(
+                choice=_answer, deployment_type=_fallback
+            )
+        else:
+            _selection = _("{choice} (no matching type in {region})").format(
+                choice=_answer, region=region
+            )
+    else:
+        _selection = _answer
+
+    console.print(f"[#00cc66]/{mount_point}: {_selection}[/]")
+    return _answer
 
 
 def _pick_s3_bucket(region: str, aws_profile: str | None) -> str | None:
@@ -765,6 +1456,9 @@ if __name__ == "__main__":
                 f"Using AWS profile sourced from CLI: {args.profile} but also found default profile: {_aws_profile}"
             )
         _aws_profile = args.profile
+    # Registered before the first AWS call so callers that take no profile
+    # argument use it too.
+    boto3_wrapper.set_default_profile(_aws_profile)
 
     # must be called before the banner as we display the IAM role/user ARN used to launch the installer
     with spinner("Fetching AWS STS caller identity ..."):
@@ -829,6 +1523,9 @@ if __name__ == "__main__":
         )
         sys.exit(1)
 
+    _os_domain_create = (args.os_domain or "").strip().lower() == "create"
+    _os_domain_arg = None if _os_domain_create else args.os_domain
+
     install_parameters = {
         "deployment_mode": args.deployment_mode,
         "skip_config_message": args.skip_config_message,
@@ -839,6 +1536,9 @@ if __name__ == "__main__":
         "cluster_name": args.name,
         "cluster_id": args.name,
         "region": args.region,
+        # The CDK app runs as its own process and would otherwise resolve
+        # credentials from the ambient environment.
+        "aws_profile": _aws_profile,
         # or None: the cdk context line filters on `is not None`, so an empty
         # list would be passed as the literal "[]".
         "client_ip": normalize_cidr_input(args.client_ip) or None,
@@ -853,13 +1553,13 @@ if __name__ == "__main__":
         "fs_data_provider": args.fs_data_provider,
         "fs_data": args.fs_data,
         "create_es_service_role": False,
-        "os_domain": args.os_domain,
+        "os_domain": _os_domain_arg,
         # CDK reads os_endpoint, not os_domain, so --os-domain has to seed both
         # or the requested domain is silently ignored and a new one is created.
         # os_endpoint must stay scheme-less: cdk_construct builds the Dashboards
         # URL as f"https://{os_endpoint}/..." without checking for a scheme.
         "os_endpoint": (
-            urlparse(args.os_domain).netloc or args.os_domain if args.os_domain else None
+            urlparse(_os_domain_arg).netloc or _os_domain_arg if _os_domain_arg else None
         ),
         "prefix_list_id": None,
         "prefix_list_id_ipv6": None,
@@ -886,9 +1586,7 @@ if __name__ == "__main__":
                 _region_map = get_ami_mapping()
 
                 if _region_map is None:
-                    logger.error(
-                        f"No AMI found for region {install_parameters['region']}. Exiting..."
-                    )
+                    logger.error("No AMI entries found in `region_map.d`. Exiting...")
                     sys.exit(1)
                 else:
                     # Merge RegionMap to the install properties
@@ -897,13 +1595,9 @@ if __name__ == "__main__":
                         "RegionMap": _region_map,
                     }
 
-                logger.debug(
-                    f"Latest AMI for region {install_parameters['region']}: {_region_map}"
-                )
+                logger.debug(f"AMI map: {_region_map}")
             except Exception as err:
-                logger.error(
-                    f"Error fetching the AMI MAP for region {install_parameters['region']}: {err}"
-                )
+                logger.error(f"Error loading the AMI map: {err}")
                 sys.exit(1)
 
         # Display Config Message disclaimer
@@ -1119,33 +1813,54 @@ if __name__ == "__main__":
                 sys.exit(1)
 
         if not install_parameters.get("cluster_name"):
+            with spinner(message=_("Checking which names are available")):
+                _taken_stack_names = InstallParameters.list_taken_stack_names(
+                    install_parameters["region"]
+                )
+
+            _cluster_name_rules = inline_validate_with(
+                InstallParameters, "cluster_name"
+            )
+
+            def _validate_cluster_suffix(value: str):
+                # The prompt collects the suffix, so the model's rules run against
+                # the full name it becomes. The taken-name test is here rather than
+                # after the prompt returns so its message lands under the field.
+                _full_name = f"edh-{value.lower()}"
+                _rules = _cluster_name_rules(_full_name)
+                if _rules is not True:
+                    return _rules
+                if _full_name in _taken_stack_names:
+                    return _("{name} already exists in {region}").format(
+                        name=_full_name, region=install_parameters["region"]
+                    )
+                return True
+
             while True:
                 _cluster_suffix = questionary.text(
                     _(
                         "Please provide your EDH environment name (edh- is automatically added as a prefix):"
                     ),
                     instruction="edh-",
-                    validate=lambda v: (
-                        True
-                        if 3 <= len(v) <= 11
-                        else "Name must be between 3 and 11 characters"
-                    ),  # note: edh- is added as prefix, and max lenght is 15. The actual cluster name should then be anything between 3 and 11
+                    validate=_validate_cluster_suffix,
                     style=constants.EDH_STYLE,
                 ).unsafe_ask()
                 install_parameters["cluster_name"] = f"edh-{_cluster_suffix.lower()}"
                 install_parameters["cluster_id"] = f"edh-{_cluster_suffix.lower()}"
                 try:
+                    # The listing is empty for a region it cannot read, so the
+                    # authoritative check still runs and re-asks rather than
+                    # failing at model construction with the answers discarded.
                     with spinner(
                         message=_("Checking if name is available on Cloudformation")
                     ):
-                        # this also check if there is not already a Cloudformation stack with the same name
                         InstallParameters._validate_cluster_name_unique(
-                            install_parameters["cluster_name"],
-                            install_parameters["region"],
+                            cluster_name=install_parameters["cluster_name"],
+                            region=install_parameters["region"],
                         )
                     break
-                except ValueError as e:
-                    logger.error(str(e))
+                except ValueError as _err:
+                    logger.error(str(_err))
             logger.debug(
                 f"User specified cluster name: {install_parameters['cluster_name']}"
             )
@@ -1164,19 +1879,42 @@ if __name__ == "__main__":
                     f"Specified --name does not start with edh-. Cluster name will be {install_parameters['cluster_name']}"
                 )
 
+        # Email precedence: CLI --email (already in email_address) > Config.email
+        # from the config file (CI/CD / unattended) > interactive prompt.
         if not install_parameters.get("email_address"):
-            install_parameters["email_address"] = [
-                questionary.text(
-                    _("Email address for cluster notifications:"),
-                    validate=lambda val: inline_validate_with(
-                        InstallParameters, "email_address"
-                    )([val]),
-                    style=constants.EDH_STYLE,
-                ).unsafe_ask()
-            ]
-            logger.debug(
-                f"User specified email address: {install_parameters['email_address']}"
-            )
+            _config_email = _get_install_properties.get("Config", {}).get("email")
+            if _config_email:
+                if isinstance(_config_email, str):
+                    _config_email = [_config_email]
+                _email_check = inline_validate_with(InstallParameters, "email_address")(
+                    _config_email
+                )
+                if _email_check is not True:
+                    logger.error(f"Config.email: {_email_check}")
+                    sys.exit(1)
+                install_parameters["email_address"] = _config_email
+                logger.debug(
+                    f"Using Config.email from config file (skipping prompt): {_config_email}"
+                )
+            else:
+                install_parameters["email_address"] = [
+                    questionary.text(
+                        _("Email address for cluster notifications:"),
+                        validate=lambda val: inline_validate_with(
+                            InstallParameters, "email_address"
+                        )([val]),
+                        style=constants.EDH_STYLE,
+                    ).unsafe_ask()
+                ]
+                logger.debug(
+                    f"User specified email address: {install_parameters['email_address']}"
+                )
+        # Mirror the resolved list into Config.email so it lands in the Config/SSM
+        # tree for downstream consumers (e.g. tls_certs.acme.email
+        # defaults to email[0]).
+        _get_install_properties.setdefault("Config", {})["email"] = install_parameters[
+            "email_address"
+        ]
 
         # Cert resolution: 3 modes
         #   1. install_parameters["tls_certificate"] is an ARN (str
@@ -1192,6 +1930,23 @@ if __name__ == "__main__":
             # Clear the sentinel so the create-path code below sets the real ARN.
             install_parameters["tls_certificate"] = None
 
+        # Set by the prompt below when it runs. None means nothing was asked --
+        # either an ARN was passed, or the config already decided.
+        _webui_choice = None
+
+        # Resolve the config BEFORE deciding whether to ask. Without this the
+        # prompt ran whenever no ARN was passed, so an overlay that set
+        # tls_certs.web_ui.provider was asked about anyway and then overwritten
+        # by the answer -- the reverse of the documented CLI > config > prompt
+        # order, and silent, because the operator's file simply had no effect.
+        _webui_tls_cert = ensure_config_path(
+            _get_install_properties, "Config", "tls_certs", "web_ui"
+        )
+        _webui_preset = resolve_web_ui_cert_selection(config=_webui_tls_cert)
+        if _webui_preset["error"]:
+            logger.error(_webui_preset["error"])
+            sys.exit(1)
+
         if not install_parameters.get("tls_certificate"):
             if _cert_is_auto:
                 _cert_choice = "create"
@@ -1199,22 +1954,62 @@ if __name__ == "__main__":
                     "TLS: --tls-certificate auto -> using EDH default self-signed cert "
                     "(create-if-missing). Self-signed; not for production."
                 )
+            elif not _webui_preset["needs_prompt"]:
+                _cert_choice = web_ui_choice_to_config(_webui_preset["provider"])[
+                    "listener_default"
+                ]
+                logger.info(
+                    "TLS: web UI certificate provider "
+                    f"'{_webui_preset['provider']}' comes from the config file, so "
+                    "the question is skipped. EDH self-signs the listener now and "
+                    "attaches the real certificate after the deploy."
+                )
+            elif not sys.stdin.isatty():
+                _cert_choice = "create"
+                logger.info("TLS: web UI certificate: self-signed (no terminal to ask)")
             else:
-                _cert_choice = questionary.select(
-                    _("How would you like to configure the HTTPS certificate?"),
+                # ONE question for the web UI certificate, covering both what the
+                # listener is given at stack creation and what EDH keeps renewing
+                # afterwards. Those are two mechanisms but one decision, and
+                # asking them separately produced two prompts a few screens apart
+                # that both read as "what certificate does the web UI serve?".
+                _webui_choice = questionary.select(
+                    _(
+                        "How would you like to configure the web UI certificate? "
+                        "(can be changed after install)"
+                    ),
                     choices=[
                         Choice(
-                            title=_("Let EDH create a self-signed certificate"),
-                            value="create",
-                        ),
-                        Choice(
-                            title=_("Use an existing ACM certificate"),
-                            value="existing",
-                        ),
+                            title=_title,
+                            value=_value,
+                            description=_description,
+                            disabled=_disabled,
+                        )
+                        for _title, _value, _description, _disabled in web_ui_cert_choice_rows(
+                            create_help=_(
+                                "Self-signed certificate in AWS Certificate Manager "
+                                "(ACM). Browsers show a warning."
+                            ),
+                            existing_help=_(
+                                "An issued ACM certificate. Does not need to be "
+                                "exportable."
+                            ),
+                            letsencrypt_help=_(
+                                "Needs a public hostname in a Route53 hosted zone in "
+                                "this account."
+                            ),
+                        )
                     ],
                     style=constants.EDH_STYLE,
-                    default="create",
+                    default=WEB_UI_CHOICE_CREATE,
                 ).unsafe_ask()
+                # 'letsencrypt' and 'byo' still need a certificate at stack
+                # creation, because a listener cannot be created without one.
+                # Both therefore resolve the EDH self-signed default here and
+                # have the real certificate attached after the deploy.
+                _cert_choice = web_ui_choice_to_config(_webui_choice)[
+                    "listener_default"
+                ]
             if _cert_choice == "existing":
                 with spinner("Fetching ACM certificates ..."):
                     _acm_certs = list_acm_certificates(acm_client=client_acm)
@@ -1254,9 +2049,26 @@ if __name__ == "__main__":
                     install_parameters["tls_certificate"] = _existing_default[
                         "certificate_arn"
                     ]
-                    logger.info(
-                        f"Using existing EDH default certificate: {_existing_default['certificate_arn']}"
-                    )
+                    # Say WHY this is being used, because after choosing
+                    # letsencrypt or byo it otherwise reads as the choice having
+                    # been ignored. The listener cannot be created without a
+                    # certificate, so this one holds the place until the real one
+                    # is attached.
+                    if _webui_choice in {
+                        WEB_UI_CHOICE_LETSENCRYPT,
+                        WEB_UI_CHOICE_BYO,
+                    }:
+                        logger.info(
+                            "Using the EDH self-signed certificate as the listener's "
+                            "starting certificate: "
+                            f"{_existing_default['certificate_arn']}. Your chosen "
+                            "certificate is attached after the deploy, so the web UI "
+                            "warns in the browser until then."
+                        )
+                    else:
+                        logger.info(
+                            f"Using existing EDH default certificate: {_existing_default['certificate_arn']}"
+                        )
                 else:
                     with spinner(
                         "Creating self-signed certificate and uploading it to ACM ..."
@@ -1285,6 +2097,448 @@ if __name__ == "__main__":
 
             logger.debug(
                 f"User selected ACM certificate: {install_parameters['tls_certificate']}"
+            )
+
+        # What EDH manages for the web UI from here on. A prompt answer wins; with
+        # no prompt the config preset resolved above stands.
+        if _webui_choice is not None:
+            _webui_map = web_ui_choice_to_config(_webui_choice)
+            _webui_provider = _webui_map["provider"]
+            _webui_source = "prompt"
+            _webui_hostname = str(_webui_tls_cert.get("hostname") or "")
+            if _webui_map["needs_hostname"]:
+                _webui_hostname = questionary.text(
+                    _("What hostname will users open the web UI on?"),
+                    default=_webui_hostname,
+                    validate=dcv_hostname_prompt_validator(),
+                    style=constants.EDH_STYLE,
+                ).unsafe_ask()
+        else:
+            _webui_provider = _webui_preset["provider"]
+            _webui_hostname = _webui_preset["hostname"]
+            _webui_source = _webui_preset["source"]
+
+        if _webui_provider != WebUiCertProvider.EXISTING.value:
+            try:
+                _webui_hostname = validate_stream_hostname(_webui_hostname)
+            except ValueError as _exc:
+                logger.error(
+                    f"web UI certificate provider is '{_webui_provider}' (from "
+                    f"{_webui_source}) and needs a hostname: {_exc}. Set "
+                    "Config.tls_certs.web_ui.hostname."
+                )
+                sys.exit(1)
+            _webui_tls_cert["hostname"] = _webui_hostname
+        _webui_tls_cert["provider"] = _webui_provider
+        logger.debug(
+            f"web UI certificate: provider={_webui_provider} (from {_webui_source}) "
+            f"hostname={_webui_hostname!r}"
+        )
+
+        # ----------------------------------------------- DCV gateway certificate
+        # Configured separately from the ALB certificate above because the two have
+        # different requirements: an ALB consumes an ACM ARN and never sees a private
+        # key, while the gateway needs the key material ON THE HOST and therefore an
+        # EXPORTABLE certificate. One certificate can serve both, which is what the
+        # "same as the web UI" choice expresses.
+        #
+        # Precedence matches the email prompt above: CLI flag > config file >
+        # interactive prompt. A config file that still carries the self_signed default
+        # counts as "not configured" and prompts, so the prompt is reachable without
+        # deleting keys from default_config.yml; an explicit
+        # --dcv-cert-provider self_signed skips it.
+        _dcv_tls_cert = ensure_config_path(
+            _get_install_properties, "Config", "tls_certs", "dcv_gateway"
+        )
+        # The precedence decision itself is install_model.resolve_dcv_cert_selection()
+        # so it is unit-tested without a TTY, the same reason base_os_choice_rows()
+        # exists. Only the prompts and the AWS lookups live here.
+        _dcv = resolve_dcv_cert_selection(
+            provider_cli=args.dcv_cert_provider,
+            hostname_cli=args.dcv_stream_hostname,
+            acm_arn_cli=args.dcv_acm_certificate_arn,
+            config=_dcv_tls_cert,
+        )
+        if _dcv["error"]:
+            logger.error(_dcv["error"])
+            sys.exit(1)
+
+        _dcv_provider = _dcv["provider"]
+        _dcv_hostname = _dcv["hostname"]
+        _dcv_cert_arn = _dcv["acm_certificate_arn"]
+        _dcv_reuse_webui = _dcv["reuse_webui"]
+        _dcv_provider_source = _dcv["source"]
+        if _dcv["needs_prompt"] and not sys.stdin.isatty():
+            _dcv["needs_prompt"] = False
+            _dcv_provider = DcvCertProvider.SELF_SIGNED.value
+            logger.info(
+                f"DCV gateway certificate: {_dcv_provider} (no terminal to ask)"
+            )
+
+        # The web UI certificate's own details, needed to decide whether it can be
+        # reused. Read once, whether the reuse came from the prompt or from
+        # --dcv-acm-certificate-arn same.
+        _dcv_webui_cert = None
+        _dcv_webui_arn = install_parameters.get("tls_certificate")
+        if _dcv["needs_prompt"] or _dcv_reuse_webui:
+            if _dcv_webui_arn:
+                with spinner(
+                    "Checking whether the web UI certificate can also serve DCV ..."
+                ):
+                    _dcv_webui_lookup = list_acm_certificates(
+                        acm_client=client_acm, certificate_arn=_dcv_webui_arn
+                    )
+                _dcv_webui_cert = (
+                    _dcv_webui_lookup[0] if _dcv_webui_lookup else None
+                )
+
+        if _dcv["needs_prompt"]:
+            _dcv_choice = questionary.select(
+                _(
+                    "How would you like to configure the DCV streaming gateway "
+                    "certificate? (can be changed after install)"
+                ),
+                choices=[
+                    Choice(
+                        title=_title,
+                        value=_value,
+                        description=_description,
+                        disabled=_disabled,
+                    )
+                    for _title, _value, _description, _disabled in dcv_cert_choice_rows(
+                        webui_cert=_dcv_webui_cert,
+                        self_signed_help=_(
+                            "Browsers show a warning."
+                        ),
+                        reuse_help=_(
+                            "Must be exportable and cover the DCV hostname."
+                        ),
+                        acm_help=_(
+                            "Must be exportable. Renewed by ACM."
+                        ),
+                        acm_acme_help=_(
+                            "Private key stays on the gateway. Needs a public "
+                            "hostname and a one-time DNS validation record."
+                        ),
+                        letsencrypt_help=_(
+                            "Needs a public hostname in a Route53 hosted zone in "
+                            "this account."
+                        ),
+                        reuse_blocked_help=_("Cannot be reused: {reasons}"),
+                        # questionary does no wrapping of its own; same margin the
+                        # base OS prompt uses.
+                        width=shutil.get_terminal_size(fallback=(80, 24)).columns - 2,
+                    )
+                ],
+                default=DcvCertProvider.SELF_SIGNED.value,
+                style=constants.EDH_STYLE,
+            ).unsafe_ask()
+
+            if _dcv_choice == DCV_CERT_REUSE_WEBUI:
+                # Not a provider: reuse IS the acm provider, pointed at the ALB's ARN.
+                _dcv_reuse_webui = True
+                _dcv_provider = DcvCertProvider.ACM.value
+            else:
+                _dcv_provider = _dcv_choice
+
+            if _dcv_provider != DcvCertProvider.SELF_SIGNED.value:
+                _dcv_hostname = questionary.text(
+                    _("Hostname browsers will use for DCV streaming:"),
+                    default=_dcv_hostname,
+                    validate=dcv_hostname_prompt_validator(
+                        reuse_cert=_dcv_webui_cert if _dcv_reuse_webui else None
+                    ),
+                    style=constants.EDH_STYLE,
+                ).unsafe_ask()
+
+            # The config file may already name the ARN, in which case there is
+            # nothing to pick. resolve_dcv_cert_selection() only reads it when the
+            # provider also came from the config or the CLI.
+            if _dcv_provider == DcvCertProvider.ACM.value and not _dcv_reuse_webui:
+                _dcv_cert_arn = _dcv_cert_arn or str(
+                    _dcv_tls_cert.get("acm_certificate_arn") or ""
+                ).strip()
+
+            if (
+                _dcv_provider == DcvCertProvider.ACM.value
+                and not _dcv_reuse_webui
+                and not _dcv_cert_arn
+            ):
+                with spinner("Fetching ACM certificates ..."):
+                    _dcv_acm_certs = list_acm_certificates(acm_client=client_acm)
+                # EVERY issued certificate is listed, with the ineligible ones
+                # carrying their reason. A filtered list would make a certificate the
+                # operator can see in the console look like an EDH bug rather than a
+                # property of the certificate -- and export cannot be switched on
+                # afterwards, so the reason is the actionable part.
+                _dcv_acm_rows = [
+                    (_cert, acm_cert_dcv_blockers(_cert, hostname=_dcv_hostname))
+                    for _cert in _dcv_acm_certs
+                ]
+                _dcv_domain_w = max(
+                    [len(_cert["domain_name"]) for _cert, _ in _dcv_acm_rows] or [0]
+                )
+                _dcv_cert_arn = questionary.select(
+                    _("Select the exportable ACM certificate for the DCV gateway:"),
+                    choices=[
+                        Choice(
+                            title=(
+                                f"{_cert['domain_name']:<{_dcv_domain_w}}  "
+                                f"{_cert['certificate_arn']}"
+                            ),
+                            value=_cert["certificate_arn"],
+                            disabled="; ".join(_blockers) if _blockers else None,
+                        )
+                        for _cert, _blockers in _dcv_acm_rows
+                    ]
+                    + [
+                        Choice(
+                            title=_(
+                                "Set it after the install with "
+                                "`edhctl cert set --from-acm`"
+                            ),
+                            value="",
+                        )
+                    ],
+                    style=constants.EDH_STYLE,
+                ).unsafe_ask()
+
+        # Every non-self_signed provider needs the hostname: it is the name the
+        # certificate must cover and the name the gateway validates the served
+        # certificate against. Failing here is the whole point of collecting it --
+        # the alternative is a successful deploy whose gateway rejects its own
+        # certificate at first boot.
+        if _dcv_provider != DcvCertProvider.SELF_SIGNED.value:
+            try:
+                _dcv_hostname = validate_stream_hostname(_dcv_hostname)
+            except ValueError as _exc:
+                logger.error(
+                    f"DCV certificate provider {_dcv_provider!r} (from "
+                    f"{_dcv_provider_source}) needs a streaming hostname: {_exc}. "
+                    "Set --dcv-stream-hostname or "
+                    "Config.tls_certs.dcv_gateway.hostname."
+                )
+                sys.exit(1)
+
+        if _dcv_provider == DcvCertProvider.ACM.value:
+            if _dcv_reuse_webui:
+                if not _dcv_webui_arn:
+                    logger.error(
+                        "Cannot reuse the web UI certificate: none was selected."
+                    )
+                    sys.exit(1)
+                _dcv_cert_arn = _dcv_webui_arn
+
+            if _dcv_cert_arn:
+                # Measure the certificate now. Export cannot be enabled after
+                # issuance, so a blocked certificate needs a different one -- telling
+                # the operator at deploy time is the only useful moment.
+                _dcv_candidate = (
+                    _dcv_webui_cert
+                    if (_dcv_webui_cert or {}).get("certificate_arn") == _dcv_cert_arn
+                    else None
+                )
+                if _dcv_candidate is None:
+                    with spinner("Validating the DCV ACM certificate ..."):
+                        _dcv_lookup = list_acm_certificates(
+                            acm_client=client_acm, certificate_arn=_dcv_cert_arn
+                        )
+                    _dcv_candidate = _dcv_lookup[0] if _dcv_lookup else None
+                if _dcv_candidate is None:
+                    logger.error(
+                        f"{_dcv_cert_arn} was not found as an ISSUED certificate in "
+                        f"{install_parameters['region']}."
+                    )
+                    sys.exit(1)
+                _dcv_blockers = acm_cert_dcv_blockers(
+                    _dcv_candidate, hostname=_dcv_hostname
+                )
+                if _dcv_blockers:
+                    logger.error(
+                        f"{_dcv_cert_arn} cannot serve the DCV gateway because "
+                        f"{'; and '.join(_dcv_blockers)}."
+                    )
+                    sys.exit(1)
+            else:
+                # Deferred ARN. Supported on purpose (the cert can be set after
+                # deploy with `edhctl cert set --from-acm`), so this is a notice, not
+                # an error.
+                logger.info(
+                    "DCV certificate provider is acm with no ARN yet. The gateway "
+                    "serves self-signed until you run `edhctl cert set --target "
+                    "dcv-gateway --from-acm <arn> --now`. The certificate must be "
+                    f"tagged edh:ClusterId={install_parameters['cluster_id']} to "
+                    "authorize this cluster to export it."
+                )
+            _dcv_tls_cert["acm_certificate_arn"] = _dcv_cert_arn
+
+        _dcv_tls_cert["provider"] = _dcv_provider
+        _dcv_tls_cert["hostname"] = _dcv_hostname
+
+        logger.debug(
+            f"DCV gateway certificate: provider={_dcv_provider} (from "
+            f"{_dcv_provider_source}) hostname={_dcv_hostname!r} "
+            f"arn={_dcv_cert_arn!r}"
+        )
+
+        # --------------------------------------- how many ACME certificates
+        # Asked last, because it is only meaningful once the targets are known
+        # use ACME, and only asked at all when at least one does. With a single
+        # ACME target the shared row is disabled: one certificate naming one host
+        # is what discrete already produces.
+        _acme_targets = []
+        if _webui_provider == WebUiCertProvider.LETSENCRYPT.value:
+            _acme_targets.append(("web UI", _webui_hostname))
+        if _dcv_provider == DcvCertProvider.LETSENCRYPT.value:
+            _acme_targets.append(("DCV gateway", _dcv_hostname))
+
+        _acme_cfg = ensure_config_path(
+            _get_install_properties, "Config", "tls_certs", "acme"
+        )
+        if _acme_targets:
+            _mode_configured = str(_acme_cfg.get("mode") or "").strip().lower()
+            if _mode_configured and _mode_configured != AcmeMode.DISCRETE.value:
+                _acme_mode = _mode_configured
+                logger.debug(f"ACME mode from config: {_acme_mode}")
+            elif not sys.stdin.isatty():
+                _acme_mode = _mode_configured or AcmeMode.DISCRETE.value
+                logger.info(f"ACME mode: {_acme_mode} (no terminal to ask)")
+            else:
+                _acme_mode = questionary.select(
+                    _("How many certificates should be obtained?"),
+                    choices=[
+                        Choice(
+                            title=_title,
+                            value=_value,
+                            description=_description,
+                            disabled=_disabled,
+                        )
+                        for _title, _value, _description, _disabled in acme_mode_choice_rows(
+                            acme_target_count=len(_acme_targets),
+                            discrete_help=_(
+                                "The private key found on one host authenticates that "
+                                "host and nothing else. Recommended."
+                            ),
+                            shared_help=_(
+                                "One issuance instead of several, but the same private "
+                                "key exists everywhere it is served."
+                            ),
+                            wildcard_help=_(
+                                "Covers any name in the domain, including hosts "
+                                "unrelated to this cluster, so a leaked key reaches "
+                                "further than the cluster does."
+                            ),
+                            shared_needs_two=_("only one endpoint uses Let's Encrypt"),
+                        )
+                    ],
+                    default=AcmeMode.DISCRETE.value,
+                    style=constants.EDH_STYLE,
+                ).unsafe_ask()
+            try:
+                _acme_planned = acme_requested_names(
+                    _acme_mode, [_h for _n, _h in _acme_targets]
+                )
+            except ValueError as _exc:
+                logger.error(str(_exc))
+                sys.exit(1)
+            _acme_cfg["mode"] = _acme_mode
+            logger.debug(
+                f"ACME mode '{_acme_mode}' will request {_acme_planned} for "
+                f"{[_n for _n, _h in _acme_targets]}"
+            )
+
+        # --------------------------------------- what was actually resolved
+        # When the config answers the certificate questions there are no prompts
+        # to show the operator what was chosen, and two of the three decisions
+        # were only at debug level -- so a config-driven run told you almost
+        # nothing. This prints the resolved plan whenever any target is managed,
+        # which is the confirmation the skipped questions would have given.
+        _plan_rows = []
+        if _webui_provider != WebUiCertProvider.EXISTING.value:
+            _plan_rows.append(("web UI (ALB)", _webui_provider, _webui_hostname))
+        if _dcv_provider != DcvCertProvider.SELF_SIGNED.value:
+            _plan_rows.append(
+                ("DCV gateway (host)", _dcv_provider, _dcv_hostname)
+            )
+
+        if _plan_rows:
+            _plan_lines = []
+            _w = max(len(_r[0]) for _r in _plan_rows)
+            for _label, _prov, _host in _plan_rows:
+                _plan_lines.append(
+                    f"  [bold #e8eef7]{_label:<{_w}}[/]  {_prov:<12} {_host}"
+                )
+            if _acme_targets:
+                _plan_lines += [
+                    "",
+                    f"  ACME mode: {_acme_mode}",
+                ]
+                for _cert in _acme_planned:
+                    _plan_lines.append(
+                        f"  Will request: [bold #e8eef7]{', '.join(_cert)}[/]"
+                    )
+                if "staging" in str(_acme_cfg.get("directory_url") or ""):
+                    _plan_lines += [
+                        "",
+                        "  Directory: Let's Encrypt STAGING. The certificate is real but",
+                        "  its issuing root is untrusted, so browsers still warn.",
+                    ]
+            console.print(
+                Panel(
+                    "\n".join(_plan_lines),
+                    border_style="cyan",
+                    title="[bold #e8eef7]Certificate plan[/]",
+                    padding=(1, 2),
+                )
+            )
+
+        # --------------------------------------- the DNS records EDH will not create
+        # One panel for every name, rather than one per target. Nothing in EDH
+        # creates these records and neither load balancer exists until the stack
+        # is deployed, so the end of the questions is the only place saying it
+        # helps.
+        _dns_rows = []
+        if _webui_provider != WebUiCertProvider.EXISTING.value:
+            _dns_rows.append((_webui_hostname, "cluster ALB"))
+        if _dcv_provider != DcvCertProvider.SELF_SIGNED.value:
+            _dns_rows.append((_dcv_hostname, "DCV frontend NLB"))
+
+        if _dns_rows:
+            _dns_lines = []
+            for _name, _dest in _dns_rows:
+                _dns_lines.append(
+                    f"  [bold #e8eef7]{_name}[/] must resolve to the {_dest}."
+                )
+            _dns_lines += [
+                "",
+                "  EDH does NOT create these records. After the install, add a Route53",
+                "  alias (or a CNAME) for each name. `edhctl cert list-targets` reports",
+                "  the load balancer each one needs.",
+                "",
+                "  The certificate is served either way, but until a name resolves",
+                "  nobody reaches it.",
+            ]
+            if _acme_targets:
+                _dns_lines += [
+                    "",
+                    "  Let's Encrypt issuance itself does not need these records: DNS-01",
+                    "  uses a TXT record in the hosted zone, so a certificate can be",
+                    "  obtained before you add them.",
+                ]
+            if _dcv_provider == DcvCertProvider.ACM_ACME.value:
+                _dns_lines += [
+                    "",
+                    "  ACM's ACME endpoint also needs a one-time validation CNAME for the",
+                    "  DCV hostname. The last screen of the install shows it; ACM",
+                    "  validates for up to 72 hours and the renewer issues after that.",
+                ]
+            console.print(
+                Panel(
+                    "\n".join(_dns_lines),
+                    border_style="yellow",
+                    title="[bold #e8eef7]DNS records you still have to create[/]",
+                    padding=(1, 2),
+                )
             )
 
         if not install_parameters.get("base_os"):
@@ -1319,15 +2573,48 @@ if __name__ == "__main__":
             ).unsafe_ask()
             logger.debug(f"User specified base OS: {install_parameters['base_os']}")
 
-        try:
-            _region_map[install_parameters["region"]]["x86_64"][
-                install_parameters["base_os"]
-            ]
-        except KeyError:
+        _base_os_architectures: list = [
+            _arch
+            for _arch, _oses in (
+                _region_map.get(install_parameters["region"]) or {}
+            ).items()
+            if (_oses or {}).get(install_parameters["base_os"])
+        ]
+        if not _base_os_architectures:
             logger.error(
                 f"Base OS {install_parameters['base_os']} is not available for region {install_parameters['region']}. Exiting..."
             )
             sys.exit(1)
+        logger.debug(
+            f"Base OS {install_parameters['base_os']} available on architectures: {_base_os_architectures}"
+        )
+
+        # Gate A: probe each infrastructure role's AMI against its configured
+        # instance types before any resource exists. describe_instance_types
+        # cannot see a vendor restriction or the AMI's root snapshot floor, so
+        # without this the first signal is a full stack rollback.
+        if args.skip_ami_checks:
+            install_parameters["skip_ami_checks"] = "true"
+            logger.warning(
+                "Skipping AMI launch checks as per user request. An AMI that restricts "
+                "instance types, or whose root snapshot exceeds the configured volume "
+                "size, fails at instance creation and rolls the stack back."
+            )
+        else:
+            with spinner("Checking AMIs against the configured instance types ..."):
+                _ami_rejections = preflight_ami_launch_checks(
+                    client_ec2=client_ec2,
+                    install_properties=_get_install_properties,
+                    region=install_parameters["region"],
+                    base_os=install_parameters["base_os"],
+                    region_map=_region_map,
+                )
+            if _ami_rejections:
+                resolve_ami_launch_rejections(
+                    client_ec2=client_ec2,
+                    rejections=_ami_rejections,
+                    install_properties=_get_install_properties,
+                )
 
         if not install_parameters.get("client_ip"):
             with spinner("Detecting your IPv4 address ..."):
@@ -1588,6 +2875,29 @@ if __name__ == "__main__":
                 f"private={install_parameters['private_subnets']}"
             )
 
+            # No picker runs on this path, so this is the only gate between a
+            # supplied IPv4-only subnet and the deployment.
+            if _ipv6_enabled:
+                _no_ipv6: list = subnets_missing_ipv6(
+                    selected_subnets=list(
+                        install_parameters.get("public_subnets") or []
+                    )
+                    + list(install_parameters.get("private_subnets") or []),
+                    ipv6_by_subnet_id={
+                        s["subnet_id"]: s.get("ipv6_cidrs", []) for s in _vpc_subnets
+                    },
+                )
+                if _no_ipv6:
+                    logger.error(
+                        f"Config.feature_flags.Networking.EnableIPv6 is set, so every "
+                        f"supplied subnet needs an associated IPv6 CIDR. "
+                        f"{', '.join(_no_ipv6)} "
+                        f"{'does' if len(_no_ipv6) == 1 else 'do'} not. Assign an "
+                        f"Amazon-provided IPv6 CIDR to these subnets, supply subnets "
+                        f"that have one, or disable EnableIPv6."
+                    )
+                    sys.exit(1)
+
         if not install_parameters.get("vpc_id") and not install_parameters.get(
             "vpc_cidr"
         ):
@@ -1667,8 +2977,11 @@ if __name__ == "__main__":
             else:
                 with spinner("Fetching VPCs ..."):
                     try:
+                        # The IPv6 subnet count costs a region-wide
+                        # DescribeSubnets, and only an IPv6 cluster reads it.
                         _available_vpcs = InstallParameters._list_vpcs(
-                            install_parameters["region"]
+                            install_parameters["region"],
+                            count_ipv6_subnets=_ipv6_enabled,
                         )
                     except ValueError as e:
                         logger.error(str(e))
@@ -1684,31 +2997,6 @@ if __name__ == "__main__":
                 # CIDR varies but cap to widest observed, name fills the rest.
                 _vpc_id_w = max(len(v["vpc_id"]) for v in _available_vpcs)
                 _vpc_cidr_w = max(len(v["cidr"]) for v in _available_vpcs)
-                install_parameters["vpc_id"] = questionary.select(
-                    _("Select an existing VPC:"),
-                    choices=[
-                        Choice(
-                            title=(
-                                f"{v['vpc_id']:<{_vpc_id_w}}  {v['cidr']:<{_vpc_cidr_w}}  {v['name']}"
-                                if v["name"]
-                                else f"{v['vpc_id']:<{_vpc_id_w}}  {v['cidr']:<{_vpc_cidr_w}}"
-                            ),
-                            value=v["vpc_id"],
-                        )
-                        for v in _available_vpcs
-                    ],
-                    style=constants.EDH_STYLE,
-                ).unsafe_ask()
-                logger.debug(f"User specified VPC ID: {install_parameters['vpc_id']}")
-
-                with spinner("Fetching subnets ..."):
-                    try:
-                        _available_subnets = InstallParameters._list_subnets(
-                            install_parameters["region"], install_parameters["vpc_id"]
-                        )
-                    except ValueError as e:
-                        logger.error(str(e))
-                        sys.exit(1)
 
                 # A private deployment consumes no public subnet, so it only
                 # needs the 2 private subnets the pickers below require.
@@ -1719,25 +3007,137 @@ if __name__ == "__main__":
                     deployment_mode=install_parameters.get("deployment_mode")
                 )
 
-                if len(_available_subnets) < _min_subnets:
+                def _vpc_ipv6_label(vpc: dict) -> str:
+                    _cidrs = vpc.get("ipv6_cidrs", [])
+                    return _cidrs[0] if _cidrs else "no IPv6"
+
+                _vpc_ipv6_w = (
+                    max(len(_vpc_ipv6_label(v)) for v in _available_vpcs)
+                    if _ipv6_enabled
+                    else 0
+                )
+
+                # Columns: ID, then both address families together, then name.
+                def _vpc_title(vpc: dict) -> str:
+                    _columns: list = [
+                        f"{vpc['vpc_id']:<{_vpc_id_w}}",
+                        f"{vpc['cidr']:<{_vpc_cidr_w}}",
+                    ]
+                    if _ipv6_enabled:
+                        _columns.append(f"{_vpc_ipv6_label(vpc):<{_vpc_ipv6_w}}")
+                    if vpc["name"]:
+                        _columns.append(vpc["name"])
+                    return "  ".join(_columns).rstrip()
+
+                # With IPv6 requested, a VPC whose subnets cannot carry it is
+                # shown with the shortfall and cannot be selected. questionary
+                # needs at least one selectable choice, so no qualifying VPC at
+                # all is the one case that has to stop the install.
+                if _ipv6_enabled:
+                    _qualifying_vpcs = [
+                        v
+                        for v in _available_vpcs
+                        if not ipv6_shortfall_reason(
+                            ipv6_subnet_count=v.get("ipv6_subnets", 0),
+                            min_subnets=_min_subnets,
+                        )
+                    ]
+                    if not _qualifying_vpcs:
+                        logger.error(
+                            f"Config.feature_flags.Networking.EnableIPv6 is set, but no VPC "
+                            f"in {install_parameters['region']} has IPv6 CIDRs on enough "
+                            f"subnets ({_min_subnets} needed: {_subnet_requirement}). Assign "
+                            f"an Amazon-provided IPv6 CIDR to a VPC and its subnets, or "
+                            f"disable EnableIPv6."
+                        )
+                        sys.exit(1)
+
+                # A VPC that passes the picker can still be short on subnets, so
+                # the selection is re-asked rather than aborted.
+                while True:
+                    install_parameters["vpc_id"] = questionary.select(
+                        _("Select an existing VPC:"),
+                        choices=[
+                            Choice(
+                                title=_vpc_title(v),
+                                value=v["vpc_id"],
+                                disabled=(
+                                    ipv6_shortfall_reason(
+                                        ipv6_subnet_count=v.get("ipv6_subnets", 0),
+                                        min_subnets=_min_subnets,
+                                    )
+                                    or None
+                                    if _ipv6_enabled
+                                    else None
+                                ),
+                            )
+                            for v in _available_vpcs
+                        ],
+                        style=constants.EDH_STYLE,
+                    ).unsafe_ask()
+                    logger.debug(
+                        f"User specified VPC ID: {install_parameters['vpc_id']}"
+                    )
+
+                    with spinner("Fetching subnets ..."):
+                        try:
+                            _available_subnets = InstallParameters._list_subnets(
+                                install_parameters["region"],
+                                install_parameters["vpc_id"],
+                            )
+                        except ValueError as e:
+                            logger.error(str(e))
+                            sys.exit(1)
+
+                    if len(_available_subnets) >= _min_subnets:
+                        break
+
                     logger.error(
                         f"VPC {install_parameters['vpc_id']} has only {len(_available_subnets)} subnet(s). "
                         f"At least {_min_subnets} subnets are required ({_subnet_requirement})."
                     )
-                    sys.exit(1)
+                    if len(_available_vpcs) < 2:
+                        sys.exit(1)
+                    logger.info("Select a different VPC, or press Ctrl-C to abort.")
 
-                # Fixed-width columns: subnet ID, CIDR, AZ, then name.
+                # Columns: ID, both address families together, then AZ and name.
+                # The IPv6 CIDR is shown only when it is required, and a subnet
+                # without one cannot be selected.
                 _sn_id_w = max(len(s["subnet_id"]) for s in _available_subnets)
                 _sn_cidr_w = max(len(s["cidr"]) for s in _available_subnets)
                 _sn_az_w = max(len(s["az"]) for s in _available_subnets)
+
+                def _subnet_ipv6_label(subnet: dict) -> str:
+                    _cidrs = subnet.get("ipv6_cidrs", [])
+                    return _cidrs[0] if _cidrs else "no IPv6"
+
+                _sn_ipv6_w = (
+                    max(len(_subnet_ipv6_label(s)) for s in _available_subnets)
+                    if _ipv6_enabled
+                    else 0
+                )
+
+                def _subnet_title(subnet: dict) -> str:
+                    _columns: list = [
+                        f"{subnet['subnet_id']:<{_sn_id_w}}",
+                        f"{subnet['cidr']:<{_sn_cidr_w}}",
+                    ]
+                    if _ipv6_enabled:
+                        _columns.append(f"{_subnet_ipv6_label(subnet):<{_sn_ipv6_w}}")
+                    _columns.append(f"{subnet['az']:<{_sn_az_w}}")
+                    if subnet["name"]:
+                        _columns.append(subnet["name"])
+                    return "  ".join(_columns).rstrip()
+
                 _subnet_choices = [
                     Choice(
-                        title=(
-                            f"{s['subnet_id']:<{_sn_id_w}}  {s['cidr']:<{_sn_cidr_w}}  {s['az']:<{_sn_az_w}}  {s['name']}"
-                            if s["name"]
-                            else f"{s['subnet_id']:<{_sn_id_w}}  {s['cidr']:<{_sn_cidr_w}}  {s['az']}"
-                        ),
+                        title=_subnet_title(s),
                         value=f"{s['subnet_id']},{s['az']}",
+                        disabled=(
+                            "no IPv6 CIDR configured"
+                            if _ipv6_enabled and not s.get("ipv6_cidrs")
+                            else None
+                        ),
                     )
                     for s in _available_subnets
                 ]
@@ -1815,10 +3215,11 @@ if __name__ == "__main__":
             _purpose = _mount_point_purpose[_mount_point]
             _reuse_existing = False
 
-            # An explicit --fs-apps / --fs-data already names a filesystem, so
-            # only its provider is still needed.
-            if not install_parameters.get(f"fs_{_mount_point}") and (
-                install_parameters.get("vpc_id")
+            # --fs-<mount> names an existing filesystem; --fs-<mount>-provider alone creates a new one.
+            if (
+                not install_parameters.get(f"fs_{_mount_point}")
+                and not install_parameters.get(f"fs_{_mount_point}_provider")
+                and install_parameters.get("vpc_id")
             ):
                 _reuse_existing = questionary.select(
                     _("Filesystem for /{mount_point} ({purpose}):").format(
@@ -1833,6 +3234,82 @@ if __name__ == "__main__":
                     ],
                     style=constants.EDH_STYLE,
                 ).unsafe_ask()
+
+            # Re-use means BOTH the mount target and its provider, which is what
+            # the interactive path below sets. --fs-<mount> supplies only the
+            # first, so derive the second here rather than asking for it.
+            if install_parameters.get(f"fs_{_mount_point}") and not (
+                install_parameters.get(f"fs_{_mount_point}_provider")
+            ):
+                if _fs_candidates is None:
+                    with spinner("Discovering EFS and FSx filesystems ..."):
+                        _fs_discovery = discover_filesystems(
+                            efs_client=client_efs,
+                            fsx_client=client_fsx,
+                            region=install_parameters["region"],
+                            vpc_id=install_parameters["vpc_id"],
+                        )
+                    _fs_candidates = _fs_discovery.get("filesystems", [])
+                    for _skipped_fs in _fs_discovery.get("skipped", []):
+                        logger.debug(
+                            f"Skipped filesystem {_skipped_fs['id']}: {_skipped_fs['reason']}"
+                        )
+                _named_fs = install_parameters[f"fs_{_mount_point}"]
+                _matched_fs = next(
+                    (
+                        _fs
+                        for _fs in (_fs_candidates or [])
+                        if _named_fs in (_fs.get("mount_target"), _fs.get("id"))
+                    ),
+                    None,
+                )
+                if _matched_fs is None:
+                    logger.error(
+                        f"--fs-{_mount_point} {_named_fs} is not a re-usable "
+                        f"filesystem in {install_parameters['vpc_id']}. Re-run with "
+                        "EDH_DEBUG=1 to see why each filesystem was skipped."
+                    )
+                    sys.exit(1)
+                # The node security groups do not exist until this deploy runs,
+                # so CIDR is the only thing that can be authorized up front. An
+                # unreachable mount is accepted by every check before it and
+                # then fails the bootstrap, so refuse it here.
+                _named_fs_sgs = get_mount_target_security_groups(
+                    efs_client=client_efs,
+                    fsx_client=client_fsx,
+                    ec2_client=client_ec2,
+                    filesystem=_matched_fs,
+                )
+                if _private_subnet_cidrs:
+                    _named_fs_access = check_nfs_cidr_access(
+                        ec2_client=client_ec2,
+                        security_group_ids=_named_fs_sgs,
+                        subnet_cidrs=_private_subnet_cidrs,
+                    )
+                    if not _named_fs_access["covered"]:
+                        logger.error(
+                            f"{_matched_fs['id']} does not accept NFS from "
+                            f"{','.join(_named_fs_access['uncovered_cidrs'])}. "
+                            f"Authorize those ranges on "
+                            f"{', '.join(_named_fs_sgs) if _named_fs_sgs else 'its mount target security groups'}"
+                            f" and re-run."
+                        )
+                        sys.exit(1)
+                else:
+                    logger.warning(
+                        f"Could not resolve the private subnet CIDRs, so NFS access "
+                        f"to {_matched_fs['id']} was not verified."
+                    )
+                install_parameters[f"fs_{_mount_point}"] = _matched_fs["mount_target"]
+                install_parameters[f"fs_{_mount_point}_provider"] = _matched_fs[
+                    "fs_type"
+                ]
+                _claimed_fs[_matched_fs["id"]] = _mount_point
+                console.print(
+                    f"[#00cc66]Using existing {_matched_fs['fs_type']} "
+                    f"{_matched_fs['id']} for /{_mount_point}[/]"
+                )
+                continue
 
             if _reuse_existing:
                 # Discover once, then reuse the result for the second mount point.
@@ -2033,28 +3510,159 @@ if __name__ == "__main__":
                 )
                 continue
 
+            _provider_was_prompted: bool = False
             if not install_parameters.get(f"fs_{_mount_point}_provider"):
                 install_parameters[f"fs_{_mount_point}_provider"] = (
                     questionary.select(
                         _(
                             "Select the filesystem provider for /{mount_point} ({purpose}):"
                         ).format(mount_point=_mount_point, purpose=_purpose),
-                        choices=[
-                            Choice(title=e.value, value=e.value)
-                            for e in FilesystemProvider
-                        ],
+                        choices=_new_filesystem_provider_choices(),
                         style=constants.EDH_STYLE,
                     ).unsafe_ask()
                 )
+                _provider_was_prompted = True
                 logger.debug(
                     f"User specified filesystem provider for /{_mount_point}: "
                     f"{install_parameters[f'fs_{_mount_point}_provider']}"
                 )
 
+            if (
+                _provider_was_prompted
+                and install_parameters.get(f"fs_{_mount_point}_provider") == "fsx_ontap"
+                and not install_parameters.get(f"fs_{_mount_point}")
+            ):
+                _ask_ontap_deployment_type(
+                    install_properties=_get_install_properties,
+                    mount_point=_mount_point,
+                    region=install_parameters["region"],
+                    aws_profile=_aws_profile,
+                )
+
+            if (
+                _provider_was_prompted
+                and install_parameters.get(f"fs_{_mount_point}_provider")
+                == "fsx_openzfs"
+                and not install_parameters.get(f"fs_{_mount_point}")
+            ):
+                _ask_openzfs_deployment_type(
+                    install_properties=_get_install_properties,
+                    mount_point=_mount_point,
+                    region=install_parameters["region"],
+                    aws_profile=_aws_profile,
+                )
+
+        # A storage volume's NetBIOS name becomes a computer object in the
+        # directory and has to be unique across it. Asked only where the SVM
+        # will join a directory EDH does not own: where EDH creates the
+        # directory nothing else can hold the name, and where no realm join
+        # happens there is no name to claim.
+        #
+        # Asked here rather than earlier because it only applies to a volume the
+        # operator chose fsx_ontap for, and that choice is made just above.
+        _ds_provider = (
+            _get_install_properties.get("Config", {})
+            .get("directoryservice", {})
+            .get("provider", "")
+        )
+        if directory_domain_helper.svm_needs_netbios_name(_ds_provider):
+            # Reach into the real nested dict rather than a copy. Written as
+            # `.get("Config", {}).get("storage", {}) or {}`, a missing, None or
+            # empty storage section yields a fresh detached dict, so the name
+            # the operator types below lands on a throwaway and never reaches
+            # the properties that get serialized to CDK -- the override is
+            # silently discarded and the derived default ships instead.
+            #
+            # A bare setdefault chain is not enough either: storage can be
+            # None, and None.setdefault raises.
+            _config = _get_install_properties.setdefault("Config", {})
+            if not _config.get("storage"):
+                _config["storage"] = {}
+            _storage_config = _config["storage"]
+            for _ontap_mount_point in _mount_point_purpose:
+                if (
+                    install_parameters.get(f"fs_{_ontap_mount_point}_provider")
+                    != "fsx_ontap"
+                ):
+                    continue
+                # A reused filesystem already has a joined SVM; only a volume
+                # EDH creates needs a name. The reuse path sets fs_<mount>.
+                if install_parameters.get(f"fs_{_ontap_mount_point}"):
+                    continue
+                _fs = _storage_config.setdefault(_ontap_mount_point, {})
+                _ontap = _fs.setdefault("fsx_ontap", {})
+                # Pre-fill with whatever would actually be used: an explicit
+                # config value if there is one, otherwise the derived default.
+                # A configured value is shown rather than skipped, because a
+                # config shared between clusters is how two of them end up
+                # claiming the same name.
+                _prefill = _ontap.get(
+                    "netbios_name"
+                ) or directory_domain_helper.default_svm_netbios_name(
+                    cluster_id=install_parameters["cluster_id"],
+                    fs_key=_ontap_mount_point,
+                )
+                _ontap["netbios_name"] = (
+                    questionary.text(
+                        _wrap_prompt(
+                            _(
+                                "NetBIOS (short) computer name for the /{mount_point} volume "
+                                "in Active Directory. Maximum {maximum} characters, letters, "
+                                "digits and hyphen only -- the short name, not the fully "
+                                "qualified domain name. It must not already exist in "
+                                "{domain_hint}. Press Enter to accept, or type a different "
+                                "name:"
+                            ).format(
+                                mount_point=_ontap_mount_point,
+                                maximum=directory_domain_helper.NETBIOS_MAX_LENGTH,
+                                domain_hint=(
+                                    _get_install_properties.get("Config", {})
+                                    .get("directoryservice", {})
+                                    .get("domain_name")
+                                    # Names the kind of directory rather than
+                                    # saying "your directory". Accurate by
+                                    # construction: svm_needs_netbios_name
+                                    # only admits existing_active_directory.
+                                    # Two words short of context is also two
+                                    # words short of being translatable -- the
+                                    # bare noun came back as "my directory",
+                                    # "your list" and "your roster".
+                                    or _("your Active Directory domain")
+                                ),
+                            )
+                        ),
+                        default=_prefill,
+                        validate=lambda v: (
+                            directory_domain_helper.validate_svm_netbios_name(v) or True
+                        ),
+                        style=constants.EDH_STYLE,
+                    )
+                    .unsafe_ask()
+                    .strip()
+                    .upper()
+                )
+                logger.debug(
+                    f"storage.{_ontap_mount_point}.fsx_ontap.netbios_name set to "
+                    f"{_ontap['netbios_name']}"
+                )
+
         # Analytics back-end: re-use an existing VPC-attached OpenSearch domain
         # instead of provisioning a new one. CDK keys off os_endpoint.
-        if install_parameters.get("vpc_id") and not install_parameters.get(
-            "os_endpoint"
+        if (
+            install_parameters.get("vpc_id")
+            and not install_parameters.get("os_endpoint")
+            and not _os_domain_create
+            and not (sys.stdin.isatty() and sys.stdout.isatty())
+        ):
+            logger.error(
+                "No terminal to ask about OpenSearch. Pass --os-domain create or --os-domain <endpoint URL>."
+            )
+            sys.exit(1)
+
+        if (
+            install_parameters.get("vpc_id")
+            and not install_parameters.get("os_endpoint")
+            and not _os_domain_create
         ):
             _reuse_opensearch = questionary.select(
                 _("Analytics back-end (OpenSearch):"),
@@ -2192,7 +3800,7 @@ if __name__ == "__main__":
                             "  You can mirror these resources to your own in-account S3 bucket so EDH nodes download from S3 instead of the internet.\n"
                             "  This is recommended for reliability and faster provisioning.\n"
                             "  All external resources can be found on {config_file}, section 'Parameters'.\n"
-                            "  How would you like to handle external resources (~5GB)?"
+                            "  How would you like to handle external resources (7GB+)?"
                         ).format(config_file=_config_display)
                     ),
                     choices=[
@@ -2861,6 +4469,108 @@ if __name__ == "__main__":
                                     padding=(1, 4),
                                 )
                             )
+
+                            # Repeat the DNS reminder HERE. It is also printed with
+                            # the certificate questions, but that is thousands of
+                            # lines and tens of minutes earlier -- by the time the
+                            # deploy finishes it has scrolled away, and this is the
+                            # first moment the load balancers actually exist to
+                            # point a record at. A reminder nobody can still see is
+                            # not a reminder.
+                            _final_dns = []
+                            if _webui_provider != WebUiCertProvider.EXISTING.value:
+                                _final_dns.append(
+                                    (_webui_hostname, "the cluster ALB above")
+                                )
+                            if _dcv_provider != DcvCertProvider.SELF_SIGNED.value:
+                                _final_dns.append(
+                                    (
+                                        _dcv_hostname,
+                                        "the DCV frontend NLB "
+                                        "(`edhctl cert list-targets` reports it)",
+                                    )
+                                )
+                            if _final_dns:
+                                console.print(
+                                    Panel(
+                                        "\n".join(
+                                            [
+                                                f"  [bold #e8eef7]{_n}[/] must resolve to {_d}"
+                                                for _n, _d in _final_dns
+                                            ]
+                                            + [
+                                                "",
+                                                "  Create these now: a Route53 alias (or CNAME) for each.",
+                                                "  EDH does not create them, and the certificate is already",
+                                                "  attached -- these records are what let a browser reach it.",
+                                            ]
+                                        ),
+                                        title="[bold #e8eef7]DNS records to create now[/]",
+                                        border_style="yellow",
+                                        padding=(1, 2),
+                                    )
+                                )
+
+                            # ACM's ACME endpoint needs its own persistent CNAME
+                            # before it will issue. The controller creates the
+                            # domain validation at boot and publishes the record
+                            # to SSM, so read it back here while the operator is
+                            # still on the screen.
+                            if _dcv_provider == DcvCertProvider.ACM_ACME.value:
+                                _dv_name = ""
+                                _dv_value = ""
+                                try:
+                                    _dv_name = client_ssm.get_parameter(
+                                        Name=(
+                                            f"/edh/{install_parameters['cluster_id']}"
+                                            "/tls_certs/dcv_gateway/"
+                                            "aws_validation_cname_name"
+                                        )
+                                    )["Parameter"]["Value"]
+                                    _dv_value = client_ssm.get_parameter(
+                                        Name=(
+                                            f"/edh/{install_parameters['cluster_id']}"
+                                            "/tls_certs/dcv_gateway/"
+                                            "aws_validation_cname_value"
+                                        )
+                                    )["Parameter"]["Value"]
+                                except Exception as _dv_err:
+                                    logger.warning(
+                                        f"ACM ACME validation record not available yet: {_dv_err}"
+                                    )
+                                if _dv_name:
+                                    console.print(
+                                        Panel(
+                                            "\n".join(
+                                                [
+                                                    "  ACM will not issue the DCV certificate until this",
+                                                    "  CNAME exists. Create it once and leave it in place:",
+                                                    "",
+                                                    f"  [bold #e8eef7]{_dv_name}[/]",
+                                                    f"  CNAME to [bold #e8eef7]{_dv_value}[/]",
+                                                    "",
+                                                    "  ACM validates for up to 72 hours. The renewer picks the",
+                                                    "  certificate up on its next daily run.",
+                                                ]
+                                            ),
+                                            title="[bold #e8eef7]ACM domain validation record[/]",
+                                            border_style="yellow",
+                                            padding=(1, 2),
+                                        )
+                                    )
+                                else:
+                                    console.print(
+                                        Panel(
+                                            "  The ACM ACME setup has not published a validation "
+                                            "record yet.\n"
+                                            "  On the controller, run `edhctl cert acm-setup "
+                                            "--target dcv-gateway`.\n"
+                                            "  It prints the CNAME to create.",
+                                            title="[bold #e8eef7]ACM domain validation record[/]",
+                                            border_style="yellow",
+                                            padding=(1, 2),
+                                        )
+                                    )
 
                 except ValidationError:
                     logger.error(

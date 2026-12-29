@@ -1,0 +1,38 @@
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "RdsPbsDatastoreCreate",
+            "Effect": "Allow",
+            "Action": [
+                "rds:CreateDBCluster",
+                "rds:CreateDBInstance",
+                "rds:AddTagsToResource"
+            ],
+            "Resource": [
+                "arn:%%AWS_PARTITION%%:rds:%%AWS_REGION%%:%%AWS_ACCOUNT_ID%%:cluster:%%CLUSTER_ID%%-pbs-*",
+                "arn:%%AWS_PARTITION%%:rds:%%AWS_REGION%%:%%AWS_ACCOUNT_ID%%:db:%%CLUSTER_ID%%-pbs-*",
+                "arn:%%AWS_PARTITION%%:rds:%%AWS_REGION%%:%%AWS_ACCOUNT_ID%%:subgrp:%%CLUSTER_ID%%-*",
+                "arn:%%AWS_PARTITION%%:rds:%%AWS_REGION%%:%%AWS_ACCOUNT_ID%%:cluster-pg:default.aurora-postgresql*",
+                "arn:%%AWS_PARTITION%%:rds:%%AWS_REGION%%:%%AWS_ACCOUNT_ID%%:pg:default.aurora-postgresql*",
+                "arn:%%AWS_PARTITION%%:rds:%%AWS_REGION%%:%%AWS_ACCOUNT_ID%%:og:default:aurora-postgresql-*"
+            ]
+        },
+        {
+            "Sid": "RdsPbsDatastoreModify",
+            "Effect": "Allow",
+            "Action": "rds:ModifyDBCluster",
+            "Resource": "arn:%%AWS_PARTITION%%:rds:%%AWS_REGION%%:%%AWS_ACCOUNT_ID%%:cluster:%%CLUSTER_ID%%-pbs-*"
+        },
+        {
+            "Sid": "PbsDatastoreSecretManage",
+            "Effect": "Allow",
+            "Action": [
+                "secretsmanager:CreateSecret",
+                "secretsmanager:PutSecretValue",
+                "secretsmanager:TagResource"
+            ],
+            "Resource": "arn:%%AWS_PARTITION%%:secretsmanager:%%AWS_REGION%%:%%AWS_ACCOUNT_ID%%:secret:/edh/%%CLUSTER_ID%%/PbsDatastore*"
+        }
+    ]
+}

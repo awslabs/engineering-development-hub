@@ -7,6 +7,10 @@ function openldap_client {
 
     local SOCA_LDAP_BASE="{{ context.get("/configuration/UserDirectory/domain_base") }}"
     local SOCA_LDAP_ENDPOINT="{{ context.get("/configuration/UserDirectory/endpoint") }}"
+    # No override_homedir here: EDH writes homeDirectory itself for OpenLDAP.
+{%- set _unix_home_root = (context.get("/configuration/UserDirectory/unix_home_root") or "/data/home") | string -%}
+{%- set _unix_home_root = _unix_home_root.rstrip("/") or "/data/home" %}
+    local UNIX_HOME_ROOT={{ _unix_home_root | sh_quote }}
     local SOCA_LDAP_ADMINS_SEARCH_BASE="{{ context.get("/configuration/UserDirectory/admins_search_base") | lower }}"
 
     local SOCA_LDAP_PROTOCOL=${SOCA_LDAP_ENDPOINT%%://*}
@@ -15,7 +19,7 @@ function openldap_client {
     local SOCA_LDAP_PORT=${HOST_PORT##*:}
 
     local OPENLDAP_PATH_PREFIX
-    {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+    {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
       OPENLDAP_PATH_PREFIX="/etc/ldap"
     {% else %}
       OPENLDAP_PATH_PREFIX="/etc/openldap"
@@ -57,7 +61,7 @@ full_name_format = %2\$s\%1\$s
 domains = default
 
 [nss]
-homedir_substring = /data/home
+homedir_substring = ${UNIX_HOME_ROOT}
 
 [pam]
 
@@ -79,7 +83,7 @@ homedir_substring = /data/home
       log_info "Fetching OpenLDAP self-signed certificate because ldap protocol is ldaps"
       # note: what if CA chain?
       openssl s_client -showcerts -connect "${SOCA_LDAP_HOST}:${SOCA_LDAP_PORT}" <<< "" 2>/dev/null | openssl x509 -out ${OPENLDAP_PATH_PREFIX}/cacerts/openldap-server.pem
-      {% if context.get("/job/BaseOS") in ("amazonlinux2023", "amazonlinux2027", "amazonlinux2","centos7", "rhel7", "rhel8", "rhel9", "rocky8", "rocky9", "ubuntu2204", "ubuntu2404")  %}
+      {% if context.get("/job/BaseOS") in ("amazonlinux2023", "amazonlinux2027", "amazonlinux2","centos7", "rhel7", "rhel8", "rhel9", "rhel10", "rocky8", "rocky9", "rocky10", "ubuntu2204", "ubuntu2404", "ubuntu2604")  %}
         log_info "Adding OpenLDAP self-signed certificate to system CA trust store"
         cp ${OPENLDAP_PATH_PREFIX}/cacerts/openldap-server.pem /etc/pki/ca-trust/source/anchors/
         log_info "Updating system CA Trust Store"

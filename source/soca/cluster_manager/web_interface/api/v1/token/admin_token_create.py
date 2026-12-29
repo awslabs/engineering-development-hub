@@ -3,7 +3,7 @@
 
 import logging
 
-from flask import request, session
+from flask import g, request, session
 from flask_restful import Resource, reqparse
 from flask_babel import gettext as _
 
@@ -12,6 +12,7 @@ from utils.token_service import (
     create_token,
     count_active_user_tokens,
     load_token_policy,
+    mint_allowed_for_token_type,
     validate_permissions_structure,
 )
 from utils.response import SocaResponse
@@ -160,6 +161,10 @@ class AdminTokenCreate(Resource):
                     message:
                       type: string
         """
+        _mint_allowed = mint_allowed_for_token_type(token_type=g.get("token_type"))
+        if _mint_allowed.success is not True:
+            return _mint_allowed.as_flask()
+
         admin_user = request.headers.get("X-EDH-USER") or session.get("user")
 
         parser = reqparse.RequestParser()

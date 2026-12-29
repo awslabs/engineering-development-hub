@@ -107,6 +107,13 @@ class TargetNodeSoftwareStacksHelper:
             else:
                 _stack_info = _get_stack_info[0]
 
+        # allowed_projects is already narrowed to this user's allowed projects.
+        _allowed_projects = _stack_info.get("allowed_projects") or []
+        if project not in _allowed_projects:
+            return SocaError.GENERIC_ERROR(
+                helper=f"Project {project} is not available to you for this stack"
+            )
+
         _max_root_size = _stack_info.get("profile").get("max_root_size")
         _allowed_subnet_ids = _stack_info.get("profile").get("allowed_subnet_ids")
         _ami_arch = _stack_info.get("ami_arch")
@@ -132,7 +139,7 @@ class TargetNodeSoftwareStacksHelper:
 
         if root_size > _max_root_size:
             return SocaError.GENERIC_ERROR(
-                helper=f"Root size {root_size} is not allowed for this stack, maximum value if {_max_root_size}"
+                helper=f"Root size {root_size} is not allowed for this stack, maximum value is {_max_root_size}"
             )
 
         if subnet_id not in _allowed_subnet_ids.split(","):

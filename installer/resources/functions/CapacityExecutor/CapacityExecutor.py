@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-CapacityExecutor Lambda — Step 3 of the async placement pipeline.
+CapacityExecutor Lambda -- Step 3 of the async placement pipeline.
 
 Triggered by PLACEMENT_RESULT_QUEUE (SQS FIFO). For each message:
   1. Read placement result (session_uuid, subnet_id, odcr_id OR error)
@@ -11,10 +11,10 @@ Triggered by PLACEMENT_RESULT_QUEUE (SQS FIFO). For each message:
   4. Emit notification fabric event (placed / placement_failed)
 
 Environment variables:
-  EDH_CLUSTER_ID        — cluster identifier
-  NOTIFICATIONS_TABLE   — DDB notifications table name
-  CONTROLLER_API_URL    — controller base URL for DB reads (or use DDB directly)
-  AWS_DEFAULT_REGION    — region
+  EDH_CLUSTER_ID        -- cluster identifier
+  NOTIFICATIONS_TABLE   -- DDB notifications table name
+  CONTROLLER_API_URL    -- controller base URL for DB reads (or use DDB directly)
+  AWS_DEFAULT_REGION    -- region
 """
 
 import base64
@@ -74,7 +74,7 @@ def _get_relay_key() -> bytes | None:
         return _relay_key_cache
 
 
-def _post_event_to_controller(session_uuid: str, event_type: str, checkpoint: str = "", sub_status: str = "", stack_name: str = ""):
+def _post_event_to_controller(session_uuid: str, event_type: str, checkpoint: str = "", sub_status: str = "", stack_name: str = "", instance_type: str = "", candidate_rank: int = 0, placed_az: str = "", attempts=None):
     """POST a session event to the controller (same HMAC signing as DcvEventRelay)."""
     if not _CONTROLLER_URL:
         logger.warning("CONTROLLER_API_URL not set; skipping relay POST")
@@ -98,6 +98,23 @@ def _post_event_to_controller(session_uuid: str, event_type: str, checkpoint: st
         payload["sub_status"] = sub_status
     if stack_name:
         payload["stack_name"] = stack_name
+    # The type the priority walk actually placed. The controller writes it
+    # onto the session row so every reader stops describing the requested
+    # type instead of the real one.
+    if instance_type:
+        payload["instance_type"] = instance_type
+    # Which priority of the capacity group the walk landed on. The controller
+    # cannot derive it -- the parked context has the candidate LIST but not
+    # which entry won -- and it is what the placement-outcome history is for.
+    if candidate_rank:
+        payload["candidate_rank"] = int(candidate_rank)
+    # Where it placed, and what every (instance type, AZ) pair answered. The
+    # controller is the only writer of placement history, so these ride the
+    # event it already receives rather than needing DynamoDB access here.
+    if placed_az:
+        payload["placed_az"] = str(placed_az)
+    if attempts:
+        payload["attempts"] = attempts
     body = json.dumps(payload).encode("utf-8")
     attested = "capacity-executor"
     canonical = (
@@ -185,7 +202,12 @@ def handler(event, context):
 
         if not success:
             _emit_event(session_uuid, "placement_failed", error_msg)
-            _post_event_to_controller(session_uuid, "placement_failed", sub_status=error_msg[:256])
+            _post_event_to_controller(
+                session_uuid,
+                "placement_failed",
+                sub_status=error_msg[:256],
+                attempts=body.get("attempts") or [],
+            )
             logger.error(f"Placement failed for {session_uuid}: {error_msg}")
             continue
 
@@ -196,7 +218,12 @@ def handler(event, context):
         # We'll use a simpler approach: store placement_context in DDB too
         # at enqueue time, keyed by session_uuid
 
-        # Read placement_context from DDB (parked by async_placement.enqueue)
+        # Read placement_context from DDB (parked by async_placement.enqueue).
+        # ConsistentRead: the controller parks the context and then enqueues,
+        # and DcvPlacement has been observed placing in under 300ms, so a
+        # default eventually-consistent read can miss a context that exists
+        # and turn a healthy launch into placement_failed. One extra read unit
+        # is cheaper than losing the desktop.
         try:
             ctx_resp = ddb.get_item(
                 TableName=f"{_CLUSTER_ID}-notifications",
@@ -204,6 +231,7 @@ def handler(event, context):
                     "scope": {"S": f"placement_ctx#{session_uuid}"},
                     "id": {"S": "context"},
                 },
+                ConsistentRead=True,
             )
             ctx_item = ctx_resp.get("Item")
             if not ctx_item:
@@ -228,6 +256,109 @@ def handler(event, context):
             {"ParameterKey": "CapacityReservationId", "ParameterValue": odcr_id or ""},
             {"ParameterKey": "CapacityReservationSource", "ParameterValue": capacity_reservation_source},
         ]
+
+        # Per-instance-type parameters. The priority walk means the placed type
+        # is not necessarily the requested one, and three template properties
+        # are derived from it -- InstanceType, CpuOptions and
+        # HibernationOptions. CpuOptions in particular makes EC2 REJECT
+        # RunInstances outright when CoreCount/ThreadsPerCore do not match the
+        # type, so these cannot stay baked for the requested type.
+        #
+        # The controller parked one entry per candidate; index it by what was
+        # actually placed. cores=0 omits CpuOptions via the template's
+        # HasCpuOptions condition, which is what resolve_cpu_options returning
+        # None means (Windows, bare metal, any single-thread type).
+        #
+        # Only emitted when the parked TEMPLATE declares them. A context parked
+        # by an older controller carries the old template, and passing a
+        # parameter a template does not declare fails CreateStack. Detect it
+        # from the template body itself rather than from the presence of the
+        # candidates map: InstanceType has no default, so if the template
+        # declares it we MUST supply it.
+        _placed_type = body.get("instance_type") or placement_ctx.get(
+            "retry", {}
+        ).get("instance_type", "")
+        _rank = int(body.get("candidate_rank") or 0)
+        _lifecycle = str(body.get("lifecycle") or "on-demand")
+        _candidates = placement_ctx.get("candidates")
+        if "CpuCoreCount" in template_body:
+            # The parked candidates are an ORDERED LIST in walk order, so the
+            # winning rank identifies the entry: a priority list may hold one
+            # instance type twice, once on-demand and once on spot, and a
+            # lookup by type alone could not tell those apart. A context parked
+            # by an older controller carries a dict keyed by type, which is
+            # still indexed that way.
+            _spec = {}
+            if isinstance(_candidates, list):
+                if 1 <= _rank <= len(_candidates):
+                    _spec = _candidates[_rank - 1] or {}
+                else:
+                    _spec = next(
+                        (
+                            _c
+                            for _c in _candidates
+                            if (_c or {}).get("instance_type") == _placed_type
+                        ),
+                        {},
+                    )
+                    if _spec:
+                        logger.warning(
+                            "candidate_rank %s outside the parked list of %s; "
+                            "fell back to the first entry matching %s",
+                            _rank,
+                            len(_candidates),
+                            _placed_type,
+                        )
+            elif isinstance(_candidates, dict):
+                _spec = _candidates.get(_placed_type) or {}
+            if not _spec:
+                logger.warning(
+                    "no parked candidate entry for placed type %s (rank %s); "
+                    "CpuOptions will be omitted and hibernation left off",
+                    _placed_type,
+                    _rank,
+                )
+            # The entry's own lifecycle wins when it is recorded, so the CFN
+            # parameter agrees with what the admin configured even if the
+            # placement result and the parked list ever disagree.
+            _lifecycle = str(_spec.get("lifecycle") or _lifecycle)
+            _stack_params.extend(
+                [
+                    {
+                        "ParameterKey": "InstanceType",
+                        "ParameterValue": _placed_type,
+                    },
+                    {
+                        "ParameterKey": "CpuCoreCount",
+                        "ParameterValue": str(_spec.get("cores") or 0),
+                    },
+                    {
+                        "ParameterKey": "CpuThreadsPerCore",
+                        "ParameterValue": str(_spec.get("threads") or 0),
+                    },
+                    {
+                        "ParameterKey": "Hibernate",
+                        "ParameterValue": "true" if _spec.get("hibernate") else "false",
+                    },
+                ]
+            )
+            # Only when the parked template declares it: a context parked
+            # before Lifecycle existed carries a template without it, and
+            # passing an undeclared parameter fails CreateStack.
+            if "Lifecycle" in template_body:
+                _stack_params.append(
+                    {"ParameterKey": "Lifecycle", "ParameterValue": _lifecycle}
+                )
+
+            logger.info(
+                "placed type=%s lifecycle=%s rank=%s cores=%s threads=%s hibernate=%s",
+                _placed_type,
+                _lifecycle,
+                _rank or "?",
+                _spec.get("cores") or 0,
+                _spec.get("threads") or 0,
+                bool(_spec.get("hibernate")),
+            )
         # On a retry, give the launch template a unique name so it cannot
         # collide with the prior attempt's not-yet-deleted LT (async rollback).
         # Attempt 1 relies on the template's "" default, keeping older parked
@@ -249,7 +380,16 @@ def handler(event, context):
             _emit_event(session_uuid, "placed", f"CFN stack {stack_name} creating (subnet={subnet_id}, odcr={odcr_id})")
             # Event-driven state promotion: POST 'placed' to controller so
             # session_state flips placing->pending without polling.
-            _post_event_to_controller(session_uuid, "placed", sub_status=f"Stack {stack_name} creating", stack_name=stack_name)
+            _post_event_to_controller(
+                session_uuid,
+                "placed",
+                sub_status=f"Stack {stack_name} creating",
+                stack_name=stack_name,
+                instance_type=_placed_type,
+                candidate_rank=_rank,
+                placed_az=body.get("placed_az", ""),
+                attempts=body.get("attempts") or [],
+            )
             logger.info(f"CreateStack succeeded: {stack_name}")
         except Exception as err:
             _emit_event(session_uuid, "placement_failed", f"CreateStack error: {err}")

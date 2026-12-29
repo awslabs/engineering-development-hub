@@ -15,6 +15,16 @@ window.i18n = {
     search_instance_type: {{ _("Type to search an instance type...")|tojson }},
     select_this_stack: {{ _("Select this Stack")|tojson }},
     instance_family: {{ _("Instance Family")|tojson }},
+    // Launch similar to an existing desktop
+    launch_similar_loading: {{ _("Reading the setup of that desktop ...")|tojson }},
+    launch_similar_failed: {{ _("Unable to read the setup of that desktop. Open the launch form and choose the options yourself.")|tojson }},
+    launch_similar_prefilled: {{ _("Pre-filled from %(name)s. Review the options and press Launch.", name="%(name)s")|tojson }},
+    launch_similar_partial: {{ _("Pre-filled from %(name)s, except: %(missing)s. Set those yourself before launching.", name="%(name)s", missing="%(missing)s")|tojson }},
+    launch_similar_no_os: {{ _("its operating system is no longer offered")|tojson }},
+    launch_similar_no_stack: {{ _("its software stack is no longer available to you")|tojson }},
+    launch_similar_no_type: {{ _("its instance type is no longer offered for that stack")|tojson }},
+    launch_similar_blocked_type: {{ _("its instance type is not compatible with that stack's image")|tojson }},
+    launch_similar_not_recorded: {{ _("the disk size, subnet and nested virtualization were not recorded for that desktop")|tojson }},
     // Pagination: use as `i18n.page_of_template.replace('%(current)s', n).replace('%(total)s', m)`.
     // Identity kwargs are required: Jinja2's i18n extension unconditionally runs
     // `translated % variables` after gettext, so a zero-kwarg _() on a msgid that
@@ -115,6 +125,7 @@ window.i18n = {
     cost_fsx_lustre: {{ _("FSx for Lustre:")|tojson }},
     cost_estimated_storage: {{ _("Estimated Storage:")|tojson }},
     cost_important_vcpu: {{ _("IMPORTANT: Node Count is based on the number of vCPUs (not CPUs) per machine. (e.g: a c6i.xlarge has 2 physical CPUs but 4 vCPUs. If you request 8 vCPUs EDH will provision 2 instances. If you need 8 logical cores, we recommend using ht_support=false and request a single EC2 machine with 16 vCPUs)")|tojson }},
+    cost_pick_instance: {{ _("Select an instance type to estimate cost")|tojson }},
     cost_unable: {{ _("Unable to estimate cost")|tojson }},
     cost_error: {{ _("Error:")|tojson }},
     // File explorer errors

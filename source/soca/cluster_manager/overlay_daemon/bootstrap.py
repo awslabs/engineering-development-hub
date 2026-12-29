@@ -40,7 +40,7 @@ import time
 from typing import Optional
 
 from . import ddb_client, table_names
-from .models import Lifecycle, MeshMeta, Peer
+from .models import MESH_PLAN_SUPERNETS, Lifecycle, MeshMeta, Peer
 
 logger = logging.getLogger("soca_logger")
 
@@ -850,6 +850,13 @@ def _parsed_prefix(value: str, constructor, *, kind: str, expected_prefixlen: in
             f"length would hand two clusters the same addresses or hand one "
             f"cluster addresses outside the mesh. Inspect the _meta row in "
             f"{_table_name_hint('overlay_config')}."
+        )
+    _supernet = MESH_PLAN_SUPERNETS[network.version]
+    if not network.subnet_of(_supernet):
+        raise BootstrapError(
+            f"The mesh metadata row's {kind} prefix {value!r} is outside "
+            f"{_supernet}, the only range the mesh address plan may use. Inspect "
+            f"the _meta row in {_table_name_hint('overlay_config')}."
         )
     return network
 

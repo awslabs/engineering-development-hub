@@ -42,13 +42,27 @@ running, and releases the local parked stub on that basis. Answering "absent"
 because `qstat` failed would therefore tell the origin cluster that somebody's job
 had finished while it may still be running.
 
-### What is deliberately not here
+### What a peer may act on
 
-No check that a job id belongs to the peer asking about it. It would buy nothing: a
-peer that can reach `dispatch` can submit a command line, so an admitted peer
-already has code execution on this cluster by design, and cancelling a job is
-strictly less than that. Mesh membership is the boundary, and an ownership check in
-front of it would read as a defence while adding none.
+`state` and `cancel` take a job id from the caller, so they are bounded by the
+delegation ledger: the caller must hold a row saying it had THIS cluster run THAT
+job. Without it a mesh member could walk sequential PBS ids and cancel local users'
+jobs, and cancel other peers' delegated jobs, because the shared token does not say
+which member is calling.
+
+The ledger is a shared table each peer writes its own rows in, so the row is the
+caller's claim about itself. The decision is therefore re-made on this cluster's own
+record: `_submit` stamps the verified source cluster onto the job, and
+`_scheduler_attested` reads that stamp and the job's owner back off the scheduler
+before either endpoint acts.
+
+Membership is not sufficient here even though it is sufficient for `dispatch`. A
+dispatched job runs as its own submitting user, so what a peer gets from dispatch is
+that user's own privileges; cancelling by raw id is a different reach, over work
+this peer never submitted and users it is not.
+
+Every refusal is the same sentence, so the answer cannot distinguish a job that
+exists from one that does not.
 
 ### Where the caller's identity comes from
 
@@ -58,11 +72,15 @@ that and this handler refuses a request whose claimed `source_cluster_id`
 contradicts it. On the bearer path there is no identity to have, the claim stands
 alone as correlation, and `verified=False` says so in the log.
 
-`state` and `cancel` carry no claimed id, so there is nothing there to check.
+`state` and `cancel` therefore require the source-address path. The ledger is keyed
+on which peer delegated the job, so a caller this cluster cannot name is a check it
+cannot run, and running it against a claim in the request would let any member name
+any other. `dispatch` is unaffected and still accepts either path.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import time
 from typing import Any, Dict
@@ -70,7 +88,12 @@ from typing import Any, Dict
 from flask import request
 from flask_restful import Resource, reqparse
 
-from api.v1.mesh._context import mesh_endpoint, resolve_self_cluster_id
+from api.v1.mesh._context import (
+    MeshContextError,
+    mesh_endpoint,
+    resolve_mesh_id,
+    resolve_self_cluster_id,
+)
 from api.v1.mesh._job_intake import (
     MODE_PROBE,
     MODE_SUBMIT,
@@ -132,6 +155,150 @@ def _verified_peer(auth_path: str):
         return None
 
 
+# One sentence for every way a job fails the delegation check: not delegated here,
+# delegated by a different peer, no such job, or a caller this cluster cannot name.
+# Telling them apart would turn the endpoint into a job-existence oracle over
+# sequential PBS ids, which is the enumeration step the check exists to stop.
+_NOT_DELEGATED_MESSAGE = (
+    "this cluster has no record of the calling cluster delegating that job to it"
+)
+
+
+def _delegated_job(job_id: str, auth_path: str):
+    """
+    The delegation under which the caller had this cluster run `job_id`, or a refusal.
+
+    Returns (delegation, error): exactly one is meaningful, which is the shape
+    `job_spec_from` and `authenticate_peer` already use in this package.
+
+    A FAILED evaluation is never a refusal. An unreadable ledger, an unresolvable
+    mesh binding and an unknown local cluster id all answer 503, because reporting
+    them as "you did not delegate that" states a permanent fact about the caller on
+    the strength of a transient fault here.
+    """
+    peer = _verified_peer(auth_path=auth_path)
+    if peer is None:
+        logger.warning(
+            "mesh job %s: refused; the caller authenticated by %s, which names no "
+            "cluster, so the delegation ledger cannot be checked",
+            job_id,
+            auth_path,
+        )
+        return None, SocaResponse(
+            success=False, message=_NOT_DELEGATED_MESSAGE, status_code=403
+        ).as_flask()
+
+    self_cluster_id = resolve_self_cluster_id()
+    if not self_cluster_id:
+        return None, SocaResponse(
+            success=False,
+            message=(
+                "this cluster cannot resolve its own id, so whether that job was "
+                "delegated to it is unknown"
+            ),
+            status_code=503,
+        ).as_flask()
+
+    from job_routing import delegation_store
+
+    try:
+        delegation = delegation_store.find_delegated_to(
+            mesh_id=resolve_mesh_id(),
+            origin_cluster_id=peer,
+            remote_cluster_id=self_cluster_id,
+            remote_job_id=job_id,
+        )
+    except MeshContextError as e:
+        return None, SocaResponse(
+            success=False, message=str(e), status_code=e.status_code
+        ).as_flask()
+    except delegation_store.DelegationError as e:
+        # The class name only, as the submit, state and cancel handlers do: a ledger
+        # error can carry a table name and an account id, and this goes to a peer.
+        logger.exception("mesh job %s: the delegation ledger could not be read", job_id)
+        return None, SocaResponse(
+            success=False,
+            message=(
+                f"could not read the delegation ledger on this cluster: "
+                f"{e.__class__.__name__}. This is a failure to check, not a "
+                "statement about that job."
+            ),
+            status_code=503,
+        ).as_flask()
+
+    if delegation is None:
+        logger.warning("mesh job %s: refused; %s delegated no such job", job_id, peer)
+        return None, SocaResponse(
+            success=False, message=_NOT_DELEGATED_MESSAGE, status_code=403
+        ).as_flask()
+    return delegation, None
+
+
+def _scheduler_attested(*, job_id: str, auth_path: str, driver, delegation):
+    """
+    The same delegation, re-decided on this cluster's OWN record of the job.
+
+    `_delegated_job` reads the shared delegation ledger, and every peer writes its own
+    rows in it, so a row saying "I had you run that job" is the caller's claim about
+    itself. This asks the local scheduler instead, which only this cluster writes: the
+    source cluster id stamped on the job at submit time has to be the caller, and the
+    owner is taken from the scheduler's Job_Owner rather than from the row, so a row
+    carrying an empty or borrowed owner cannot decide which account qstat and qdel run
+    as. An empty owner used to mean no privilege drop at all, which is root here.
+
+    Returns (delegation, error) with the owner replaced, in the shape `_delegated_job`
+    already uses. A failure to read the record is 502 and never a refusal, for the
+    reason the ledger failure is not one.
+    """
+    peer = _verified_peer(auth_path=auth_path)
+    if peer is None:
+        return None, SocaResponse(
+            success=False, message=_NOT_DELEGATED_MESSAGE, status_code=403
+        ).as_flask()
+
+    try:
+        attestation = driver.mesh_attestation(job_id=job_id)
+    except Exception as e:  # noqa: BLE001 - one shape for every local fault
+        logger.exception("mesh job %s: the scheduler record could not be read", job_id)
+        return None, SocaResponse(
+            success=False,
+            message=(
+                f"could not read this cluster's record of {job_id}: "
+                f"{e.__class__.__name__}. This is a failure to look, not a "
+                "statement about that job."
+            ),
+            status_code=502,
+        ).as_flask()
+
+    source = (attestation.get("source_cluster_id") or "").strip()
+    owner = (attestation.get("owner") or "").strip()
+
+    if not source or source != peer:
+        logger.warning(
+            "mesh job %s: refused; this cluster recorded its source as %r and the "
+            "caller is %s",
+            job_id,
+            source,
+            peer,
+        )
+        return None, SocaResponse(
+            success=False, message=_NOT_DELEGATED_MESSAGE, status_code=403
+        ).as_flask()
+
+    if not owner or owner == "root":
+        logger.warning(
+            "mesh job %s: refused; the scheduler reports its owner as %r, which is "
+            "no unprivileged account to act as",
+            job_id,
+            owner,
+        )
+        return None, SocaResponse(
+            success=False, message=_NOT_DELEGATED_MESSAGE, status_code=403
+        ).as_flask()
+
+    return dataclasses.replace(delegation, owner=owner), None
+
+
 class MeshJobDispatch(Resource):
     """POST /api/v1/mesh/jobs/dispatch"""
 
@@ -158,7 +325,7 @@ class MeshJobDispatch(Resource):
             ).as_flask()
 
         claimed = (args.get("source_cluster_id") or "").strip()
-        verified = _verified_peer(auth_path)
+        verified = _verified_peer(auth_path=auth_path)
 
         # A contradicted claim is refused rather than quietly corrected. The id is
         # what both clusters correlate this job by, so if the origin believes it
@@ -196,8 +363,10 @@ class MeshJobDispatch(Resource):
         )
 
         if mode == MODE_PROBE:
-            return self._probe(args, received_ms)
-        return self._submit(args, received_ms)
+            return self._probe(args=args, received_ms=received_ms)
+        return self._submit(
+            args=args, received_ms=received_ms, source_cluster_id=verified
+        )
 
     def _probe(self, args: Dict[str, Any], received_ms: int):
         """
@@ -239,8 +408,24 @@ class MeshJobDispatch(Resource):
             },
         ).as_flask()
 
-    def _submit(self, args: Dict[str, Any], received_ms: int):
-        spec, why_not = job_spec_from(args.get("job"))
+    def _submit(
+        self,
+        args: Dict[str, Any],
+        received_ms: int,
+        *,
+        source_cluster_id: str | None = None,
+    ):
+        """
+        Take the job.
+
+        `source_cluster_id` is the caller as its own address named it, never the
+        claim in the body, and it is stamped on the job so `state` and `cancel` can
+        be checked against this cluster's own record of who delegated what. None on
+        the bearer path, where the mesh token is shared and names no member: such a
+        job is simply one no peer can later read or cancel, which is the same answer
+        those two endpoints already give a caller they cannot name.
+        """
+        spec, why_not = job_spec_from(job=args.get("job"))
         if why_not is not None:
             return SocaResponse(
                 success=False, message=why_not, status_code=400
@@ -257,7 +442,9 @@ class MeshJobDispatch(Resource):
             ).as_flask()
 
         try:
-            remote_job_id = driver.submit(spec)
+            remote_job_id = driver.submit(
+                spec=spec, source_cluster_id=source_cluster_id
+            )
         except ValueError as e:
             # The driver refuses a spec it cannot emit safely: an environment name
             # that is not a POSIX name, a control character bound for a directive
@@ -297,7 +484,11 @@ class MeshJobState(Resource):
 
     @mesh_endpoint
     def get(self, job_id: str):
-        _auth_path, error = authenticate_peer()
+        auth_path, error = authenticate_peer()
+        if error is not None:
+            return error
+
+        delegation, error = _delegated_job(job_id=job_id, auth_path=auth_path)
         if error is not None:
             return error
 
@@ -308,8 +499,16 @@ class MeshJobState(Resource):
                 success=False, message=str(e), status_code=503
             ).as_flask()
 
+        delegation, error = _scheduler_attested(
+            job_id=job_id, auth_path=auth_path, driver=driver, delegation=delegation
+        )
+        if error is not None:
+            return error
+
         try:
-            view = driver.get(job_id)
+            # As the job's own owner rather than as this process, which is root in
+            # the sidecar, so PBS applies its own access rules to the read too.
+            view = driver.get(job_id=job_id, as_user=delegation.owner)
         except Exception as e:  # noqa: BLE001
             # NOT reported as absent. The origin's reconciler reads an absent job as
             # completed once it has seen the job running, and releases the local
@@ -344,7 +543,11 @@ class MeshJobCancel(Resource):
 
     @mesh_endpoint
     def post(self, job_id: str):
-        _auth_path, error = authenticate_peer()
+        auth_path, error = authenticate_peer()
+        if error is not None:
+            return error
+
+        delegation, error = _delegated_job(job_id=job_id, auth_path=auth_path)
         if error is not None:
             return error
 
@@ -355,8 +558,17 @@ class MeshJobCancel(Resource):
                 success=False, message=str(e), status_code=503
             ).as_flask()
 
+        delegation, error = _scheduler_attested(
+            job_id=job_id, auth_path=auth_path, driver=driver, delegation=delegation
+        )
+        if error is not None:
+            return error
+
         try:
-            driver.cancel(job_id)
+            # qdel as the job's owner. Root on a PBS server host is a manager and can
+            # delete any user's job, so running this as the process would reach past
+            # the delegation the caller was authorized under.
+            driver.cancel(job_id=job_id, as_user=delegation.owner)
         except Exception as e:  # noqa: BLE001
             logger.warning("mesh job cancel: %s failed: %s", job_id, e)
             return SocaResponse(

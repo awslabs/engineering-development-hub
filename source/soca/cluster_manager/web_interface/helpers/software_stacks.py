@@ -22,6 +22,7 @@ from models import (
 )
 from utils.error import SocaError
 from utils.response import SocaResponse
+from utils.cast import SocaCastEngine
 from functools import wraps
 from typing import Optional
 from flask import session
@@ -31,6 +32,16 @@ import config
 
 client_ec2 = utils_boto3.get_boto(service_name="ec2").message
 logger = logging.getLogger("soca_logger")
+
+# The project soca_samples.insert_default_projects seeds, with a "*" user allow.
+DEFAULT_PROJECT_NAME = "default"
+
+
+def normalize_project(project: str) -> SocaResponse:
+    """Blank or whitespace-only project becomes the installer default project."""
+    _cast = SocaCastEngine(data=project or "").cast_as(expected_type=str)
+    _name = _cast.get("message").strip() if _cast.get("success") is True else ""
+    return SocaResponse(success=True, message=_name or DEFAULT_PROJECT_NAME)
 
 
 class SoftwareStacksHelper:
@@ -63,6 +74,31 @@ class SoftwareStacksHelper:
             return SocaError.GENERIC_ERROR(
                 helper=f"Unable to retrieve stack info for {self._software_stack_id}"
             )
+
+    def max_root_size(self) -> Optional[int]:
+        """The stack profile's root volume cap, or None when it cannot be read.
+
+        validate() below enforces this cap, and it reads it from the
+        permissions response. A caller that needs it BEFORE validate runs
+        cannot use get_stack_info() for it: that returns as_dict(), which
+        serializes table columns only and so carries no `profile`.
+
+        The launch path needs it early. It raises the requested root size to
+        make room for a hibernation RAM image, and a size raised past this cap
+        turns an automatic hibernation the user never asked for into a refused
+        launch.
+
+        None means the cap could not be read, which leaves a caller no basis
+        for acting on it either way. In practice it is unreachable on a stack
+        that resolved at all: software_stacks.virtual_desktop_profile_id is
+        NOT NULL, so a row that exists has a profile.
+        """
+        if not self._software_stack_data:
+            return None
+        _profile = getattr(self._software_stack_data, "profile", None)
+        if _profile is None:
+            return None
+        return getattr(_profile, "max_root_size", None)
 
     def validate(
         self,
@@ -145,9 +181,25 @@ class SoftwareStacksHelper:
                 helper=f"Unable to parse allowed_instance_types for {_stack_info.get("profile").get("allowed_instance_types")}"
             )
 
+        # Cluster instance policy, re-read here so an admin change reaches the
+        # next launch with no profile re-save. It narrows the profile list AND
+        # a pool grant: a pool extends which types a STACK offers, never which
+        # types the CLUSTER permits.
+        from helpers.instance_policy import effective_instance_types
+
+        _policy = effective_instance_types(instance_types=[instance_type])
+        if _policy.get("success") is False:
+            return SocaError.GENERIC_ERROR(
+                helper=f"Unable to check {instance_type} against the cluster instance policy because of {_policy.get('message')}"
+            )
+        if instance_type not in (_policy.get("message") or []):
+            return SocaError.GENERIC_ERROR(
+                helper=f"Instance type {instance_type} is not permitted by the cluster instance policy"
+            )
+
         if root_size > _max_root_size:
             return SocaError.GENERIC_ERROR(
-                helper=f"Root size {root_size} is not allowed for this stack, maximum value if {_max_root_size}"
+                helper=f"Root size {root_size} is not allowed for this stack, maximum value is {_max_root_size}"
             )
 
         if subnet_id not in _allowed_subnet_ids.split(","):
@@ -155,29 +207,40 @@ class SoftwareStacksHelper:
                 helper=f"Subnet {subnet_id} is not allowed for this stack"
             )
 
-        if project:
-            try:
-                _check_budget = SocaHttpClient(
-                    endpoint=f"/api/cost_management/budget",
-                    headers={
-                        "X-EDH-TOKEN": config.Config.API_ROOT_KEY,
-                    },
-                ).get(params={"project_name": project})
-            except Exception as err:
-                _check_budget = None
-                logger.warning(
-                    f"Budget check for project {project} errored, allowing launch: {err}"
+        # A blank project is the installer default project, never a skip: the
+        # membership and budget checks below are the only spend controls on the
+        # pool claim paths, which do no CloudFormation tagging.
+        _project = normalize_project(project=project).get("message")
+
+        # Already narrowed to the projects this user may use.
+        _allowed_projects = _stack_info.get("allowed_projects") or []
+        if _project not in _allowed_projects:
+            return SocaError.GENERIC_ERROR(
+                helper=f"Project {_project} is not available to {session_owner} on this stack"
+            )
+
+        try:
+            _check_budget = SocaHttpClient(
+                endpoint=f"/api/cost_management/budget",
+                headers={
+                    "X-EDH-TOKEN": config.Config.API_ROOT_KEY,
+                },
+            ).get(params={"project_name": _project})
+        except Exception as err:
+            _check_budget = None
+            logger.warning(
+                f"Budget check for project {_project} errored, allowing launch: {err}"
+            )
+        if not _check_budget or _check_budget.get("success") is not True:
+            logger.warning(
+                f"Budget check for project {_project} unavailable, allowing launch"
+            )
+        else:
+            _budget_msg = _check_budget.get("message") or {}
+            if (_budget_msg.get("usage_pct", 0) or 0) >= 100:
+                return SocaError.GENERIC_ERROR(
+                    helper="The budget allocation for this project has been exceeded."
                 )
-            if not _check_budget or _check_budget.get("success") is not True:
-                logger.warning(
-                    f"Budget check for project {project} unavailable, allowing launch"
-                )
-            else:
-                _budget_msg = _check_budget.get("message") or {}
-                if (_budget_msg.get("usage_pct", 0) or 0) >= 100:
-                    return SocaError.GENERIC_ERROR(
-                        helper="The budget allocation for this project has been exceeded."
-                    )
-                logger.info(f"Budget {_budget_msg} is valid")
+            logger.info(f"Budget {_budget_msg} is valid")
 
         return SocaResponse(success=True, message=True)

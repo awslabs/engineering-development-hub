@@ -60,7 +60,7 @@ class ListTargetNode(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: john.doe
           - name: X-EDH-TOKEN
             in: header
@@ -68,7 +68,7 @@ class ListTargetNode(Resource):
               type: string
               minLength: 1
             required: true
-            description: Authentication token for the SOCA user
+            description: Authentication token for the EDH user
             example: abc123token
           - name: is_active
             in: query
@@ -210,7 +210,7 @@ class ListTargetNode(Resource):
         _get_soca_parameters = SocaConfig(key="/").get_value(return_as=dict)
         if _get_soca_parameters.get("success") is False:
             return SocaError.GENERIC_ERROR(
-                helper=f"Unable to retrieve SOCA Parameters: {_get_soca_parameters.get('message')}"
+                helper=f"Unable to retrieve EDH Parameters: {_get_soca_parameters.get('message')}"
             ).as_flask()
         else:
             _soca_parameters = _get_soca_parameters.get("message")

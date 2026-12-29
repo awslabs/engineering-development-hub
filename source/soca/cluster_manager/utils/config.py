@@ -17,6 +17,8 @@ from utils.settings.config_checks import SocaConfigKeyVerifier
 
 logger = logging.getLogger("soca_logger")
 
+CONFIG_KEY_NOT_FOUND_MESSAGE = "Key does not exist"
+
 
 # ---------------------------------------------------------------------------
 # SSM ElastiCache ConfigSync constants
@@ -278,7 +280,9 @@ class SocaConfig:
             else:
                 if allow_unknown_key:
                     # Will not trigger a SocaError
-                    return SocaResponse(success=False, message="Key does not exist")
+                    return SocaResponse(
+                        success=False, message=CONFIG_KEY_NOT_FOUND_MESSAGE
+                    )
                 return SocaError.AWS_API_ERROR(
                     service_name="ssm_parameterstore",
                     helper=f"{self._full_parameter_name} not found. Add '/' at the end if this key is a hierarchy tree",
@@ -364,7 +368,9 @@ class SocaConfig:
             if default is not None:
                 return SocaResponse(success=True, message=default)
             if allow_unknown_key:
-                return SocaResponse(success=False, message="Key does not exist")
+                return SocaResponse(
+                    success=False, message=CONFIG_KEY_NOT_FOUND_MESSAGE
+                )
             return SocaError.AWS_API_ERROR(
                 service_name="ssm_parameterstore",
                 helper=(
@@ -607,3 +613,18 @@ class SocaConfig:
                 service_name="ssm_parameterstore",
                 helper=f"Unknown error while trying to retrieve parameter {self._full_parameter_name} due to {e}",
             )
+
+
+_CONFIG_KEY_ABSENT_MESSAGES = (CONFIG_KEY_NOT_FOUND_MESSAGE, {})
+
+
+def get_optional_config(key: str, return_as: Optional[Type] = str) -> SocaResponse:
+    """Value of key, None when it is unset, failure on an API error."""
+    _result = SocaConfig(key=key).get_value(
+        return_as=return_as, allow_unknown_key=True
+    )
+    if _result.get("success") is True:
+        return SocaResponse(success=True, message=_result.get("message"))
+    if _result.get("message") in _CONFIG_KEY_ABSENT_MESSAGES:
+        return SocaResponse(success=True, message=None)
+    return _result

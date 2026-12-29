@@ -83,6 +83,7 @@
         .state-QUEUED { background-color: #f6c23e; }
         .state-FINISHED { background-color: #4e73df; }
         .state-STOPPED { background-color: #e74a3b; }
+        .state-HELD { background-color: #858796; }
         .state-OTHER, .state-EXITING, .state-UNKNOWN { background-color: #858796; }
     </style>
 </head>
@@ -144,7 +145,7 @@
                                          binding only the first. -->
                                     <div class="col-auto ms-auto d-flex" style="gap: 0.5rem;">
                                         <button type="button" id="refreshButton" class="btn btn-sm btn-primary">
-                                            <i class="fas fa-sync-alt me-1"></i> {{ _("Refresh") }} (<span id="countdown">120</span>s)</button>
+                                            <i class="fas fa-sync-alt me-1" id="refreshIcon"></i> {{ _("Refresh") }} (<span id="countdown">120</span>s)</button>
                                         <button type="button" id="toggleAuto" class="btn btn-sm btn-outline-danger">{{ _("Disable Auto-Refresh") }}</button>
                                     </div>
                                 </div>
@@ -152,6 +153,17 @@
 
                                 <div id="schedErrors" class="alert alert-warning d-none"></div>
                                 <div id="cappedBanner" class="alert alert-info d-none"></div>
+                                <div class="jobs-pager d-flex justify-content-between align-items-center my-2 d-none">
+                                    <div class="d-flex align-items-center" style="gap: 0.5rem;">
+                                        <select class="form-select form-select-sm pager-size" style="width: auto;" aria-label="{{ _('Rows per page') }}">
+                                            <option value="50">50</option>
+                                            <option value="100">100</option>
+                                            <option value="250">250</option>
+                                        </select>
+                                        <span class="text-muted small pager-info"></span>
+                                    </div>
+                                    <nav aria-label="{{ _('Job pages') }}"><ul class="pagination pagination-sm mb-0 pager-links"></ul></nav>
+                                </div>
 
                                 <!-- Table view -->
                                 <div id="tableView">
@@ -172,7 +184,7 @@
                                             <th>{{ _("Actions") }}</th>
                                         </tr>
                                         </thead>
-                                        <tbody id="jobsBody"></tbody>
+                                        <tbody id="jobsBody"><tr><td colspan="12" class="text-center text-muted py-4"><span class="spinner-border spinner-border-sm me-2" role="status"></span>{{ _("Loading jobs...") }}</td></tr></tbody>
                                     </table>
                                 </div>
 
@@ -180,6 +192,17 @@
                                 <div id="timelineView" class="d-none">
                                     <div class="gantt-axis"><span id="ganttStart"></span><span id="ganttEnd"></span></div>
                                     <div class="gantt-wrap" id="ganttWrap"></div>
+                                </div>
+                                <div class="jobs-pager d-flex justify-content-between align-items-center my-2 d-none">
+                                    <div class="d-flex align-items-center" style="gap: 0.5rem;">
+                                        <select class="form-select form-select-sm pager-size" style="width: auto;" aria-label="{{ _('Rows per page') }}">
+                                            <option value="50">50</option>
+                                            <option value="100">100</option>
+                                            <option value="250">250</option>
+                                        </select>
+                                        <span class="text-muted small pager-info"></span>
+                                    </div>
+                                    <nav aria-label="{{ _('Job pages') }}"><ul class="pagination pagination-sm mb-0 pager-links"></ul></nav>
                                 </div>
 
 
@@ -232,6 +255,16 @@
                         {% for scheduler in scheduler_list %}
                             <option value="{{ scheduler }}">{{ scheduler }}</option>
                         {% endfor %}
+                    </select>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">{{ _("Status") }}</label>
+                    <select class="form-control" id="f_state">
+                        <option value="">{{ _("any") }}</option>
+                        <option value="running">{{ _("Running") }}</option>
+                        <option value="queued">{{ _("Queued") }}</option>
+                        <option value="held">{{ _("Held") }}</option>
+                        <option value="finished">{{ _("Finished") }}</option>
                     </select>
                 </div>
                 <div class="mb-3">
@@ -337,6 +370,13 @@
     let currentView = "table";
     let refreshInterval = 120, counter = 120, autoRefreshEnabled = true, timer = null;
     let fetchInFlight = false;
+    const PAGE_SIZES = [50, 100, 250];
+    let pageSize = parseInt(localStorage.getItem("myJobsPageSize") || "100", 10);
+    if (!PAGE_SIZES.includes(pageSize)) pageSize = 100;
+    let page = 0;
+    const pageByView = { table: 0, timeline: 0 };
+    const SEEN_QUEUES = new Set();
+    let searchTimer = null;
 
     function windowToSince(range) {
         const now = Math.floor(Date.now() / 1000);
@@ -347,7 +387,8 @@
     function buildQuery() {
         const p = new URLSearchParams();
         p.set("scheduler_id", document.getElementById("f_scheduler").value || "all");
-        // queue is filtered client-side (see visibleJobs); not sent to the server
+        const queue = document.getElementById("f_queue").value;
+        if (queue) p.set("queue", queue);
 
         // scope -> user param. mine=self, all=empty (subject to server-side ceiling), or explicit user text
         const userText = document.getElementById("f_user").value.trim();
@@ -355,7 +396,9 @@
         else if (scopeMode === "mine") p.set("user", CURRENT_USER);
         else p.set("user", "");  // all (server enforces the ceiling)
 
-        if (document.getElementById("f_finished").checked) p.set("include_finished", "true");
+        const stateFilter = document.getElementById("f_state").value;
+        const wantFinished = stateFilter ? stateFilter === "finished" : document.getElementById("f_finished").checked;
+        if (wantFinished) p.set("include_finished", "true");
 
         const range = document.getElementById("f_range").value;
         if (range === "custom") {
@@ -373,6 +416,7 @@
     async function fetchData() {
         if (fetchInFlight) return;
         fetchInFlight = true;
+        document.getElementById("refreshIcon").classList.add("fa-spin");
         counter = refreshInterval;
         try {
             const resp = await fetch(`/my_jobs/data?${buildQuery()}`, { headers: { "X-Requested-With": "XMLHttpRequest" } });
@@ -385,8 +429,13 @@
             render();
         } catch (e) {
             console.error(e);
+            if (!JOBS.length) {
+                document.getElementById("jobsBody").innerHTML =
+                    `<tr><td colspan="12" class="text-center text-danger py-4">${esc({{ _("Unable to load jobs. Refresh to retry.") | tojson }})}</td></tr>`;
+            }
         } finally {
             fetchInFlight = false;
+            document.getElementById("refreshIcon").classList.remove("fa-spin");
         }
     }
 
@@ -410,7 +459,8 @@
     function rebuildQueueOptions() {
         const sel = document.getElementById("f_queue");
         const cur = sel.value;
-        const queues = Array.from(new Set(JOBS.map(j => j.job_queue).filter(Boolean))).sort();
+        JOBS.forEach(j => { if (j.job_queue) SEEN_QUEUES.add(j.job_queue); });
+        const queues = Array.from(SEEN_QUEUES).sort();
         sel.innerHTML = `<option value="">{{ _('any') }}</option>` +
             queues.map(q => `<option value="${esc(q)}">${esc(q)}</option>`).join("");
         sel.value = (cur && queues.includes(cur)) ? cur : "";
@@ -441,7 +491,9 @@
     function visibleJobs() {
         const t = parseSearch(document.getElementById("quickSearch").value || "");
         const qFilter = document.getElementById("f_queue").value;
-        let rows = JOBS.filter(j => matchesSearch(j, t) && (!qFilter || j.job_queue === qFilter));
+        const sFilter = document.getElementById("f_state").value;
+        let rows = JOBS.filter(j => matchesSearch(j, t) && (!qFilter || j.job_queue === qFilter)
+            && (!sFilter || jobStateKey(j) === sFilter));
         rows.sort((a, b) => {
             let av = a[sortKey], bv = b[sortKey];
             const aN = (av === null || av === undefined || av === "");
@@ -450,9 +502,51 @@
             if (aN) return 1;   // nulls always sort last, regardless of direction
             if (bN) return -1;
             if (typeof av === "number" || typeof bv === "number") return (Number(av) - Number(bv)) * sortDir;
+            if (sortKey === "job_id") {
+                // Scheduler ids are strings: sort on the leading number, tie-break on the rest.
+                const aLead = parseInt(String(av), 10), bLead = parseInt(String(bv), 10);
+                if (!Number.isNaN(aLead) && !Number.isNaN(bLead) && aLead !== bLead) return (aLead - bLead) * sortDir;
+                return String(av).localeCompare(String(bv), undefined, { numeric: true }) * sortDir;
+            }
             return String(av).localeCompare(String(bv)) * sortDir;
         });
         return rows;
+    }
+
+    function jobStateKey(job) {
+        if (String(job.pbs_job_state || "").toUpperCase() === "H") return "held";
+        return String(job.job_state || "").toLowerCase();
+    }
+
+    function pageRows(rows) {
+        const pages = Math.max(1, Math.ceil(rows.length / pageSize));
+        page = Math.min(Math.max(0, page), pages - 1);
+        const start = page * pageSize;
+        const info = `${rows.length ? start + 1 : 0}-${Math.min(start + pageSize, rows.length)} / ${rows.length}`;
+        const links = pagerLinks(pages);
+        document.querySelectorAll(".jobs-pager").forEach(pager => {
+            pager.classList.toggle("d-none", rows.length <= PAGE_SIZES[0]);
+            pager.querySelector(".pager-links").classList.toggle("d-none", pages <= 1);
+            pager.querySelector(".pager-info").textContent = info;
+            pager.querySelector(".pager-links").innerHTML = links;
+            pager.querySelector(".pager-size").value = String(pageSize);
+        });
+        return { start, slice: rows.slice(start, start + pageSize) };
+    }
+
+    function pagerLinks(pages) {
+        const item = (target, label, disabled, active) =>
+            `<li class="page-item${disabled ? " disabled" : ""}${active ? " active" : ""}">`
+            + `<a class="page-link" href="#" data-page="${target}">${label}</a></li>`;
+        const nums = new Set([0, pages - 1]);
+        for (let n = page - 2; n <= page + 2; n++) { if (n >= 0 && n < pages) nums.add(n); }
+        const sorted = Array.from(nums).sort((a, b) => a - b);
+        let html = item(page - 1, "&laquo;", page === 0, false);
+        sorted.forEach((n, idx) => {
+            if (idx && n - sorted[idx - 1] > 1) html += `<li class="page-item disabled"><span class="page-link">...</span></li>`;
+            html += item(n, String(n + 1), false, n === page);
+        });
+        return html + item(page + 1, "&raquo;", page >= pages - 1, false);
     }
 
     // ---- formatting ----
@@ -516,6 +610,12 @@
         if (s === "QUEUED" && job.job_compute_node && job.job_compute_node !== "tbd") {
             html += ` <span class="badge bg-info text-white"><i class="fas fa-spinner fa-spin me-1"></i> Capacity being provisioned</span>`;
         }
+        // A held job reports PBS state H, which maps to STOPPED and renders red
+        // as though it failed. A hold is a deliberate state, so name it.
+        if (String(job.pbs_job_state || "").toUpperCase() === "H") {
+            html = `<span class="badge bg-secondary text-white"><i class="fas fa-pause me-1"></i> HELD</span>`;
+            if (job.is_array) { html += ` ${arrayBadge(job)}`; }
+        }
         // A job waiting on another job reports the same state as a suspended one,
         // and a job the scheduler removed for an unsatisfiable dependency reports
         // FINISHED with no exit status. Neither is readable from the state alone.
@@ -572,8 +672,10 @@
     function renderTable() {
         const rows = visibleJobs();
         const body = document.getElementById("jobsBody");
+        const { start, slice } = pageRows(rows);
         if (!rows.length) { body.innerHTML = `<tr><td colspan="12">{{ _('No jobs found.') }}</td></tr>`; return; }
-        body.innerHTML = rows.map((j, i) => {
+        body.innerHTML = slice.map((j, n) => {
+            const i = start + n;
             const sched = (j.job_scheduler_info || {});
             const canDelete = (j.job_owner === CURRENT_USER) && ((j.job_state || "").toUpperCase() !== "FINISHED");
             // On an array parent, cpus/nodes describe ONE subjob. Saying
@@ -607,12 +709,26 @@
                         <button class="btn btn-sm dropdown-toggle" type="button" data-bs-toggle="dropdown"><i class="fa-solid fa-bars"></i></button>
                         <ul class="dropdown-menu">
                             <li><a class="dropdown-item text-body" style="cursor:pointer" onclick="showJobInfo(${i})"><i class="fa-solid fa-magnifying-glass"></i> {{ _('Job Info') }}</a></li>
-                            <li><a class="dropdown-item text-body" target="_blank" rel="noopener,noreferrer" href="/file_explorer?path=${encodeURIComponent(j.job_working_directory || '')}"><i class="fa-solid fa-up-right-from-square"></i> {{ _('Job Directory') }}</a></li>
+                            <li><a class="dropdown-item text-body" target="_blank" rel="noopener noreferrer" href="/file_explorer?path=${encodeURIComponent(j.job_working_directory || '')}"><i class="fa-solid fa-up-right-from-square"></i> {{ _('Job Directory') }}</a></li>
+                            ${outputLink(j, "output", "job_output_log_path", {{ _('View Output') | tojson }}, "fa-file-lines")}
+                            ${outputLink(j, "error", "job_error_log_path", {{ _('View Error') | tojson }}, "fa-file-circle-exclamation")}
                             <li>${del}</li>
                         </ul>
                     </div>
                 </td></tr>`;
         }).join("");
+    }
+
+    function outputLink(j, stream, key, label, icon) {
+        if (!j[key]) return "";
+        const sched = j.job_scheduler_info || {};
+        const q = new URLSearchParams({ scheduler_id: sched.identifier || "", job_id: j.job_id || "", stream: stream });
+        return `<li><a class="dropdown-item text-body" target="_blank" rel="noopener noreferrer" href="/my_jobs/output?${q.toString()}"><i class="fa-solid ${icon}"></i> ${label}</a></li>`;
+    }
+
+    function fillJobInfo(j) {
+        document.getElementById("jobInfoBody").innerHTML = Object.keys(j).sort().map(k =>
+            `<tr><th style="width:280px">${esc(k)}</th><td>${esc(typeof j[k] === "object" ? JSON.stringify(j[k]) : j[k])}</td></tr>`).join("");
     }
 
     function showJobInfo(visibleIndex) {
@@ -621,9 +737,14 @@
         const j = rows[visibleIndex];
         if (!j) return;
         document.getElementById("jobInfoTitle").textContent = "Job " + (j.job_id || "");
-        document.getElementById("jobInfoBody").innerHTML = Object.keys(j).sort().map(k =>
-            `<tr><th style="width:280px">${esc(k)}</th><td>${esc(typeof j[k] === "object" ? JSON.stringify(j[k]) : j[k])}</td></tr>`).join("");
+        fillJobInfo(j);
         bootstrap.Modal.getOrCreateInstance(document.getElementById("jobInfoModal")).show();
+        const sched = j.job_scheduler_info || {};
+        const q = new URLSearchParams({ scheduler_id: sched.identifier || "", job_id: j.job_id || "" });
+        fetch(`/my_jobs/job?${q.toString()}`, { headers: { "X-Requested-With": "XMLHttpRequest" } })
+            .then(r => r.json())
+            .then(body => { if (body && body.success && body.message) fillJobInfo(body.message); })
+            .catch(e => console.error(e));
     }
 
     function showErrorModal(btn) {
@@ -648,13 +769,29 @@
         confirmCheck.checked = false;
         confirmBtn.disabled = true;
         confirmBtn.onclick = function () {
-            window.location.href = "/my_jobs/delete?job_id=" + encodeURIComponent(j.job_id)
-                + "&scheduler_id=" + encodeURIComponent(sched.identifier);
+            // POST with the CSRF token: deleting a job must not be reachable through a plain link.
+            const form = document.createElement("form");
+            form.method = "post";
+            form.action = "/my_jobs/delete";
+            const fields = {
+                csrf_token: document.querySelector('meta[name="csrf-token"]').getAttribute("content"),
+                job_id: j.job_id,
+                scheduler_id: sched.identifier,
+            };
+            for (const [name, value] of Object.entries(fields)) {
+                const input = document.createElement("input");
+                input.type = "hidden";
+                input.name = name;
+                input.value = value;
+                form.appendChild(input);
+            }
+            document.body.appendChild(form);
+            form.submit();
         };
         bootstrap.Modal.getOrCreateInstance(document.getElementById("deleteModal")).show();
     }
     function renderGantt() {
-        const rows = visibleJobs().filter(j => j.job_queue_time || j.job_start_time);
+        const rows = pageRows(visibleJobs().filter(j => j.job_queue_time || j.job_start_time)).slice;
         const wrap = document.getElementById("ganttWrap");
         if (!rows.length) { wrap.innerHTML = `<div class="text-muted p-2">{{ _('No jobs to plot.') }}</div>`; return; }
         const now = Math.floor(Date.now() / 1000);
@@ -672,9 +809,11 @@
             const e = j.job_end_time || now;
             const left = ((s - tmin) / span) * 100;
             const width = Math.max(0.5, ((e - s) / span) * 100);
-            const st = (j.job_state || "OTHER").toUpperCase().replace(/[^A-Z_]/g, "");
-            const label = `${esc(j.job_id)} · ${esc(j.job_name || "")}`;
-            return `<div class="gantt-row" title="${esc(j.job_name || j.job_id)} [${st}] ${fmtTime(s)} → ${fmtTime(e)}">
+            const st = String(j.pbs_job_state || "").toUpperCase() === "H"
+                ? "HELD"
+                : (j.job_state || "OTHER").toUpperCase().replace(/[^A-Z_]/g, "");
+            const label = `${esc(j.job_id)} - ${esc(j.job_name || "")}`;
+            return `<div class="gantt-row" title="${esc(j.job_name || j.job_id)} [${st}] ${fmtTime(s)} to ${fmtTime(e)}">
                 <div class="gantt-label">${label}</div>
                 <div class="gantt-track"><div class="gantt-bar state-${st}" style="left:${left}%;width:${width}%"></div></div>
             </div>`;
@@ -708,7 +847,7 @@
             // clock on a job they are watching. This is local arithmetic on data
             // already in hand, so it costs no request.
             tickDurations();
-            if (!autoRefreshEnabled) return;
+            if (!autoRefreshEnabled || document.hidden) return;
             counter--;
             document.getElementById("countdown").textContent = counter;
             if (counter <= 0) { fetchData(); }
@@ -718,9 +857,11 @@
     function updateFilterBadge() {
         let count = 0;
         if (document.getElementById("f_range").value !== DEFAULT_WINDOW) count++;
-        if (document.getElementById("f_finished").checked !== INCLUDE_FINISHED_DEFAULT) count++;
+        if (!document.getElementById("f_state").value
+            && document.getElementById("f_finished").checked !== INCLUDE_FINISHED_DEFAULT) count++;
         if (document.getElementById("f_scheduler").value !== "all") count++;
         if (document.getElementById("f_queue").value !== "") count++;
+        if (document.getElementById("f_state").value !== "") count++;
         if (scopeMode !== "mine" || document.getElementById("f_user").value.trim()) count++;
         const badge = document.getElementById("filterBadge");
         if (count > 0) { badge.textContent = count; badge.classList.remove("d-none"); }
@@ -732,6 +873,14 @@
         // range picker default from config
         const rangeSel = document.getElementById("f_range");
         if ([...rangeSel.options].some(o => o.value === DEFAULT_WINDOW)) rangeSel.value = DEFAULT_WINDOW;
+        const stateSel = document.getElementById("f_state");
+        const finishedBox = document.getElementById("f_finished");
+        let finishedChoice = finishedBox.checked;
+        stateSel.addEventListener("change", () => {
+            if (!finishedBox.disabled) finishedChoice = finishedBox.checked;
+            finishedBox.disabled = stateSel.value !== "";
+            finishedBox.checked = stateSel.value ? stateSel.value === "finished" : finishedChoice;
+        });
         rangeSel.addEventListener("change", () => {
             document.getElementById("custom_range").classList.toggle("d-none", rangeSel.value !== "custom");
         });
@@ -742,20 +891,40 @@
             document.getElementById("scope_mine").classList.toggle("active", scopeMode === "mine");
             document.getElementById("scope_all").classList.toggle("active", scopeMode === "all");
         }
-        document.getElementById("applyFilters").addEventListener("click", () => { fetchData(); updateFilterBadge(); });
+        document.getElementById("applyFilters").addEventListener("click", () => { page = 0; fetchData(); updateFilterBadge(); });
         document.getElementById("refreshButton").addEventListener("click", fetchData);
         document.getElementById("toggleAuto").addEventListener("click", () => setAutoRefreshState(!autoRefreshEnabled));
-        document.getElementById("quickSearch").addEventListener("input", render);
+        document.getElementById("quickSearch").addEventListener("input", () => {
+            clearTimeout(searchTimer);
+            searchTimer = setTimeout(() => { page = 0; render(); }, 200);
+        });
+        document.querySelectorAll(".pager-size").forEach(sel => sel.addEventListener("change", () => {
+            pageSize = parseInt(sel.value, 10);
+            localStorage.setItem("myJobsPageSize", String(pageSize));
+            page = 0;
+            render();
+        }));
+        document.querySelectorAll(".jobs-pager").forEach(pager => pager.addEventListener("click", ev => {
+            const link = ev.target.closest("a[data-page]");
+            if (!link) return;
+            ev.preventDefault();
+            if (link.parentElement.classList.contains("disabled")) return;
+            page = parseInt(link.dataset.page, 10);
+            render();
+        }));
         // sort headers
         document.querySelectorAll("#jobsTable th.sortable").forEach(th => th.addEventListener("click", () => {
             const k = th.dataset.key;
             if (sortKey === k) sortDir = -sortDir; else { sortKey = k; sortDir = -1; }
+            page = 0;
             render();
         }));
         // view toggle
         document.getElementById("view_table").addEventListener("click", () => { currentView = "table"; toggleView(); });
         document.getElementById("view_timeline").addEventListener("click", () => { currentView = "timeline"; toggleView(); });
         function toggleView() {
+            pageByView[currentView === "table" ? "timeline" : "table"] = page;
+            page = pageByView[currentView] || 0;
             document.getElementById("tableView").classList.toggle("d-none", currentView !== "table");
             document.getElementById("timelineView").classList.toggle("d-none", currentView !== "timeline");
             document.getElementById("view_table").classList.toggle("active", currentView === "table");

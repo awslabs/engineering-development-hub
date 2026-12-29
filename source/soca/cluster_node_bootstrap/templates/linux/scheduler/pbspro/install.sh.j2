@@ -7,12 +7,18 @@ function pbspro_install_{{  SCHEDULER_VARS.get("IDENTIFIER") }} {
 
     log_info "[BEGIN] pbspro_install"
 
-    {% if context.get("/job/BaseOS") == "rhel9" %}
+    {% if context.get("/job/BaseOS") == "rhel10" %}
+        local PBSPRO_INSTALL_RPM_X86="{{ context.get("/system/scheduler/pbspro/x86/pbspro_installer_rhel10_filename") }}"
+        local PBSPRO_INSTALL_RPM_AARCH64="{{ context.get("/system/scheduler/pbspro/aarch64/pbspro_installer_rhel10_filename") }}"
+    {% elif context.get("/job/BaseOS") == "rhel9" %}
         local PBSPRO_INSTALL_RPM_X86="{{ context.get("/system/scheduler/pbspro/x86/pbspro_installer_rhel9_filename") }}"
         local PBSPRO_INSTALL_RPM_AARCH64="{{ context.get("/system/scheduler/pbspro/aarch64/pbspro_installer_rhel9_filename") }}"
     {% elif context.get("/job/BaseOS") == "rhel8" %}
         local PBSPRO_INSTALL_RPM_X86="{{ context.get("/system/scheduler/pbspro/x86/pbspro_installer_rhel8_filename") }}"
         local PBSPRO_INSTALL_RPM_AARCH64="{{ context.get("/system/scheduler/pbspro/aarch64/pbspro_installer_rhel8_filename") }}"
+    {% elif context.get("/job/BaseOS") == "rocky10" %}
+        local PBSPRO_INSTALL_RPM_X86="{{ context.get("/system/scheduler/pbspro/x86/pbspro_installer_rocky10_filename") }}"
+        local PBSPRO_INSTALL_RPM_AARCH64="{{ context.get("/system/scheduler/pbspro/aarch64/pbspro_installer_rocky10_filename") }}"
     {% elif context.get("/job/BaseOS") == "rocky9" %}
         local PBSPRO_INSTALL_RPM_X86="{{ context.get("/system/scheduler/pbspro/x86/pbspro_installer_rocky9_filename") }}"
         local PBSPRO_INSTALL_RPM_AARCH64="{{ context.get("/system/scheduler/pbspro/aarch64/pbspro_installer_rocky9_filename") }}"
@@ -25,8 +31,11 @@ function pbspro_install_{{  SCHEDULER_VARS.get("IDENTIFIER") }} {
     {% elif context.get("/job/BaseOS") == "ubuntu2404" %}
         local PBSPRO_INSTALL_RPM_X86="{{ context.get("/system/scheduler/pbspro/x86/pbspro_installer_ubuntu2404_filename") }}"
         local PBSPRO_INSTALL_RPM_AARCH64="{{ context.get("/system/scheduler/pbspro/aarch64/pbspro_installer_ubuntu2404_filename") }}"
+    {% elif context.get("/job/BaseOS") == "ubuntu2604" %}
+        local PBSPRO_INSTALL_RPM_X86="{{ context.get("/system/scheduler/pbspro/x86/pbspro_installer_ubuntu2604_filename") }}"
+        local PBSPRO_INSTALL_RPM_AARCH64="{{ context.get("/system/scheduler/pbspro/aarch64/pbspro_installer_ubuntu2604_filename") }}"
     {% else %}
-        exit_fail "PBSPro is only supported on RHEL9, RHEL8, Rocky8, Rocky9, Ubuntu 22.04 and Ubuntu 24.04. Detected {{ context.get('/job/BaseOS')}}"
+        exit_fail "PBSPro is only supported on RHEL8, RHEL9, RHEL10, Rocky8, Rocky9, Rocky10, Ubuntu 22.04, Ubuntu 24.04 and Ubuntu 26.04. Detected {{ context.get('/job/BaseOS')}}"
     {% endif %}
 
     local PBSPRO_INSTALL_S3_URI="{{ context.get("/system/scheduler/pbspro/pbspro_installer_s3_uri") }}"
@@ -40,7 +49,7 @@ function pbspro_install_{{  SCHEDULER_VARS.get("IDENTIFIER") }} {
     # This can only be overriden via environment variable
     export PBS_HOME="{{ SCHEDULER_VARS.get("PBS_CONFIGURATION").get("pbs_home") }}" # default /var/spool/pbs
 
-    {% if context.get("/job/BaseOS") in ["ubuntu2204", "ubuntu2404"] %}
+    {% if context.get("/job/BaseOS") in ["ubuntu2204", "ubuntu2404", "ubuntu2604"] %}
         local FILE_EXTENSION="deb"
     {% else %}
         local FILE_EXTENSION="rpm"

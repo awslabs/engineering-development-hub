@@ -125,7 +125,7 @@ def _windows_sysprep_flow(ami_id: str) -> SysprepResult:
     # Resolve infrastructure parameters
     _subnet_id = _get_private_subnet()
     _instance_profile_arn = _get_instance_profile_arn()
-    _security_group_id = _get_controller_sg()
+    _security_group_id = _get_validation_sg()
     _cluster_id = _get_cluster_id()
 
     if not _subnet_id or not _instance_profile_arn:
@@ -134,6 +134,14 @@ def _windows_sysprep_flow(ami_id: str) -> SysprepResult:
             ami_id=ami_id,
             status="error",
             message="Cannot resolve subnet or instance profile for sysprep verification",
+        )
+
+    if not _security_group_id:
+        return SysprepResult(
+            success=False,
+            ami_id=ami_id,
+            status="error",
+            message="Cannot resolve the VDI security group for sysprep verification",
         )
 
     # Checked separately: an empty tag value fails authorization, not config.
@@ -234,10 +242,10 @@ def _get_instance_profile_arn() -> Optional[str]:
     return None
 
 
-def _get_controller_sg() -> Optional[str]:
-    """Get the controller security group (allows SSM + internal traffic)."""
+def _get_validation_sg() -> Optional[str]:
+    """Security group for throwaway instances booted from a user-built AMI."""
     try:
-        return SocaConfig(key="/configuration/ControllerSecurityGroup").get_value().get("message")
+        return SocaConfig(key="/configuration/VdiNodeSecurityGroup").get_value().get("message")
     except Exception:
         pass
     return None

@@ -1,0 +1,624 @@
+<!-- Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ SPDX-License-Identifier: Apache-2.0 -->
+
+<!DOCTYPE html>
+<html lang="{{ current_lang }}">
+
+<head>
+    {% include 'common/header.html' %}
+    <style>
+        .ops-card { border-radius: 8px; padding: 14px 18px; height: 100%; }
+        .ops-kpi-value { font-size: 1.9rem; font-weight: 600; line-height: 1.1; }
+        .ops-kpi-label {
+            font-size: 0.78rem; text-transform: uppercase;
+            letter-spacing: 0.05em; color: #6c757d; margin-top: 4px;
+        }
+        .ops-kpi-note { font-size: 0.75rem; color: #6c757d; margin-top: 6px; }
+        .ops-section-error {
+            font-size: 0.8rem; background: #fff3cd; border: 1px solid #ffeeba;
+            color: #856404; border-radius: 6px; padding: 8px 12px;
+        }
+        .ops-nodata { font-size: 0.85rem; color: #6c757d; font-style: italic; }
+        .ops-table { font-size: 0.86rem; }
+        .ops-table th {
+            font-size: 0.72rem; text-transform: uppercase;
+            letter-spacing: 0.04em; color: #6c757d; font-weight: 600;
+        }
+        .ops-num { text-align: right; font-variant-numeric: tabular-nums; }
+        .ops-bar-track {
+            background: #e9ecef; border-radius: 3px; height: 6px; overflow: hidden;
+        }
+        .ops-bar-fill { height: 100%; border-radius: 3px; }
+        .ops-elapsed { font-size: 0.7rem; color: #adb5bd; }
+    </style>
+</head>
+
+<body id="page-top">
+    {% include 'common/horizontal_menu_bar.html' %}
+    <div id="wrapper">
+        {% include 'common/vertical_menu_bar.html' %}
+        <div id="content-wrapper" class="d-flex flex-column">
+            <div id="content" style="margin-top: 20px;">
+                <div class="container-fluid">
+
+                    {% include 'common/flashed_messages.html' %}
+
+                    <div class="d-flex align-items-baseline justify-content-between mb-3">
+                        <div>
+                            <h3 class="mb-0">{{ _("Operations") }}</h3>
+                            <div class="text-muted" style="font-size:0.85rem">
+                                {{ _("Live scheduler state, realized queue wait, license pools and shared storage") }}
+                            </div>
+                        </div>
+                        <div class="text-muted" style="font-size:0.8rem">
+                            {{ cluster_id }}
+                            &middot; <a href="/admin/cluster_status/operations.json">{{ _("JSON") }}</a>
+                        </div>
+                    </div>
+
+                    {# ---------------- Section 1: live scheduler state ---------------- #}
+                    {% set q = snapshot.get('queue_now', {}) %}
+                    <div class="card shadow mb-4">
+                        <div class="card-header py-3 d-flex justify-content-between align-items-center">
+                            <h6 class="m-0 font-weight-bold text-primary">{{ _("Running now") }}</h6>
+                            <span class="ops-elapsed">{{ q.get('_elapsed_s', '') }}s</span>
+                        </div>
+                        <div class="card-body">
+                            {% if not q.get('available') %}
+                                <div class="ops-section-error">
+                                    {{ _("Scheduler state unavailable") }}: {{ q.get('error') }}
+                                </div>
+                            {% else %}
+                                <div class="row mb-3">
+                                    <div class="col-md-3">
+                                        <div class="ops-card bg-light">
+                                            <div class="ops-kpi-value">{{ q.get('running', 0) }}</div>
+                                            <div class="ops-kpi-label">{{ _("Running jobs") }}</div>
+                                        </div>
+                                    </div>
+                                    <div class="col-md-3">
+                                        <div class="ops-card bg-light">
+                                            <div class="ops-kpi-value">{{ q.get('queued', 0) }}</div>
+                                            <div class="ops-kpi-label">{{ _("Queued jobs") }}</div>
+                                        </div>
+                                    </div>
+                                    <div class="col-md-3">
+                                        <div class="ops-card bg-light">
+                                            <div class="ops-kpi-value">{{ q.get('cores_running', 0) }}</div>
+                                            <div class="ops-kpi-label">{{ _("Cores held by running jobs") }}</div>
+                                            <div class="ops-kpi-note">
+                                                {{ _("No cluster total: capacity is created per job.") }}
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div class="col-md-3">
+                                        <div class="ops-card bg-light">
+                                            <div class="ops-kpi-value">{{ q.get('nodes_running', 0) }}</div>
+                                            <div class="ops-kpi-label">{{ _("Nodes held") }}</div>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                {% if q.get('waiting') %}
+                                    <div class="font-weight-bold mb-2" style="font-size:0.9rem">
+                                        {{ _("Waiting, longest first") }}
+                                    </div>
+                                    <table class="table table-sm ops-table mb-0">
+                                        <thead>
+                                            <tr>
+                                                <th>{{ _("Job") }}</th>
+                                                <th>{{ _("Owner") }}</th>
+                                                <th>{{ _("Queue") }}</th>
+                                                <th class="ops-num">{{ _("Cores") }}</th>
+                                                <th>{{ _("Instance types") }}</th>
+                                                <th class="ops-num">{{ _("Waiting") }}</th>
+                                                <th>{{ _("Reason reported by the scheduler") }}</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {% for row in q.get('waiting', [])[:25] %}
+                                                <tr>
+                                                    <td>{{ row.get('job_id') }}</td>
+                                                    <td>{{ row.get('owner') }}</td>
+                                                    <td>{{ row.get('queue') }}</td>
+                                                    <td class="ops-num">{{ row.get('cores') if row.get('cores') is not none else '--' }}</td>
+                                                    <td>{{ row.get('instance_types') or '--' }}</td>
+                                                    <td class="ops-num">{{ row.get('queued_for_human') or '--' }}</td>
+                                                    <td class="text-muted">{{ row.get('reason') or _("not reported") }}</td>
+                                                </tr>
+                                            {% endfor %}
+                                        </tbody>
+                                    </table>
+                                {% else %}
+                                    <div class="ops-nodata">{{ _("Nothing is waiting.") }}</div>
+                                {% endif %}
+                            {% endif %}
+                        </div>
+                    </div>
+
+                    {# ---------------- Section 2: realized queue wait ---------------- #}
+                    {% set w = snapshot.get('queue_wait', {}) %}
+                    <div class="card shadow mb-4">
+                        <div class="card-header py-3 d-flex justify-content-between align-items-center">
+                            <h6 class="m-0 font-weight-bold text-primary">
+                                {{ _("Realized queue wait") }}
+                                <span class="text-muted font-weight-normal" style="font-size:0.78rem">
+                                    {{ _("finished jobs, last") }} {{ w.get('lookback_days', 7) }} {{ _("days") }}
+                                </span>
+                            </h6>
+                            <span class="ops-elapsed">{{ w.get('_elapsed_s', '') }}s</span>
+                        </div>
+                        <div class="card-body">
+                            {% if not w.get('available') %}
+                                <div class="ops-section-error">
+                                    {{ _("Wait history unavailable") }}: {{ w.get('error') }}
+                                </div>
+                            {% elif w.get('not_configured') %}
+                                <div class="ops-nodata">
+                                    {{ _("Analytics not enabled: finished-job history is not indexed.") }}
+                                </div>
+                            {% elif not w.get('by_queue') %}
+                                {% if w.get('skipped_docs') %}
+                                    <div class="ops-section-error">
+                                        {{ w.get('skipped_docs') }}
+                                        {{ _("indexed jobs could not be read. No wait figures available.") }}
+                                    </div>
+                                {% else %}
+                                    <div class="ops-nodata">
+                                        {{ _("No finished job in the window.") }}
+                                    </div>
+                                {% endif %}
+                            {% else %}
+                                <div class="row mb-3">
+                                    <div class="col-md-3">
+                                        <div class="ops-card bg-light">
+                                            <div class="ops-kpi-value">
+                                                {% if w.get('queued_share_pct')
+                                                       is none %}
+                                                    --
+                                                {% else %}
+                                                    {{ w.get('queued_share_pct') }}%
+                                                {% endif %}
+                                            </div>
+                                            <div class="ops-kpi-label">{{ _("Of turnaround spent queued") }}</div>
+                                        </div>
+                                    </div>
+                                    <div class="col-md-3">
+                                        <div class="ops-card bg-light">
+                                            <div class="ops-kpi-value">{{ w.get('overall', {}).get('p50_human') or '--' }}</div>
+                                            <div class="ops-kpi-label">{{ _("Median wait") }}</div>
+                                        </div>
+                                    </div>
+                                    <div class="col-md-3">
+                                        <div class="ops-card bg-light">
+                                            <div class="ops-kpi-value">{{ w.get('overall', {}).get('p90_human') or '--' }}</div>
+                                            <div class="ops-kpi-label">{{ _("P90 wait") }}</div>
+                                        </div>
+                                    </div>
+                                    <div class="col-md-3">
+                                        <div class="ops-card bg-light">
+                                            <div class="ops-kpi-value">{{ w.get('job_count', 0) }}</div>
+                                            <div class="ops-kpi-label">{{ _("Jobs measured") }}</div>
+                                        </div>
+                                    </div>
+                                </div>
+                                <table class="table table-sm ops-table mb-0">
+                                    <thead>
+                                        <tr>
+                                            <th>{{ _("Queue") }}</th>
+                                            <th class="ops-num">{{ _("Jobs") }}</th>
+                                            <th class="ops-num">{{ _("Mean wait") }}</th>
+                                            <th class="ops-num">{{ _("Median") }}</th>
+                                            <th class="ops-num">{{ _("P90") }}</th>
+                                            <th class="ops-num">{{ _("Max") }}</th>
+                                            <th class="ops-num">{{ _("Mean run") }}</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {% for row in w.get('by_queue', []) %}
+                                            <tr>
+                                                <td class="font-weight-bold">{{ row.get('queue') }}</td>
+                                                <td class="ops-num">{{ row.get('jobs') }}</td>
+                                                <td class="ops-num">{{ row.get('mean_human') }}</td>
+                                                <td class="ops-num">{{ row.get('p50_human') }}</td>
+                                                <td class="ops-num">{{ row.get('p90_human') }}</td>
+                                                <td class="ops-num">{{ row.get('max_human') }}</td>
+                                                <td class="ops-num text-muted">{{ row.get('mean_run_human') }}</td>
+                                            </tr>
+                                        {% endfor %}
+                                    </tbody>
+                                </table>
+                                {% if w.get('skipped_docs') %}
+                                    <div class="ops-section-error mt-2">
+                                        {{ w.get('skipped_docs') }}
+                                        {{ _("indexed jobs could not be read and are excluded.") }}
+                                    </div>
+                                {% endif %}
+                                <div class="ops-kpi-note mt-2">
+                                    {{ _("Wait on a queue backed by existing capacity is near zero; an on-demand queue reports provisioning time.") }}
+                                </div>
+                            {% endif %}
+                        </div>
+                    </div>
+
+                    {# ---------------- Section 3: capacity commitments ---------------- #}
+                    {% set c = snapshot.get('commitments', {}) %}
+                    {% set cr = c.get('reservations', {}) %}
+                    {% set cp = c.get('plans', {}) %}
+                    {% set cs = c.get('spend', {}) %}
+                    <div class="card shadow mb-4">
+                        <div class="card-header py-3 d-flex justify-content-between align-items-center">
+                            <h6 class="m-0 font-weight-bold text-primary">
+                                {{ _("Capacity commitments") }}
+                                <span class="text-muted font-weight-normal" style="font-size:0.78rem">
+                                    {{ _("held or paid for, not necessarily in use") }}
+                                </span>
+                            </h6>
+                            <span class="ops-elapsed">{{ c.get('_elapsed_s', '') }}s</span>
+                        </div>
+                        <div class="card-body">
+                            {% if not c.get('available') %}
+                                <div class="ops-section-error">
+                                    {{ _("Commitment data unavailable") }}: {{ c.get('error') }}
+                                </div>
+                            {% else %}
+
+                                {# --- reservations --- #}
+                                {% if cr.get('available') %}
+                                    <div class="row mb-3">
+                                        <div class="col-md-3">
+                                            <div class="ops-card bg-light">
+                                                <div class="ops-kpi-value">{{ cr.get('active_count', 0) }}</div>
+                                                <div class="ops-kpi-label">{{ _("Reservations active now") }}</div>
+                                                <div class="ops-kpi-note">
+                                                    {{ _("Created per job or desktop, canceled at teardown.") }}
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <div class="col-md-3">
+                                            <div class="ops-card bg-light">
+                                                <div class="ops-kpi-value">{{ cr.get('recent_count', 0) }}</div>
+                                                <div class="ops-kpi-label">
+                                                    {{ _("Created in the last") }} {{ cr.get('recent_hours', 24) }}h
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <div class="col-md-3">
+                                            <div class="ops-card bg-light">
+                                                <div class="ops-kpi-value">{{ cr.get('instances_held', 0) }}</div>
+                                                <div class="ops-kpi-label">{{ _("Instances reserved") }}</div>
+                                            </div>
+                                        </div>
+                                        <div class="col-md-3">
+                                            <div class="ops-card bg-light">
+                                                <div class="ops-kpi-value">{{ cr.get('instances_free', 0) }}</div>
+                                                <div class="ops-kpi-label">{{ _("Reserved and idle") }}</div>
+                                                <div class="ops-kpi-note">
+                                                    {{ _("Billed while idle.") }}
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    {% if cr.get('active') %}
+                                        <table class="table table-sm ops-table mb-3">
+                                            <thead>
+                                                <tr>
+                                                    <th>{{ _("Reservation") }}</th>
+                                                    <th>{{ _("Instance type") }}</th>
+                                                    <th>{{ _("AZ") }}</th>
+                                                    <th class="ops-num">{{ _("Reserved") }}</th>
+                                                    <th class="ops-num">{{ _("In use") }}</th>
+                                                    <th class="ops-num">{{ _("Idle") }}</th>
+                                                    <th>{{ _("Ends") }}</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {% for row in cr.get('active', [])[:20] %}
+                                                    <tr>
+                                                        <td style="font-family:monospace; font-size:0.8rem">{{ row.get('id') }}</td>
+                                                        <td>{{ row.get('instance_type') }}</td>
+                                                        <td>{{ row.get('availability_zone') }}</td>
+                                                        <td class="ops-num">{{ row.get('total') }}</td>
+                                                        <td class="ops-num">{{ row.get('used') }}</td>
+                                                        <td class="ops-num {% if row.get('free') %}text-warning font-weight-bold{% else %}text-muted{% endif %}">{{ row.get('free') }}</td>
+                                                        <td class="text-muted">{{ row.get('end_date') or row.get('end_date_type') or '--' }}</td>
+                                                    </tr>
+                                                {% endfor %}
+                                            </tbody>
+                                        </table>
+                                    {% endif %}
+
+                                    {% if cr.get('recent_by_instance_type') %}
+                                        <div style="font-size:0.8rem" class="mb-3">
+                                            <span class="text-muted">{{ _("Reserved in the last") }} {{ cr.get('recent_hours', 24) }}h:</span>
+                                            {% for itype, count in cr.get('recent_by_instance_type', {}).items() %}
+                                                <span class="badge badge-light border">{{ itype }} &times;{{ count }}</span>
+                                            {% endfor %}
+                                            {% if cr.get('capacity_blocks') %}
+                                                <span class="badge badge-info">{{ cr.get('capacity_blocks') }} {{ _("capacity block(s)") }}</span>
+                                            {% endif %}
+                                        </div>
+                                    {% endif %}
+                                {% else %}
+                                    <div class="ops-section-error mb-3">
+                                        {{ _("Reservations unreadable") }}: {{ cr.get('error') }}
+                                    </div>
+                                {% endif %}
+
+                                {# --- savings plans owned --- #}
+                                <div class="mb-3" style="font-size:0.86rem">
+                                    {% if not cp.get('available') %}
+                                        <div class="ops-section-error">
+                                            {{ _("Savings Plans unreadable") }}: {{ cp.get('error') }}
+                                        </div>
+                                    {% elif cp.get('count') == 0 %}
+                                        <span class="text-muted">
+                                            {{ _("No Savings Plan owned by this account. Plans held by the payer account are not visible here.") }}
+                                        </span>
+                                    {% else %}
+                                        <table class="table table-sm ops-table mb-0">
+                                            <thead>
+                                                <tr>
+                                                    <th>{{ _("Plan") }}</th>
+                                                    <th>{{ _("Type") }}</th>
+                                                    <th>{{ _("Family") }}</th>
+                                                    <th class="ops-num">{{ _("Hourly commitment") }}</th>
+                                                    <th>{{ _("State") }}</th>
+                                                    <th>{{ _("Ends") }}</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {% for row in cp.get('plans', []) %}
+                                                    <tr>
+                                                        <td style="font-size:0.8rem">{{ row.get('id') }}</td>
+                                                        <td>{{ row.get('type') }}</td>
+                                                        <td>{{ row.get('instance_family') or '--' }}</td>
+                                                        <td class="ops-num">{{ row.get('commitment_hourly') or '--' }} {{ row.get('currency') or '' }}</td>
+                                                        <td>{{ row.get('state') }}</td>
+                                                        <td class="text-muted">{{ row.get('end') or '--' }}</td>
+                                                    </tr>
+                                                {% endfor %}
+                                            </tbody>
+                                        </table>
+                                    {% endif %}
+                                </div>
+
+                                {# --- cost explorer coverage --- #}
+                                {% if cs.get('permitted') is false %}
+                                    <div class="ops-section-error">
+                                        {{ _("Commitment coverage is not readable on this cluster.") }}
+                                        {{ cs.get('error') }}
+                                    </div>
+                                {% elif not cs.get('available') %}
+                                    <div class="ops-section-error">
+                                        {{ _("Commitment coverage unavailable") }}: {{ cs.get('error') }}
+                                    </div>
+                                {% else %}
+                                    <div class="row">
+                                        <div class="col-md-3">
+                                            <div class="ops-card bg-light">
+                                                <div class="ops-kpi-value {% if cs.get('coverage_pct') is not none and cs.get('coverage_pct') < 50 %}text-danger{% endif %}">
+                                                    {{ cs.get('coverage_pct') if cs.get('coverage_pct') is not none else '--' }}%
+                                                </div>
+                                                <div class="ops-kpi-label">{{ _("Savings Plan coverage") }}</div>
+                                                <div class="ops-kpi-note">
+                                                    {{ c.get('month') }}
+                                                    {%- if cs.get('period_is_fallback') %}
+                                                        &middot; {{ _("last full month") }}
+                                                    {%- endif %}
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <div class="col-md-3">
+                                            <div class="ops-card bg-light">
+                                                <div class="ops-kpi-value">${{ cs.get('eligible_on_demand') if cs.get('eligible_on_demand') is not none else '--' }}</div>
+                                                <div class="ops-kpi-label">{{ _("Eligible on-demand spend") }}</div>
+                                                <div class="ops-kpi-note">{{ _("Not covered by a commitment.") }}</div>
+                                            </div>
+                                        </div>
+                                        <div class="col-md-3">
+                                            <div class="ops-card bg-light">
+                                                <div class="ops-kpi-value">
+                                                    {{ cs.get('utilization_pct') if cs.get('utilization_pct') is not none else '--' }}{% if cs.get('utilization_pct') is not none %}%{% endif %}
+                                                </div>
+                                                <div class="ops-kpi-label">{{ _("Plan utilization") }}</div>
+                                                {% if cs.get('utilization_note') %}
+                                                    <div class="ops-kpi-note">{{ cs.get('utilization_note') }}</div>
+                                                {% endif %}
+                                            </div>
+                                        </div>
+                                        <div class="col-md-3">
+                                            <div class="ops-card bg-light">
+                                                <div class="ops-kpi-value">
+                                                    {{ cs.get('ri_utilization_pct') if cs.get('ri_utilization_pct') is not none else '--' }}{% if cs.get('ri_utilization_pct') is not none %}%{% endif %}
+                                                </div>
+                                                <div class="ops-kpi-label">{{ _("Reserved Instance utilization") }}</div>
+                                                <div class="ops-kpi-note">
+                                                    {{ cs.get('ri_purchased_hours') if cs.get('ri_purchased_hours') is not none else 0 }} {{ _("purchased hours") }}
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    {% if cs.get('by_family') %}
+                                        <table class="table table-sm ops-table mt-3 mb-0">
+                                            <thead>
+                                                <tr>
+                                                    <th>{{ _("Instance family") }}</th>
+                                                    <th class="ops-num">{{ _("On-demand spend") }}</th>
+                                                    <th style="width:30%">{{ _("Covered") }}</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {% for row in cs.get('by_family', []) %}
+                                                    <tr>
+                                                        <td class="font-weight-bold">{{ row.get('family') }}</td>
+                                                        <td class="ops-num">${{ row.get('on_demand') }}</td>
+                                                        <td>
+                                                            {% if row.get('coverage_pct') is not none %}
+                                                                <div class="ops-bar-track">
+                                                                    <div class="ops-bar-fill"
+                                                                         style="width: {{ row.get('coverage_pct') }}%; background: {% if row.get('coverage_pct') >= 70 %}#28a745{% elif row.get('coverage_pct') > 0 %}#ffc107{% else %}#dc3545{% endif %};"></div>
+                                                                </div>
+                                                                <span class="ops-elapsed">{{ row.get('coverage_pct') }}%</span>
+                                                            {% else %}
+                                                                <span class="ops-nodata">--</span>
+                                                            {% endif %}
+                                                        </td>
+                                                    </tr>
+                                                {% endfor %}
+                                            </tbody>
+                                        </table>
+                                        <div class="ops-kpi-note mt-2">
+                                            {{ _("Cost Explorer figures are cached for 1 hour.") }}
+                                        </div>
+                                    {% endif %}
+                                {% endif %}
+                            {% endif %}
+                        </div>
+                    </div>
+
+                    {# ---------------- Section 4: license pools ---------------- #}
+                    {% set l = snapshot.get('licenses', {}) %}
+                    <div class="card shadow mb-4">
+                        <div class="card-header py-3 d-flex justify-content-between align-items-center">
+                            <h6 class="m-0 font-weight-bold text-primary">{{ _("License pools") }}</h6>
+                            <span class="ops-elapsed">{{ l.get('_elapsed_s', '') }}s</span>
+                        </div>
+                        <div class="card-body">
+                            {% if not l.get('available') %}
+                                <div class="ops-section-error">
+                                    {{ _("License metrics unavailable") }}: {{ l.get('error') }}
+                                </div>
+                            {% elif not l.get('collected') %}
+                                <div class="ops-nodata">
+                                    {{ _("No license metrics collected on this cluster.") }}
+                                </div>
+                            {% else %}
+                                {% if l.get('denied_24h') is not none and l.get('denied_24h') > 0 %}
+                                    <div class="ops-section-error mb-3">
+                                        {{ l.get('denied_24h') }} {{ _("job dispatches were refused for lack of a license in the last 24 hours.") }}
+                                    </div>
+                                {% endif %}
+                                <table class="table table-sm ops-table mb-0">
+                                    <thead>
+                                        <tr>
+                                            <th>{{ _("Resource") }}</th>
+                                            <th class="ops-num">{{ _("Issued") }}</th>
+                                            <th class="ops-num">{{ _("In use") }}</th>
+                                            <th class="ops-num">{{ _("Reserved") }}</th>
+                                            <th class="ops-num">{{ _("Available") }}</th>
+                                            <th style="width:22%">{{ _("Used") }}</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {% for row in l.get('resources', []) %}
+                                            <tr>
+                                                <td class="font-weight-bold">{{ row.get('resource') }}</td>
+                                                {% if row.get('query_failed') %}
+                                                    <td colspan="5" class="text-danger">
+                                                        {{ _("license server could not be queried on the last sweep") }}
+                                                    </td>
+                                                {% else %}
+                                                    <td class="ops-num">{{ row.get('issued') if row.get('issued') is not none else '--' }}</td>
+                                                    <td class="ops-num">{{ row.get('in_use') if row.get('in_use') is not none else '--' }}</td>
+                                                    <td class="ops-num text-muted">{{ row.get('reserved') if row.get('reserved') is not none else '--' }}</td>
+                                                    <td class="ops-num font-weight-bold">{{ row.get('available') if row.get('available') is not none else '--' }}</td>
+                                                    <td>
+                                                        {% if row.get('used_pct') is not none %}
+                                                            <div class="ops-bar-track">
+                                                                <div class="ops-bar-fill"
+                                                                     style="width: {{ row.get('used_pct') }}%; background: {% if row.get('used_pct') >= 90 %}#dc3545{% elif row.get('used_pct') >= 80 %}#ffc107{% else %}#28a745{% endif %};"></div>
+                                                            </div>
+                                                            <span class="ops-elapsed">{{ row.get('used_pct') }}%</span>
+                                                        {% else %}
+                                                            <span class="ops-nodata">--</span>
+                                                        {% endif %}
+                                                    </td>
+                                                {% endif %}
+                                            </tr>
+                                        {% endfor %}
+                                    </tbody>
+                                </table>
+                            {% endif %}
+                        </div>
+                    </div>
+
+                    {# ---------------- Section 5: shared storage ---------------- #}
+                    {% set s = snapshot.get('storage', {}) %}
+                    <div class="card shadow mb-4">
+                        <div class="card-header py-3 d-flex justify-content-between align-items-center">
+                            <h6 class="m-0 font-weight-bold text-primary">{{ _("Shared storage") }}</h6>
+                            <span class="ops-elapsed">{{ s.get('_elapsed_s', '') }}s</span>
+                        </div>
+                        <div class="card-body">
+                            {% if not s.get('available') %}
+                                <div class="ops-section-error">
+                                    {{ _("Storage metrics unavailable") }}: {{ s.get('error') }}
+                                </div>
+                            {% else %}
+                                {% if s.get('filesystems') %}
+                                    <table class="table table-sm ops-table mb-0">
+                                        <thead>
+                                            <tr>
+                                                <th>{{ _("Mount") }}</th>
+                                                <th>{{ _("Filesystem") }}</th>
+                                                <th style="width:20%">{{ _("I/O limit") }}</th>
+                                                <th class="ops-num">{{ _("Read MB / 5m") }}</th>
+                                                <th class="ops-num">{{ _("Write MB / 5m") }}</th>
+                                                <th class="ops-num">{{ _("Permitted MiB/s") }}</th>
+                                                <th class="ops-num">{{ _("Clients") }}</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {% for row in s.get('filesystems', []) %}
+                                                <tr>
+                                                    <td class="font-weight-bold">{{ row.get('mount_path') or row.get('name') }}</td>
+                                                    <td class="text-muted">{{ row.get('name') }} ({{ row.get('provider') }})</td>
+                                                    <td>
+                                                        {% if row.get('percent_io_limit') is not none %}
+                                                            <div class="ops-bar-track">
+                                                                <div class="ops-bar-fill"
+                                                                     style="width: {{ row.get('percent_io_limit') }}%; background: {% if row.get('percent_io_limit') >= 90 %}#dc3545{% elif row.get('percent_io_limit') >= 70 %}#ffc107{% else %}#28a745{% endif %};"></div>
+                                                            </div>
+                                                            <span class="ops-elapsed">{{ row.get('percent_io_limit') | round(1) }}%</span>
+                                                        {% else %}
+                                                            <span class="ops-nodata">{{ _("no datapoint") }}</span>
+                                                        {% endif %}
+                                                    </td>
+                                                    <td class="ops-num">{{ row.get('read_mb_5m') if row.get('read_mb_5m') is not none else '--' }}</td>
+                                                    <td class="ops-num">{{ row.get('write_mb_5m') if row.get('write_mb_5m') is not none else '--' }}</td>
+                                                    <td class="ops-num text-muted">{{ row.get('permitted_mibps') if row.get('permitted_mibps') is not none else '--' }}</td>
+                                                    <td class="ops-num text-muted">{{ row.get('client_connections') if row.get('client_connections') is not none else '--' }}</td>
+                                                </tr>
+                                            {% endfor %}
+                                        </tbody>
+                                    </table>
+                                    <div class="ops-kpi-note mt-2">
+                                        {{ _("No capacity gauge: these filesystems have no provisioned size. I/O limit is the saturation signal.") }}
+                                    </div>
+                                {% else %}
+                                    <div class="ops-nodata">{{ _("No filesystem with a readable metric source is configured.") }}</div>
+                                {% endif %}
+
+                                {% if s.get('unmeasured') %}
+                                    <div class="mt-3" style="font-size:0.8rem">
+                                        <span class="text-muted">{{ _("Configured but not measured here") }}:</span>
+                                        {% for row in s.get('unmeasured', []) %}
+                                            <span class="badge badge-light border">{{ row.get('mount_path') or row.get('name') }} ({{ row.get('provider') }})</span>
+                                        {% endfor %}
+                                    </div>
+                                {% endif %}
+                            {% endif %}
+                        </div>
+                    </div>
+
+                </div>
+            </div>
+            {% include 'common/footer.html' %}
+        </div>
+    </div>
+</body>
+
+</html>

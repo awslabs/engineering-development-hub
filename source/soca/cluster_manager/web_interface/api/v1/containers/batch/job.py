@@ -15,6 +15,88 @@ from utils.aws.batch_client import SocaAWSBatchClient
 
 logger = logging.getLogger("soca_logger")
 
+_VISIBILITY_TAG_PREFIX = "edh:visibility"
+
+
+def _split_job_definition(value: str) -> tuple:
+    """(name, revision) out of a job definition name, name:revision or ARN."""
+    _value = value
+    if "job-definition/" in _value:
+        _value = _value.rpartition("job-definition/")[2]
+    _name, _, _revision = _value.partition(":")
+    return _name, _revision or None
+
+
+def _is_visible(tags: dict, cluster_id: str) -> bool:
+    _tag = f"{_VISIBILITY_TAG_PREFIX}:{cluster_id}"
+    return f"{tags.get(_tag, '')}".lower() == "true"
+
+
+def _resolve_visible_job_definition(
+    batch_client, job_definition: str, cluster_id: str
+) -> SocaResponse:
+    """ARN of an ACTIVE job definition this EDH environment is allowed to submit to."""
+    _name, _revision = _split_job_definition(value=job_definition)
+    _unavailable_helper = (
+        f"Job definition {job_definition} is not available on this EDH environment"
+    )
+
+    _candidates = []
+    _next_token = None
+    while True:
+        _response = batch_client.describe_job_definitions(
+            job_definition_name=_name, status="ACTIVE", next_token=_next_token
+        )
+        if _response.get("success") is False:
+            return SocaError.AWS_API_ERROR(
+                service_name="batch",
+                helper=f"Unable to describe job definition {job_definition}: {_response.get('message')}",
+            )
+
+        _result = _response.get("message", {})
+        _candidates.extend(_result.get("jobDefinitions", []))
+        _next_token = _result.get("nextToken")
+        if not _next_token:
+            break
+
+    _matches = [
+        _entry
+        for _entry in _candidates
+        if _entry.get("jobDefinitionName") == _name
+        and _entry.get("status") == "ACTIVE"
+        and (_revision is None or f"{_entry.get('revision')}" == _revision)
+    ]
+    if not _matches:
+        return SocaError.GENERIC_ERROR(helper=_unavailable_helper)
+
+    _match = max(_matches, key=lambda _entry: _entry.get("revision") or 0)
+    if not _is_visible(tags=_match.get("tags", {}), cluster_id=cluster_id):
+        return SocaError.GENERIC_ERROR(helper=_unavailable_helper)
+
+    return SocaResponse(success=True, message=_match.get("jobDefinitionArn"))
+
+
+def _resolve_visible_job_queue(
+    batch_client, job_queue: str, cluster_id: str
+) -> SocaResponse:
+    """ARN of a VALID, ENABLED job queue this EDH environment is allowed to submit to."""
+    _response = batch_client.describe_job_queues(job_queues=[job_queue])
+    if _response.get("success") is False:
+        return SocaError.AWS_API_ERROR(
+            service_name="batch",
+            helper=f"Unable to describe job queue {job_queue}: {_response.get('message')}",
+        )
+
+    for _queue in _response.get("message", {}).get("jobQueues", []):
+        if _queue.get("status") != "VALID" or _queue.get("state") != "ENABLED":
+            continue
+        if _is_visible(tags=_queue.get("tags", {}), cluster_id=cluster_id):
+            return SocaResponse(success=True, message=_queue.get("jobQueueArn"))
+
+    return SocaError.GENERIC_ERROR(
+        helper=f"Job queue {job_queue} is not available on this EDH environment"
+    )
+
 
 class BatchJob(Resource):
     @private_api
@@ -38,7 +120,7 @@ class BatchJob(Resource):
               minLength: 1
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: "john.doe"
           - name: X-EDH-TOKEN
             in: header
@@ -47,7 +129,7 @@ class BatchJob(Resource):
               type: string
               minLength: 1
               maxLength: 256
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "abc123token456"
           - name: job_id
             in: query
@@ -216,7 +298,7 @@ class BatchJob(Resource):
               minLength: 1
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: "john.doe"
           - name: X-EDH-TOKEN
             in: header
@@ -225,7 +307,7 @@ class BatchJob(Resource):
               type: string
               minLength: 1
               maxLength: 256
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "abc123token456"
         requestBody:
           required: true
@@ -554,11 +636,27 @@ class BatchJob(Resource):
 
         _batch_client = SocaAWSBatchClient()
 
+        _job_definition_response = _resolve_visible_job_definition(
+            batch_client=_batch_client,
+            job_definition=_job_definition,
+            cluster_id=_soca_cluster_id,
+        )
+        if _job_definition_response.get("success") is False:
+            return _job_definition_response.as_flask()
+
+        _job_queue_response = _resolve_visible_job_queue(
+            batch_client=_batch_client,
+            job_queue=_job_queue,
+            cluster_id=_soca_cluster_id,
+        )
+        if _job_queue_response.get("success") is False:
+            return _job_queue_response.as_flask()
+
         # Build submit_job parameters
         _submit_params = {
             "job_name": _job_name,
-            "job_queue": _job_queue,
-            "job_definition": _job_definition,
+            "job_queue": _job_queue_response.get("message"),
+            "job_definition": _job_definition_response.get("message"),
             "timeout": _timeout,
             "depends_on": _depends_on,
             "container_overrides": _container_overrides if _container_overrides else None,
@@ -612,7 +710,7 @@ class BatchJob(Resource):
               minLength: 1
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: "john.doe"
           - name: X-EDH-TOKEN
             in: header
@@ -621,7 +719,7 @@ class BatchJob(Resource):
               type: string
               minLength: 1
               maxLength: 256
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "abc123token456"
         requestBody:
           required: true

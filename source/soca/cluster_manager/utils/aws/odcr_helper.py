@@ -25,6 +25,66 @@ from utils.datamodels.hpc.shared.job_resources import (
 client_ec2 = utils_boto3.get_boto(service_name="ec2").message
 logger = logging.getLogger("soca_logger")
 
+# CreateCapacityReservation's InstancePlatform is a closed enum, and it is NOT
+# the same vocabulary as an AMI's PlatformDetails. PlatformDetails carries the
+# BILLING flavour, so a BYOL image reports "Windows BYOL" or
+# "Red Hat BYOL Linux", neither of which the API accepts. Passing one through
+# fails every subnet probe with InvalidParameterValue, which the callers then
+# report as a capacity shortage. Map the billing names onto the enum instead.
+# Anything absent from this map is passed through unchanged, because the two
+# vocabularies agree for every non-BYOL platform.
+ODCR_INSTANCE_PLATFORM_FROM_PLATFORM_DETAILS = {
+    "Windows BYOL": "Windows",
+    "Red Hat BYOL Linux": "Red Hat Enterprise Linux",
+}
+
+# The API accepts only these two. "host" is a valid EC2 launch tenancy but not
+# a reservation tenancy, and a Dedicated Host already IS reserved capacity, so
+# probing for an ODCR against one can only ever fail.
+ODCR_SUPPORTED_TENANCIES = ("default", "dedicated")
+
+
+def _odcr_instance_platform(platform_details):
+    """The InstancePlatform the ODCR API accepts for an AMI's PlatformDetails.
+
+    Both the creation and the validation path go through this. They used to
+    normalize differently, so a Windows BYOL AMI was accepted when creating a
+    reservation and refused when validating one the user supplied.
+    """
+    _mapped = ODCR_INSTANCE_PLATFORM_FROM_PLATFORM_DETAILS.get(platform_details)
+    if not _mapped:
+        return platform_details
+    logger.info(
+        f"Mapping AMI PlatformDetails {platform_details!r} to ODCR "
+        f"InstancePlatform {_mapped!r}"
+    )
+    return _mapped
+
+
+def normalize_tenancy(tenancy) -> str:
+    """Reduce a launch tenancy to the spelling EC2 accepts.
+
+    Strip before defaulting, not after: a whitespace-only value is unset, and
+    "default" is what EC2 launches with when nothing is specified. The other
+    order turns "   " into an unrecognized tenancy.
+
+    The value reaches callers from a form field and a database column, so
+    "Default" and "DEDICATED" both arrive in practice and the API rejects
+    either spelling.
+    """
+    return (tenancy or "").strip().lower() or "default"
+
+
+def tenancy_supports_capacity_reservation(tenancy) -> bool:
+    """Whether CreateCapacityReservation accepts this tenancy at all.
+
+    A caller that probes capacity before launching must ask this first. The
+    refusal below is a single SocaError like every other failure, so a caller
+    looping over subnets cannot tell a tenancy the API will never accept from
+    a subnet that happens to be full, and reports the first as the second.
+    """
+    return normalize_tenancy(tenancy=tenancy) in ODCR_SUPPORTED_TENANCIES
+
 
 def get_cluster_custom_tags() -> list:
     """Cluster custom tags from /configuration/CustomTags/ as [{Key,Value}] (Enabled only; [] on failure)."""
@@ -65,10 +125,23 @@ def get_reservation_info_soca_capacity_reservation(
     _get_capacity_reservation = describe_capacity_reservations(
         capacity_reservation_ids=[capacity_reservation_id]
     )
-    if _get_capacity_reservation.get("success"):
-        _reservation_info = _get_capacity_reservation.get("message")[
-            "CapacityReservations"
-        ][0]
+    if not _get_capacity_reservation.get("success"):
+        logger.error(
+            f"Unable to get {capacity_reservation_id=} because of {_get_capacity_reservation}"
+        )
+        _soca_response = SocaCapacityReservation(
+            reservation_exist=False,
+            reservation_id=capacity_reservation_id,
+            lookup_failed=True,
+        )
+        logger.info(f"Capacity Reservation Info: {_soca_response}")
+        return _soca_response
+
+    _rows = (_get_capacity_reservation.get("message") or {}).get(
+        "CapacityReservations"
+    ) or []
+    if _rows:
+        _reservation_info = _rows[0]
         _soca_response = SocaCapacityReservation(
             reservation_exist=True,
             reservation_id=capacity_reservation_id,
@@ -84,9 +157,7 @@ def get_reservation_info_soca_capacity_reservation(
             ),  # note: empty if odcr, otherwise capacity-block
         )
     else:
-        logger.error(
-            f"Unable to get {capacity_reservation_id=} because of {_get_capacity_reservation}"
-        )
+        logger.warning(f"No capacity reservation {capacity_reservation_id}")
         _soca_response = SocaCapacityReservation(
             reservation_exist=False,
             reservation_id=capacity_reservation_id,
@@ -131,10 +202,12 @@ def validate_existing_capacity_reservation(
         )
     else:
         logger.info(f"Detected AMI: {_check_ami_platform.get('message')}")
-        instance_platform = (
-            _check_ami_platform.get("message")
-            .get("Images", [])[0]
-            .get("PlatformDetails", "Linux/UNIX")
+        instance_platform = _odcr_instance_platform(
+            platform_details=(
+                _check_ami_platform.get("message")
+                .get("Images", [])[0]
+                .get("PlatformDetails", "Linux/UNIX")
+            )
         )
         logger.info(f"Detected Platform: {instance_platform}")
 
@@ -269,6 +342,27 @@ def create_capacity_reservation(
                 helper="Either instance_platform or instance_ami must be specified"
             )
 
+    instance_platform = _odcr_instance_platform(platform_details=instance_platform)
+
+    # Fail fast and say why, rather than letting the API refuse "host" once per
+    # subnet and have the caller read three refusals as a capacity shortage.
+    #
+    # Normalized once here and used for the API calls below, so this guard and
+    # tenancy_supports_capacity_reservation cannot disagree. An exact-match
+    # check here would reject "Default" that the helper had just accepted, and
+    # report it as a software stack configuration problem.
+    _tenancy = normalize_tenancy(tenancy=tenancy)
+    if not tenancy_supports_capacity_reservation(tenancy=_tenancy):
+        return SocaError.GENERIC_ERROR(
+            helper=(
+                f"Capacity reservations do not support tenancy {tenancy!r}; "
+                f"CreateCapacityReservation accepts only {', '.join(ODCR_SUPPORTED_TENANCIES)}. "
+                "This is a software stack configuration problem, not a capacity shortage. "
+                "A Dedicated Host is already reserved capacity, so use 'dedicated' for a "
+                "Dedicated Instance, or launch on the host without the capacity probe."
+            )
+        )
+
     _soca_cluster_id = (
         SocaConfig(key="/configuration/ClusterId").get_value().get("message")
     )
@@ -340,7 +434,7 @@ def create_capacity_reservation(
                 InstancePlatform=instance_platform,
                 AvailabilityZone=_subnet_az,
                 InstanceCount=desired_capacity,
-                Tenancy=tenancy,
+                Tenancy=_tenancy,
                 InstanceMatchCriteria=instance_match_criteria,
                 EndDateType=end_date_type,
                 EndDate=end_date,  # Errors on None
@@ -355,7 +449,7 @@ def create_capacity_reservation(
                 InstancePlatform=instance_platform,
                 AvailabilityZone=_subnet_az,
                 InstanceCount=desired_capacity,
-                Tenancy=tenancy,
+                Tenancy=_tenancy,
                 InstanceMatchCriteria=instance_match_criteria,
                 EndDateType=end_date_type,
                 EndDate=end_date,  # Errors on None
@@ -429,7 +523,7 @@ def create_capacity_reservation(
                 # guards an operator fat-finger (e.g. a huge value) from turning the
                 # settle/poll into a dispatcher-blocking sleep.
                 _cfg = SocaConfig(
-                    key=f"/configuration/FeatureFlags/CapacityReservation/{_suffix}"
+                    key=f"/system/orchestration/capacity_reservation/{_suffix}"
                 ).get_value(default=_fallback, allow_unknown_key=True, return_as=int)
                 _val = _cfg.get("message") if _cfg.get("success") is True else _fallback
                 if (
@@ -440,12 +534,23 @@ def create_capacity_reservation(
                     _val = _fallback
                 return _val
 
-            _timeout_seconds = _cr_activation_setting("ActivationTimeoutSeconds", 120, 1, 900)
+            _timeout_seconds = _cr_activation_setting(
+                _suffix="activation_timeout_seconds",
+                _fallback=120,
+                _minimum=1,
+                _maximum=900,
+            )
             _poll_interval_seconds = _cr_activation_setting(
-                "ActivationPollIntervalSeconds", 2, 1, 60
+                _suffix="activation_poll_interval_seconds",
+                _fallback=2,
+                _minimum=1,
+                _maximum=60,
             )
             _required_stable_checks = _cr_activation_setting(
-                "ActivationStableChecks", 1, 1, 20
+                _suffix="activation_stable_checks",
+                _fallback=1,
+                _minimum=1,
+                _maximum=20,
             )
             # Settle default is partition-aware ("auto"): the primary partition converges
             # fast so a small cushion suffices; non-primary partitions (GovCloud/China/etc.)
@@ -457,7 +562,10 @@ def create_capacity_reservation(
             )
             _settle_default = 20 if _settle_partition != "aws" else 10
             _settle_seconds = _cr_activation_setting(
-                "ActivationSettleSeconds", _settle_default, 0, 300
+                _suffix="activation_settle_seconds",
+                _fallback=_settle_default,
+                _minimum=0,
+                _maximum=300,
             )
 
             logger.info(
@@ -512,7 +620,7 @@ def create_capacity_reservation(
 
             # Settle buffer: control-plane is confirmed active and stable; give the
             # downstream Fleet/CFN view a bounded window to converge before we hand
-            # off the reservation id. No-op when ActivationSettleSeconds is 0.
+            # off the reservation id. No-op when activation_settle_seconds is 0.
             if _settle_seconds > 0:
                 logger.info(
                     f"ODCR {_reservation_id} confirmed active and stable; applying "
@@ -537,6 +645,25 @@ def create_capacity_reservation(
                     instance_platform=instance_platform,
                 ),
             )
+
+    except ClientError as e:
+        _code = e.response.get("Error", {}).get("Code", "")
+        if _code == "InsufficientInstanceCapacity":
+            # The only case the callers' try-the-next-subnet loop is meant for.
+            return SocaError.GENERIC_ERROR(
+                helper=f"Insufficient {instance_type} capacity in {_subnet_az}: {e}"
+            )
+        # Anything else is our request being wrong, not AWS being full, and it
+        # is answered with 400 so the caller's try-the-next-subnet loop can
+        # stop instead of walking every subnet and reporting a configuration
+        # error as "no capacity in any subnet, try again later".
+        return SocaError.GENERIC_ERROR(
+            helper=(
+                f"Capacity reservation request rejected ({_code}), this is not a "
+                f"capacity shortage and retrying will not help: {e}"
+            ),
+            status_code=400,
+        )
 
     except Exception as e:
         return SocaError.GENERIC_ERROR(

@@ -29,9 +29,11 @@ import urllib.request
 import urllib.error
 from typing import Optional
 
+from utils.cast import SocaCastEngine
 from utils.config import SocaConfig
 from utils.error import SocaError
 from utils.response import SocaResponse
+from utils.validators import Validators
 
 logger = logging.getLogger("soca_logger")
 
@@ -162,12 +164,7 @@ class SocaAiAssistantMcpTools:
     def has_tools(self) -> bool:
         return len(self._tool_to_server) > 0
 
-    def list_servers(self) -> SocaResponse:
-        """List configured MCP servers (metadata only, does not connect).
-
-        Returns:
-            SocaResponse with message as list of server info dicts.
-        """
+    def _read_servers(self) -> SocaResponse:
         config_resp = SocaConfig(
             key="/configuration/AIAssistant/allowed_mcp_servers"
         ).get_value()
@@ -177,30 +174,44 @@ class SocaAiAssistantMcpTools:
                 helper=f"Unable to fetch allowed MCP servers due to {config_resp}"
             )
 
-        try:
-            servers_config = (
-                json.loads(config_resp.message)
-                if isinstance(config_resp.message, str)
-                else config_resp.message
-            )
-        except (json.JSONDecodeError, TypeError):
+        servers_config = SocaCastEngine(data=config_resp.message).as_json()
+        if servers_config.get("success") is False:
             return SocaError.GENERIC_ERROR(
-                helper=f"{config_resp} does not seem to be a valid JSON object"
+                helper="/configuration/AIAssistant/allowed_mcp_servers is not valid JSON"
             )
-        except Exception as err:
+
+        if not Validators.is_list(value=servers_config.get("message")):
             return SocaError.GENERIC_ERROR(
-                helper=f"Unable to parse {config_resp} because of {err}"
+                helper="/configuration/AIAssistant/allowed_mcp_servers must be a JSON array of server objects"
             )
 
         servers = []
-        for srv in servers_config:
-            if srv.get("name") and srv.get("endpoint"):
+        for srv in servers_config.get("message"):
+            if Validators.is_dict(value=srv) and srv.get("name") and srv.get("endpoint"):
                 servers.append({
                     "name": srv["name"],
                     "endpoint": srv["endpoint"],
                     "headers": srv.get("headers"),
                 })
         return SocaResponse(success=True, message=servers)
+
+    def list_servers(self) -> SocaResponse:
+        """List configured MCP servers by name and endpoint (does not connect).
+
+        Returns:
+            SocaResponse with message as list of {"name", "endpoint"} dicts.
+        """
+        servers_resp = self._read_servers()
+        if servers_resp.get("success") is False:
+            return servers_resp
+
+        return SocaResponse(
+            success=True,
+            message=[
+                {"name": srv["name"], "endpoint": srv["endpoint"]}
+                for srv in servers_resp.get("message")
+            ],
+        )
 
     def connect_servers(self, server_names: Optional[list[str]] = None) -> SocaResponse:
         """Connect to MCP servers, perform handshake, and discover tools.
@@ -211,7 +222,7 @@ class SocaAiAssistantMcpTools:
         Returns:
             SocaResponse with success=True and message as count of tools discovered.
         """
-        list_resp = self.list_servers()
+        list_resp = self._read_servers()
         if list_resp.get("success") is False:
             return list_resp
 

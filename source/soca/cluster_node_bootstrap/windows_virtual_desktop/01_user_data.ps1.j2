@@ -26,8 +26,8 @@ $env:EDHBootstrapAssetsFolder = "C:\ProgramData\EDH\${instanceId}"
 $env:EDHBootstrapPostRebootTaskName = "EDHBootStrapPostReboot_${instanceId}"
 
 # Set env variable Machine level
-[System.Environment]::SetEnvironmentVariable('EDHBootstrapAssetsFolder', $EDHBootstrapAssetsFolder, [System.EnvironmentVariableTarget]::Machine)
-[System.Environment]::SetEnvironmentVariable('EDHBootstrapPostRebootTaskName', $EDHBootstrapPostRebootTaskName, [System.EnvironmentVariableTarget]::Machine)
+[System.Environment]::SetEnvironmentVariable('EDHBootstrapAssetsFolder', $env:EDHBootstrapAssetsFolder, [System.EnvironmentVariableTarget]::Machine)
+[System.Environment]::SetEnvironmentVariable('EDHBootstrapPostRebootTaskName', $env:EDHBootstrapPostRebootTaskName, [System.EnvironmentVariableTarget]::Machine)
 
 # Set the EDH_DCV_SESSION_ID (same name on Linux). This is used by the scheduled task to retrieve the DCV Session ID
 [System.Environment]::SetEnvironmentVariable('EDH_DCV_SESSION_ID', "{{ context.get("/dcv/SessionId") }}", [System.EnvironmentVariableTarget]::Machine)
@@ -40,11 +40,20 @@ $env:EDHBootstrapPostRebootTaskName = "EDHBootStrapPostReboot_${instanceId}"
 # (create-session --owner '' fails -> no session -> "not authorized to join").
 [System.Environment]::SetEnvironmentVariable('EDH_DCV_SESSION_OWNER', "{{ context.get("/dcv/SessionOwner") }}", [System.EnvironmentVariableTarget]::Machine)
 
+# Delivered only through this per-instance UserData; cleared after bootstrap.
+$env:EDH_DCV_LOCAL_ADMIN_PASSWORD = {{ context.get("/dcv/LocalAdminPassword", "") | ps_quote }}
+[System.Environment]::SetEnvironmentVariable('EDH_DCV_LOCAL_ADMIN_PASSWORD', $env:EDH_DCV_LOCAL_ADMIN_PASSWORD, [System.EnvironmentVariableTarget]::Machine)
+
 $EDHBootstrapAssetsFolder = $env:EDHBootstrapAssetsFolder
 
 # Check if bootstrap has not already been completed for this instance and exit if lock file is found
 if (Test-Path -Path "${EDHBootstrapAssetsFolder}\userdata_completed_${instanceId}.txt") {
     Log-Info -Message "${EDHBootstrapAssetsFolder}\userdata_completed_${instanceId}.txt exist, skipping user-data"
+    exit 0
+}
+
+if (Test-Path -Path "${EDHBootstrapAssetsFolder}\post_reboot_pending.flag") {
+    Log-Info -Message "Post-reboot task owns the bootstrap, skipping user-data"
     exit 0
 }
 
@@ -100,7 +109,7 @@ Log-Info -Message "Executing 02_setup.ps"  | Out-File -FilePath "${EDHBootstrapA
 Set-ExecutionPolicy RemoteSigned -Scope Process
 
 # Note: must be a .ps1 extension. not .ps
-& "${EDHBootstrapAssetsFolder}\02_setup.ps1" *> "${EDHBootstrapAssetsFolder}\02_setup.ps1.log"
+& "${EDHBootstrapAssetsFolder}\02_setup.ps1" *>> "${EDHBootstrapAssetsFolder}\02_setup.ps1.log"
 
 </powershell>
 <persist>true</persist>

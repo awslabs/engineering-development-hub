@@ -21,15 +21,22 @@ send a packet at the interface, so route reconciliation lives here.
 """
 
 from __future__ import annotations
+import base64
 import hashlib
+import hmac
+import ipaddress
 import logging
 import os
 import re
 import subprocess
 import tempfile
+from collections import Counter
 from typing import List, Optional
 
-from .models import Health, Lifecycle, Peer
+from utils.response import SocaResponse
+
+from .models import MESH_PLAN_SUPERNETS, Health, Lifecycle, MeshMeta, Peer
+from .peer_validation import validate_peer_plan
 
 logger = logging.getLogger("soca_logger")
 
@@ -56,11 +63,81 @@ DEFAULT_MTU = 1280
 # block without adding it here fails rather than shipping.
 PEER_BLOCK_REQUIRED_FIELDS = ("pubkey", "endpoint", "ula_prefix", "cgn_prefix")
 
+# Pre-shared key derivation.
+#
+# WireGuard's PresharedKey mixes a symmetric secret into the handshake on top of
+# the Curve25519 exchange, so a recorded session cannot be opened by breaking
+# Curve25519 alone. That is the whole post-quantum story available on WireGuard
+# 1.0: the protocol's key exchange is fixed at Curve25519, and the field is where
+# both draft-liu-iotops-pqc-wireguard and Rosenpass install their output, so a
+# mesh using it now moves to either of those without a configuration change.
+#
+# The secret is stored as arbitrary key MATERIAL and the PSK is derived from it
+# rather than stored directly, because WireGuard requires the PresharedKey to be
+# base64 of exactly 32 bytes and no Secrets Manager generator produces that.
+# Deriving means the stored value can be anything with enough entropy, including
+# a CDK-generated password and a string an operator pastes in at join time.
+#
+# The fingerprint is derived from the same material under a DIFFERENT label, so
+# it can be published on a peer row to say "this cluster holds this PSK" without
+# revealing the PSK. HMAC rather than a bare hash: it is a PRF keyed by the
+# material, so the two outputs are independent and the fingerprint leaks nothing
+# about the key.
+_PSK_LABEL = b"edh-overlay-wireguard-psk-v1"
+_PSK_FINGERPRINT_LABEL = b"edh-overlay-wireguard-psk-fingerprint-v1"
+
 # Change-detection marker. This holds a HASH of the last applied configuration
 # rather than the configuration itself, because the rendered configuration
 # contains this cluster's WireGuard private key and nothing here ever needs to
 # read the old text back, only to know whether it differs.
 _LAST_APPLIED_PATH = "/var/lib/edh-overlay-daemon/last_applied.sha256"
+
+
+# ------------------------------------------------------------------------------
+# Pre-shared key
+# ------------------------------------------------------------------------------
+
+
+def _derive_psk(material: Optional[str]) -> Optional[str]:
+    """
+    The WireGuard PresharedKey for this mesh, or None when no material is set.
+
+    Returns base64 of 32 bytes, which is the only form `wg` accepts. Blank or
+    whitespace-only material is None rather than a PSK derived from an empty
+    string: an unset secret must leave the tunnel exactly as it is today, not
+    key it with a value every cluster could compute.
+    """
+    if material is None or not material.strip():
+        return None
+    _digest = hmac.new(material.strip().encode(), _PSK_LABEL, hashlib.sha256).digest()
+    return base64.b64encode(_digest).decode()
+
+
+def _psk_fingerprint(material: Optional[str]) -> str:
+    """
+    A publishable identifier for the PSK, or "" when no material is set.
+
+    Written to this cluster's own peer row so peers can tell whether they hold
+    the same PSK. Safe to store in the mesh table and to log: it is an HMAC of a
+    separate label under the same material, so it neither is nor reveals the PSK.
+    """
+    if material is None or not material.strip():
+        return ""
+    return hmac.new(
+        material.strip().encode(), _PSK_FINGERPRINT_LABEL, hashlib.sha256
+    ).hexdigest()
+
+
+def derive_psk(material: Optional[str]) -> SocaResponse:
+    """SocaResponse wrapping `_derive_psk`."""
+    return SocaResponse(success=True, message=_derive_psk(material=material))
+
+
+def psk_fingerprint(material: Optional[str]) -> SocaResponse:
+    """SocaResponse wrapping `_psk_fingerprint`."""
+    return SocaResponse(
+        success=True, message=_psk_fingerprint(material=material)
+    )
 
 
 # ------------------------------------------------------------------------------
@@ -73,12 +150,18 @@ def render(
     self_peer: Peer,
     self_privkey: str,
     peers: List[Peer],
+    meta: Optional[MeshMeta] = None,
     health_by_cluster: Optional[dict] = None,
     listen_port: int = DEFAULT_LISTEN_PORT,
     mtu: int = DEFAULT_MTU,
-) -> str:
+    psk_material: Optional[str] = None,
+) -> SocaResponse:
     """
     Render this cluster's WireGuard configuration from the mesh peer set.
+
+    Returns SocaResponse(success=True, message=<config text>); read .message for
+    the rendered configuration. Raises ValueError when this cluster's own row has
+    no usable address plan, since then there is no configuration to render at all.
 
     Only peers whose lifecycle is ACTIVE are included, so a pending, revoked or
     decommissioned cluster is absent from the tunnel entirely.
@@ -88,8 +171,17 @@ def render(
     handshake state survives a transient problem instead of the mesh having to
     rediscover it. health_by_cluster is empty until the health subsystem exists,
     which leaves every ACTIVE peer configured.
+
+    psk_material keys the tunnel's PresharedKey. A peer gets one only when its
+    row publishes the fingerprint of the same material, so a mesh rolls the PSK
+    out one cluster at a time without a flag day: both ends of any pair reach the
+    same answer from the same comparison, and a pair that disagrees runs without
+    a PSK rather than failing to handshake. None leaves every peer unkeyed, which
+    is the behavior of a mesh that has no PSK configured.
     """
     health_by_cluster = health_by_cluster or {}
+    _psk = _derive_psk(material=psk_material)
+    _own_fingerprint = _psk_fingerprint(material=psk_material)
     # Guarded before the [Interface] block, not just inside the peer loop. The
     # interface lines dereference this cluster's own controller addresses, and
     # the validator defaults a missing prefix to the empty string, so an own row
@@ -122,6 +214,15 @@ def render(
         "",
     ]
 
+    # First pass: keep only peers whose row is trustworthy. validate_peer_plan
+    # re-derives the address plan from the mesh metadata and the row's site_seq
+    # rather than reading it from the row, so a row claiming ::/0, 0.0.0.0/0,
+    # another cluster's slot, or carrying CR/LF in a string field is dropped
+    # before it can reach AllowedIPs or a route. The required-fields check stays
+    # ahead of it so an empty endpoint is reported as missing, not as a plan
+    # error. (It subsumes the old Peer.address_plan_error parse check, which only
+    # asked whether the prefixes parsed, not whether they were this peer's slot.)
+    candidates: List[Peer] = []
     for peer in peers:
         if peer.cluster_id == self_peer.cluster_id:
             continue
@@ -129,15 +230,6 @@ def render(
             continue
         if health_by_cluster.get(peer.cluster_id) == Health.UNAVAILABLE:
             continue
-        # Every field the peer block emits must be non-empty, checked from one
-        # list rather than as separate conditions. The guards used to name pubkey
-        # and the address plan and not endpoint, and the validator defaults a
-        # missing endpoint to the empty string, so an ACTIVE row without one
-        # emitted "Endpoint = " with nothing after it. wg syncconf rejects that
-        # file, which fails the whole apply rather than one peer, which is the
-        # failure every guard here exists to prevent. Deriving the list from
-        # PEER_BLOCK_REQUIRED_FIELDS means a field added to the block has to be
-        # added here too, and a test asserts the two agree.
         missing = [f for f in PEER_BLOCK_REQUIRED_FIELDS if not getattr(peer, f, None)]
         if missing:
             logger.warning(
@@ -146,20 +238,59 @@ def render(
                 ", ".join(missing),
             )
             continue
-        # Emptiness is not the property that matters for the prefixes. A
-        # non-empty but malformed value passes the check above and reaches
-        # AllowedIPs, and wg syncconf then rejects the file, so one hand-edited
-        # row costs the whole apply. Peer.address_plan_error is the same predicate
-        # the hosts block asks, so the two cannot disagree about which rows are
-        # usable.
-        plan_error = peer.address_plan_error
-        if plan_error is not None:
+        _check = validate_peer_plan(peer=peer, meta=meta)
+        if _check.success is not True:
             logger.warning(
-                "skipping peer %s in the tunnel: %s", peer.cluster_id, plan_error
+                "skipping peer %s in the tunnel: %s", peer.cluster_id, _check.message
+            )
+            continue
+        candidates.append(peer)
+
+    # Second pass: site_seq is the slot index, so two ACTIVE rows sharing one
+    # resolve to the SAME slot (each passes plan validation on its own). Rather
+    # than let WireGuard hand the overlapping prefix to whichever row sorted last
+    # -- the routing-theft vector in the finding -- drop every row in a colliding
+    # slot and log it, instead of silently rendering one of them.
+    seq_counts = Counter(p.site_seq for p in candidates)
+    # A candidate that claims this cluster's own site_seq derives this cluster's
+    # own slot and, since self is excluded from candidates, would otherwise look
+    # like a unique slot. Seed the count with the self slot so such a row collides
+    # and is dropped rather than hijacking this cluster's own overlay prefix.
+    seq_counts[self_peer.site_seq] += 1
+    for peer in candidates:
+        if seq_counts[peer.site_seq] > 1:
+            logger.warning(
+                "skipping peer %s in the tunnel: site_seq %s collides with "
+                "another active row, so the slot is ambiguous",
+                peer.cluster_id,
+                peer.site_seq,
             )
             continue
 
-        lines.extend(_render_peer_block(peer, peer.pubkey))
+        # Compared rather than assumed. A peer that has not been given the PSK
+        # yet publishes "" (or an older generation's fingerprint), and keying
+        # one side of a pair makes the handshake fail outright instead of
+        # falling back, so an unmatched peer is rendered without a PSK.
+        _peer_psk = None
+        if _psk is not None:
+            _peer_fingerprint = getattr(peer, "psk_fingerprint", "") or ""
+            # Encoded first: compare_digest on two str refuses a non-ASCII
+            # operand, and this one arrives from a peer's own row.
+            if hmac.compare_digest(
+                _peer_fingerprint.encode("utf-8", "surrogatepass"),
+                _own_fingerprint.encode("utf-8", "surrogatepass"),
+            ):
+                _peer_psk = _psk
+            else:
+                logger.info(
+                    "peer %s is configured without a pre-shared key: its row "
+                    "publishes a different PSK fingerprint to this cluster's",
+                    peer.cluster_id,
+                )
+
+        lines.extend(
+            _render_peer_block(peer=peer, pubkey=peer.pubkey, psk=_peer_psk)
+        )
 
         # pubkey_next is deliberately NOT rendered as a second peer block.
         # WireGuard requires AllowedIPs to be unique across the peers on an
@@ -172,19 +303,43 @@ def render(
         # Publishing and retiring `pubkey_next` belongs to the key-rotation
         # subsystem, which arrives with its own change.
 
-    return "\n".join(lines) + "\n"
+    return SocaResponse(success=True, message="\n".join(lines) + "\n")
 
 
-def _render_peer_block(peer: Peer, pubkey: str, label_suffix: str = "") -> List[str]:
-    return [
+def _render_peer_block(
+    peer: Peer,
+    pubkey: str,
+    label_suffix: str = "",
+    psk: Optional[str] = None,
+) -> List[str]:
+    # Render the NORMALIZED networks, not the raw row strings: callers pass only
+    # rows that already matched their derived slot (validate_peer_plan), so this
+    # emits the canonical slot and never a raw attacker-controlled string.
+    allowed_ula = ipaddress.IPv6Network(peer.ula_prefix, strict=False)
+    allowed_cgn = ipaddress.IPv4Network(peer.cgn_prefix, strict=False)
+    lines = [
         f"[Peer]{label_suffix}",
         f"# {peer.cluster_id} ({peer.region})",
         f"PublicKey = {pubkey}",
-        f"AllowedIPs = {peer.ula_prefix}, {peer.cgn_prefix}",
-        f"Endpoint = {peer.endpoint}",
-        f"PersistentKeepalive = {KEEPALIVE_SECONDS}",
-        "",
     ]
+    # Emitted only when there is one: `wg` rejects an empty PresharedKey value
+    # and takes the whole file down with it.
+    #
+    # Placed after PublicKey rather than at the end of the block so it is read
+    # as part of the peer's key material, and deliberately not covered by
+    # PEER_BLOCK_REQUIRED_FIELDS: that list is the fields whose absence makes a
+    # row unrenderable, and a peer with no PSK renders correctly.
+    if psk is not None:
+        lines.append(f"PresharedKey = {psk}")
+    lines.extend(
+        [
+            f"AllowedIPs = {allowed_ula}, {allowed_cgn}",
+            f"Endpoint = {peer.endpoint}",
+            f"PersistentKeepalive = {KEEPALIVE_SECONDS}",
+            "",
+        ]
+    )
+    return lines
 
 
 # ------------------------------------------------------------------------------
@@ -489,6 +644,14 @@ def _hash(value: str) -> str:
 # ------------------------------------------------------------------------------
 
 
+def _in_mesh_plan(cidr: str) -> bool:
+    try:
+        _network = ipaddress.ip_network(cidr, strict=False)
+    except ValueError:
+        return False
+    return _network.subnet_of(MESH_PLAN_SUPERNETS[_network.version])
+
+
 def _reconcile_peer_routes(rendered: str) -> None:
     """
     Bring the ip routes on the mesh interface into line with the peer set.
@@ -519,6 +682,9 @@ def _reconcile_peer_routes(rendered: str) -> None:
         _, _, value = stripped.partition("=")
         for cidr in (candidate.strip() for candidate in value.split(",")):
             if not cidr:
+                continue
+            if not _in_mesh_plan(cidr=cidr):
+                logger.warning("refusing route %s: outside the mesh address ranges", cidr)
                 continue
             (desired_v6 if ":" in cidr else desired_v4).add(cidr)
 

@@ -2,13 +2,40 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Begin: EFA Installer
+{# A base_os group under /system/efa overrides version, url and sha256 together.
+   Resolved as ONE prefix: picking each field independently would pair one
+   group's url with another's digest, and the download would then fail its
+   checksum, which reads as a corrupt tarball rather than a misconfigured pin. #}
+{% set _efa_base_os = context.get("/job/BaseOS") %}
+{% set _efa_os_key = "/system/efa/" ~ _efa_base_os %}
+{% set _efa_prefix = _efa_os_key if context.get(_efa_os_key ~ "/version") else "/system/efa" %}
+{% set _efa_version = context.get(_efa_prefix ~ "/version") or "" %}
+{% set _efa_url = context.get(_efa_prefix ~ "/url") or "" %}
+{% set _efa_sha256 = context.get(_efa_prefix ~ "/sha256") or "" %}
 function efa_install () {
     log_info "# Begin: EFA Installer"
-    local EFA_VERSION="{{ context.get("/system/efa/version") }}"
-    local EFA_URL="{{ context.get("/system/efa/url") }}"
-    local EFA_SHA256="{{ context.get("/system/efa/sha256") }}"
+{% if not _efa_version or not _efa_url or not _efa_sha256 %}
+    exit_fail "EFA is pinned at {{ _efa_prefix }} but version, url or sha256 is missing there. A base_os group must set all three"
+{% endif %}
+    local EFA_VERSION="{{ _efa_version }}"
+    local EFA_URL="{{ _efa_url }}"
+    local EFA_SHA256="{{ _efa_sha256 }}"
+    local EFA_UNSUPPORTED="{{ context.get("/system/efa/unsupported_platforms") or "" }}"
+    local EFA_BASE_OS="{{ _efa_base_os }}"
     local MAX_ATTEMPTS_INSTALLATION=5
     local ATTEMPT_INSTALLATION=0
+    local EFA_ARCH EFA_PLATFORM EFA_ENTRY
+
+    EFA_ARCH=$(uname -m)
+    EFA_PLATFORM="${EFA_BASE_OS}:${EFA_ARCH}"
+
+    # No pinned release carries packages for these, so efa_installer.sh would
+    # reach its unsupported-OS branch five times before the node died anyway.
+    for EFA_ENTRY in ${EFA_UNSUPPORTED//,/ }; do
+        if [[ "${EFA_ENTRY}" == "${EFA_PLATFORM}" ]] || [[ "${EFA_ENTRY}" == "${EFA_BASE_OS}" ]]; then
+            exit_fail "EFA ${EFA_VERSION} ships no packages for ${EFA_PLATFORM}. Listed in Config.system.efa.unsupported_platforms"
+        fi
+    done
 
     mkdir -p "${EDH_BOOTSTRAP_ASSETS_FOLDER}/efa"
     pushd "${EDH_BOOTSTRAP_ASSETS_FOLDER}/efa"
@@ -21,12 +48,12 @@ function efa_install () {
     tar xzf "efa_installer_${EFA_VERSION}.tgz"
     
     log_info "Removing existing packages to avoid dependency conflicts"
-    {% if context.get("/job/BaseOS") in ["rocky8", "rocky9", "rhel9", "amazonlinux2023"] %}
+    {% if context.get("/job/BaseOS") in ["rocky8", "rocky9", "rocky10", "rhel9", "rhel10", "amazonlinux2023"] %}
         packages_remove libibverbs
     {% endif %}
 
     # Adding packages-install for newer RHEL kernel
-    {% if context.get("/job/BaseOS") in ["rhel9", "rocky9"] %}
+    {% if context.get("/job/BaseOS") in ["rhel9", "rhel10", "rocky9", "rocky10"] %}
         packages_install kernel-modules-$(uname -r) kernel-modules-extra-$(uname -r)
     {% endif %} 
     

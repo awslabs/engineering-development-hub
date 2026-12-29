@@ -48,15 +48,90 @@
                                
                                     <div class="card-body">
                                         <h3>{{ _("Register a new Software Stack (AMI) to EDH") }}</h3>
+
+                                        <style>
+                                            .edh-stage-head { display:flex; align-items:center; gap:10px; margin:14px 0 8px; }
+                                            .edh-stage-num { display:inline-flex; align-items:center; justify-content:center; width:24px; height:24px; border-radius:50%; background:#1d4ed8; color:#ffffff; font-size:12px; font-weight:700; flex:0 0 auto; }
+                                            .edh-stage-num.pending { background:#d6d9e0; color:#4b5563; }
+                                            .edh-stage-title { font-weight:700; }
+                                            .edh-stage2[aria-disabled="true"] { opacity:0.45; pointer-events:none; }
+                                            .edh-facts { background:#f7f8fa; color:#1f2933; border:1px solid #d6d9e0; border-radius:8px; padding:10px 12px; margin-bottom:12px; }
+                                            .edh-facts dl { display:grid; grid-template-columns:auto 1fr; gap:3px 14px; margin:0; }
+                                            .edh-facts dt { color:#4b5563; font-size:12px; }
+                                            .edh-facts dd { margin:0; font-size:12px; font-family:ui-monospace,Menlo,monospace; }
+                                            .edh-adv { border-radius:8px; padding:8px 12px; margin-bottom:8px; font-size:13px; }
+                                            .edh-adv.warning { background:#fdf0e6; color:#92400e; border:1px solid #f3c99a; }
+                                            .edh-adv.info { background:#eaf2fe; color:#1d4ed8; border:1px solid #b6cffb; }
+                                            .edh-adv.error { background:#fdecea; color:#991b1b; border:1px solid #f5c2bd; }
+                                            .edh-browse { max-height:520px; overflow:auto; margin-top:6px; }
+                                            .edh-browse table.dataTable { font-size:12px; }
+                                            .edh-browse table.dataTable thead th { font-size:11px; text-transform:uppercase; letter-spacing:0.03em; white-space:nowrap; }
+                                            .edh-browse table.dataTable tbody td { padding:7px 10px; vertical-align:middle; }
+                                            .edh-browse tr.pick { cursor:pointer; }
+                                            .edh-browse tr.pick:hover > td { background:#eaf2fe !important; }
+                                            .edh-browse tr.pick:hover .edh-pick-btn { background:#1d4ed8; color:#ffffff; border-color:#1d4ed8; }
+                                            .edh-browse tr.is-known > td { background:#fffdf5; }
+                                            .edh-pick-btn { font-size:11px; padding:2px 10px; border-radius:12px; border:1px solid #1d4ed8; background:#ffffff; color:#1d4ed8; white-space:nowrap; }
+                                            .edh-name { font-weight:600; color:#1f2933; }
+                                            .edh-sub { font-size:10.5px; color:#6b7280; font-family:ui-monospace,Menlo,monospace; }
+                                            .edh-desc { max-width:420px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-family:inherit; }
+                                            .edh-tag { display:inline-block; font-size:10px; font-weight:700; border-radius:10px; padding:1px 7px; white-space:nowrap; }
+                                            .edh-tag.win { background:#eaf2fe; color:#1d4ed8; border:1px solid #b6cffb; }
+                                            .edh-tag.lin { background:#f1f2f4; color:#4b5563; border:1px solid #d6d9e0; }
+                                            .edh-tag.byol { background:#fdf0e6; color:#92400e; border:1px solid #f3c99a; }
+                                            .edh-tag.uefi { background:#f3eafe; color:#6d28d9; border:1px solid #d6c2f5; }
+                                            .edh-tag.reg { background:#e7f7ed; color:#15803d; border:1px solid #abe4c0; }
+                                            .edh-tag.gold { background:#fdf8e1; color:#92400e; border:1px solid #efdc9a; }
+                                            .edh-tag.saved { background:#f1f2f4; color:#4b5563; border:1px solid #d6d9e0; }
+                                            .edh-browse-bar { display:flex; align-items:center; gap:12px; margin-top:8px; }
+                                            .edh-check { display:flex; align-items:center; gap:5px; font-size:12px; color:#4b5563; margin:0; white-space:nowrap; }
+                                            .edh-browse-summary { font-size:11.5px; color:#4b5563; margin-top:6px; }
+                                            .edh-locked { background:#f1f2f4 !important; color:#4b5563 !important; }
+                                        </style>
+
+                                        <div class="edh-stage-head">
+                                            <span class="edh-stage-num">1</span>
+                                            <span class="edh-stage-title">{{ _("Identify the image") }}</span>
+                                        </div>
+                                        <p class="text-muted" style="font-size:12px; margin-bottom:8px;">
+                                            {{ _("Paste an AMI ID or alias, or browse the images this account owns. EDH reads the image and fills in everything it can determine, so you only choose what is actually yours to choose.") }}
+                                        </p>
+
                                         <form action="/admin/virtual_desktops/software_stacks/create" method="post" enctype="multipart/form-data">
                                             <div class="form-group">
                                                 <label for="ami_id" data-toggle="tooltip" data-placement="top"
                                                        title="{{ _("Unique ID of your Amazon image. Must be a valid image, start with ami- or AMI alias (/aws/service/...)") }}">{{ _("AMI ID") }}</label>
-                                                <input id="ami_id" placeholder="{{ _("Image ID (start with ami-xxx) or AMI alias (/aws/service/...)") }}" development
-                                                       class="form-control"
-                                                       type="text"
-                                                       required name="ami_id">
+                                                <div style="display:flex; gap:8px;">
+                                                    <input id="ami_id" placeholder="{{ _("Image ID (start with ami-xxx) or AMI alias (/aws/service/...)") }}"
+                                                           class="form-control"
+                                                           type="text"
+                                                           value="{{ resubmit.get('ami_id', '') if resubmit else '' }}"
+                                                           required name="ami_id">
+                                                    <button type="button" class="btn btn-primary" id="edhAmiLookup" style="white-space:nowrap;">{{ _("Look up") }}</button>
+                                                    <button type="button" class="btn btn-outline-primary" id="edhAmiBrowseToggle" style="white-space:nowrap;">{{ _("Browse owned images") }}</button>
+                                                </div>
                                             </div>
+
+                                            <div id="edhAmiBrowse" hidden>
+                                                <div class="edh-browse-bar">
+                                                    <label class="edh-check" for="edhAmiIncludeBackup">
+                                                        <input type="checkbox" id="edhAmiIncludeBackup">
+                                                        <span>{{ _("Include AWS Backup images") }}</span>
+                                                    </label>
+                                                    <span class="edh-browse-summary" id="edhAmiBrowseSummary"></span>
+                                                </div>
+                                                <div class="edh-browse" id="edhAmiBrowseList"></div>
+                                            </div>
+
+                                            <div id="edhAmiStatus"></div>
+                                            <div id="edhAmiFacts" hidden></div>
+
+                                            <div class="edh-stage-head">
+                                                <span class="edh-stage-num pending" id="edhStage2Num">2</span>
+                                                <span class="edh-stage-title">{{ _("Register the stack") }}</span>
+                                            </div>
+                                            <div class="edh-stage2" id="edhStage2" aria-disabled="true">
+
 
                                             <div class="form-group">
                                                 <label for="stack_name" data-toggle="tooltip" data-placement="top"
@@ -64,6 +139,7 @@
                                                 </label>
                                                 <input id="stack_name" placeholder="{{ _("Enter friendly AMI Name") }}"
                                                        class="form-control" type="text"
+                                                       value="{{ resubmit.get('stack_name', '') if resubmit else '' }}"
                                                        required name="stack_name">
                                             </div>
 
@@ -72,16 +148,16 @@
                                                        title="{{ _("Description of your Software Stack") }}">{{ _("Software Stack Description") }}
                                                 </label>
                                                 <textarea id="description" placeholder="{{ _("(Optional) Description for your software stack (maximum 500 characters).") }}"
-                                                          class="form-control" rows="3"  name="description"></textarea>
+                                                          class="form-control" rows="3"  name="description">{{ resubmit.get('description', '') if resubmit else '' }}</textarea>
                                             </div>
 
                                             <div class="form-group">
                                                 <label for="share_scope" data-toggle="tooltip" data-placement="top"
                                                        title="{{ _("Controls who a virtual desktop built from this stack may be shared with via DCV session sharing") }}">{{ _("Session Sharing Scope") }}</label>
                                                 <select class="form-control" id="share_scope" name="share_scope">
-                                                    <option value="cluster" selected>{{ _("Cluster -- shareable with any user") }}</option>
-                                                    <option value="project">{{ _("Project -- shareable only within shared projects") }}</option>
-                                                    <option value="none">{{ _("None -- sharing disabled") }}</option>
+                                                    <option value="cluster" {% if not resubmit or resubmit.get('share_scope', 'cluster') == 'cluster' %}selected{% endif %}>{{ _("Cluster -- shareable with any user") }}</option>
+                                                    <option value="project" {% if resubmit and resubmit.get('share_scope') == 'project' %}selected{% endif %}>{{ _("Project -- shareable only within shared projects") }}</option>
+                                                    <option value="none" {% if resubmit and resubmit.get('share_scope') == 'none' %}selected{% endif %}>{{ _("None -- sharing disabled") }}</option>
                                                 </select>
                                             </div>
 
@@ -89,11 +165,11 @@
                                                 <label for="volume_acceleration" data-toggle="tooltip" data-placement="top"
                                                        title="{{ _("EBS fast-restore acceleration for desktops built from this stack. Inherit = use the cluster default; Off = lazy load; 100-300 MiB/s = pre-fetch the root volume on launch (faster first boot/resume, higher for larger stacks).") }}">{{ _("Volume Acceleration (Fast-Restore)") }}</label>
                                                 <select class="form-control" id="volume_acceleration" name="volume_acceleration">
-                                                    <option value="" selected>{{ _("Inherit cluster default") }}</option>
-                                                    <option value="off">{{ _("Off (lazy load)") }}</option>
-                                                    <option value="100">{{ _("100 MiB/s (balanced)") }}</option>
-                                                    <option value="200">{{ _("200 MiB/s") }}</option>
-                                                    <option value="300">{{ _("300 MiB/s (fastest)") }}</option>
+                                                    <option value="" {% if not resubmit or resubmit.get('volume_acceleration', '') == '' %}selected{% endif %}>{{ _("Inherit cluster default") }}</option>
+                                                    <option value="off" {% if resubmit and resubmit.get('volume_acceleration') == 'off' %}selected{% endif %}>{{ _("Off (lazy load)") }}</option>
+                                                    <option value="100" {% if resubmit and resubmit.get('volume_acceleration') == '100' %}selected{% endif %}>{{ _("100 MiB/s (balanced)") }}</option>
+                                                    <option value="200" {% if resubmit and resubmit.get('volume_acceleration') == '200' %}selected{% endif %}>{{ _("200 MiB/s") }}</option>
+                                                    <option value="300" {% if resubmit and resubmit.get('volume_acceleration') == '300' %}selected{% endif %}>{{ _("300 MiB/s (fastest)") }}</option>
                                                 </select>
                                             </div>
 
@@ -102,7 +178,7 @@
                                                        title="{{ _("Select image baseOS") }}">{{ _("Operating System") }}</label>
                                                 <select class="form-control" id="base_os" name="base_os">
                                                     {% for base_os in supported_base_os %}
-                                                            <option value="{{base_os}}">{{base_os}}</option>
+                                                            <option value="{{base_os}}" {% if resubmit and resubmit.get('base_os') == base_os %}selected{% endif %}>{{base_os}}</option>
                                                     {% endfor %}
                                                 </select>
                                             </div>
@@ -111,7 +187,7 @@
                                                 <label data-toggle="tooltip" data-placement="top"
                                                        title="{{ _("The minimum size (in GB) of the root disk for this image. Provisioning an instance with a lower EBS size will throw an error") }}"
                                                        for="root_size">{{ _("Minimum Root Disk Size (in GB)") }}</label>
-                                                <input type="number" min=0 value=0 id="root_size" class="form-control"
+                                                <input type="number" min=0 value="{{ resubmit.get('root_size', 0) if resubmit else 0 }}" id="root_size" class="form-control"
                                                        required name="root_size">
                                                 <small class="form-text text-muted">{{ _("Users cannot launch below this size. Set 0 to use the cluster minimum (currently Linux %(min_linux)s GB, Windows %(min_windows)s GB). The launch form offers the cluster default (currently Linux %(linux)s GB, Windows %(windows)s GB), or the minimum if it is larger.", min_linux=root_defaults.min_linux, min_windows=root_defaults.min_windows, linux=root_defaults.linux, windows=root_defaults.windows) }}</small>
                                             </div>
@@ -122,7 +198,7 @@
                                                        for="virtual_desktop_profile_id">{% trans link='<a target="_blank" href="/admin/virtual_desktops/profiles">see Virtual Desktop Profiles</a>'|safe %}Profile associated with this stack ({{ link }}){% endtrans %}</label>
                                                 <select class="form-control" required id="virtual_desktop_profile_id" name="virtual_desktop_profile_id">
                                                  {% for profile_id, profile_info in profiles.items() %}
-                                                    <option value="{{profile_id}}"> {{ profile_info.profile_name }}</option>
+                                                    <option value="{{profile_id}}" {% if resubmit and resubmit.get('virtual_desktop_profile_id')|string == profile_id|string %}selected{% endif %}> {{ profile_info.profile_name }}</option>
                                                  {% endfor %}
                                                 </select>
                                              </div>
@@ -131,16 +207,16 @@
                                                 <label for="launch_tenancy" data-toggle="tooltip" data-placement="top"
                                                        title="{{ _("Choose AMI launch tenancy setting") }}">{{ _("Launch Tenancy") }}</label>
                                                 <select class="form-control" name='launch_tenancy' id="launch_tenancy">
-                                                    <option value="default" selected>{{ _("Default Tenancy (default)") }}</option>
-                                                    <option value="dedicated">{{ _("Dedicated Instance Tenancy (instance)") }}</option>
-                                                    <option value="host">{{ _("Dedicated Host Tenancy (host)") }}</option>
+                                                    <option value="default" {% if not resubmit or resubmit.get('launch_tenancy', 'default') == 'default' %}selected{% endif %}>{{ _("Default Tenancy (default)") }}</option>
+                                                    <option value="dedicated" {% if resubmit and resubmit.get('launch_tenancy') == 'dedicated' %}selected{% endif %}>{{ _("Dedicated Instance Tenancy (instance)") }}</option>
+                                                    <option value="host" {% if resubmit and resubmit.get('launch_tenancy') == 'host' %}selected{% endif %}>{{ _("Dedicated Host Tenancy (host)") }}</option>
                                                 </select>
                                             </div>
 
                                             <div class="form-group">
                                                 <label for="launch_host" data-toggle="tooltip" data-placement="top"
                                                        title="{{ _("Launch Host if using Dedicated Host Tenancy") }}">{{ _("Launch Host ID") }}</label>
-                                                <input id="launch_host" placeholder="{{ _("(Optional if not using Host Tenancy) Launch Host ID (h-xxx)") }}"
+                                                <input id="launch_host" value="{{ resubmit.get('launch_host', '') if resubmit else '' }}" placeholder="{{ _("(Optional if not using Host Tenancy) Launch Host ID (h-xxx)") }}"
                                                        class="form-control" type="text"
                                                        name="launch_host">
                                             </div>
@@ -164,10 +240,426 @@
                                             <div>
                                                 <input type="hidden" name="csrf_token"
                                                        value="{{ csrf_token() }}">
-                                                <button type="submit" class="btn btn-primary">{{ _("Register Software Stack in EDH") }}
+                                                <button type="submit" class="btn btn-primary" id="edhStackSubmit" disabled>{{ _("Register Software Stack in EDH") }}
                                                 </button>
+                                                <small class="form-text text-muted" id="edhSubmitHint">{{ _("Look up an AMI in step 1 first.") }}</small>
+                                            </div>
                                             </div>
                                         </form>
+
+                                        <script>
+                                        (function () {
+                                            // ---- Stage 1: identify the image ---------------------------
+                                            // The form used to ask for ten fields blind and validate at the
+                                            // end, so one bad value lost all ten. Six of them are facts the
+                                            // AMI already carries, so they are read here and shown rather
+                                            // than asked for.
+                                            //
+                                            // Stage 2 opens once the lookup has been ATTEMPTED, not only
+                                            // when it succeeds: gating it on success meant an IAM gap, a
+                                            // throttle or an ami_describe bug left the Register button
+                                            // permanently disabled and no stack could be registered at all.
+                                            // On failure the error stays on screen and the admin fills the
+                                            // fields in themselves, which is what this form did before.
+                                            const _amiInput = document.getElementById('ami_id');
+                                            const _baseOs = document.getElementById('base_os');
+                                            const _rootSize = document.getElementById('root_size');
+                                            const _tenancy = document.getElementById('launch_tenancy');
+                                            const _stackName = document.getElementById('stack_name');
+                                            const _desc = document.getElementById('description');
+                                            const _stage2 = document.getElementById('edhStage2');
+                                            const _stage2Num = document.getElementById('edhStage2Num');
+                                            const _submit = document.getElementById('edhStackSubmit');
+                                            const _hint = document.getElementById('edhSubmitHint');
+                                            const _status = document.getElementById('edhAmiStatus');
+                                            const _factsBox = document.getElementById('edhAmiFacts');
+                                            const _lookupBtn = document.getElementById('edhAmiLookup');
+                                            const _browseBtn = document.getElementById('edhAmiBrowseToggle');
+                                            const _browse = document.getElementById('edhAmiBrowse');
+                                            const _browseList = document.getElementById('edhAmiBrowseList');
+                                            const _summary = document.getElementById('edhAmiBrowseSummary');
+                                            if (!_amiInput || !_stage2) { return; }
+
+                                            let _facts = null;
+
+                                            function esc(s) {
+                                                return (s == null ? '' : String(s))
+                                                    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+                                                    .replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+                                                    .replace(/'/g, '&#39;');
+                                            }
+                                            function setStatus(level, text) {
+                                                _status.innerHTML = text
+                                                    ? '<div class="edh-adv ' + level + '">' + esc(text) + '</div>'
+                                                    : '';
+                                            }
+                                            function openStage2(open) {
+                                                _stage2.setAttribute('aria-disabled', open ? 'false' : 'true');
+                                                _submit.disabled = !open;
+                                                _stage2Num.classList.toggle('pending', !open);
+                                                _hint.textContent = open
+                                                    ? {{ _("Review the values below, then register.")|tojson }}
+                                                    : {{ _("Look up an AMI in step 1 first.")|tojson }};
+                                            }
+
+                                            // A derived value is shown read-only rather than hidden, so the
+                                            // admin can see what the image decided. It is NOT trusted on
+                                            // submit: the server re-reads the AMI, so this is display only.
+                                            function lockField(el, locked) {
+                                                if (!el) { return; }
+                                                el.readOnly = !!locked;
+                                                el.classList.toggle('edh-locked', !!locked);
+                                            }
+
+                                            function renderFacts(f) {
+                                                const rows = [
+                                                    [{{ _("AMI")|tojson }}, f.ami_id + (f.ami_alias ? ' (' + f.ami_alias + ')' : '')],
+                                                    [{{ _("Name")|tojson }}, f.name || '-'],
+                                                    [{{ _("Architecture")|tojson }}, f.architecture || '-'],
+                                                    [{{ _("Platform details")|tojson }}, (f.platform_details || '-') + (f.usage_operation ? '  /  ' + f.usage_operation : '')],
+                                                    [{{ _("Boot mode")|tojson }}, f.boot_mode || {{ _("not declared")|tojson }}],
+                                                    [{{ _("TPM")|tojson }}, f.tpm_support || {{ _("not required")|tojson }}],
+                                                    [{{ _("Root snapshot")|tojson }}, (f.root_snapshot_size_gb != null ? f.root_snapshot_size_gb + ' GB' : '-')],
+                                                    [{{ _("Owner")|tojson }}, f.owner_id || '-'],
+                                                    [{{ _("Created")|tojson }}, f.creation_date || '-'],
+                                                ];
+                                                let html = '<div class="edh-facts"><dl>';
+                                                rows.forEach(function (r) {
+                                                    html += '<dt>' + esc(r[0]) + '</dt><dd>' + esc(r[1]) + '</dd>';
+                                                });
+                                                html += '</dl></div>';
+                                                (f.advisory_details || []).forEach(function (a) {
+                                                    html += '<div class="edh-adv ' + esc(a.level) + '">' + esc(a.text) + '</div>';
+                                                });
+                                                _factsBox.innerHTML = html;
+                                                _factsBox.hidden = false;
+                                            }
+
+                                            function applyFacts(f, applySuggestion) {
+                                                _facts = f;
+                                                let _changedBaseOs = false;
+
+                                                // Narrow the base OS list to the image's family. Windows and
+                                                // Linux base OS values are not interchangeable, and the AMI
+                                                // already states which it is.
+                                                if (_baseOs && f.os_family) {
+                                                    Array.prototype.forEach.call(_baseOs.options, function (o) {
+                                                        if (!o.value) { return; }
+                                                        const isWin = o.value.indexOf('windows') === 0;
+                                                        const wrong = (f.os_family === 'windows') ? !isWin : isWin;
+                                                        o.disabled = wrong;
+                                                        o.hidden = wrong;
+                                                    });
+                                                    const _suggested = applySuggestion && f.suggested_base_os
+                                                        ? Array.prototype.find.call(_baseOs.options, function (o) {
+                                                            return o.value === f.suggested_base_os && !o.disabled; })
+                                                        : null;
+                                                    if (_suggested) {
+                                                        _changedBaseOs = _baseOs.value !== _suggested.value;
+                                                        _baseOs.value = _suggested.value;
+                                                    } else if (_baseOs.selectedOptions.length && _baseOs.selectedOptions[0].disabled) {
+                                                        const first = Array.prototype.filter.call(
+                                                            _baseOs.options, function (o) { return o.value && !o.disabled; });
+                                                        if (first.length) { _baseOs.value = first[0].value; }
+                                                    }
+                                                }
+
+                                                // The snapshot size is a floor, not a suggestion: the server
+                                                // raises anything smaller. Seed it rather than let the admin
+                                                // submit a value that will be silently adjusted.
+                                                if (_rootSize && f.root_snapshot_size_gb != null) {
+                                                    const cur = parseInt(_rootSize.value || '0', 10);
+                                                    if (!cur || cur < f.root_snapshot_size_gb) {
+                                                        _rootSize.value = f.root_snapshot_size_gb;
+                                                    }
+                                                    _rootSize.min = f.root_snapshot_size_gb;
+                                                }
+
+                                                if (_stackName && !_stackName.value && f.name) {
+                                                    _stackName.value = f.name.substring(0, 120);
+                                                }
+                                                if (_desc && !_desc.value && f.description) {
+                                                    _desc.value = f.description.substring(0, 500);
+                                                }
+
+                                                // Tenancy: DEFAULT it for a Windows client OS, do not force
+                                                // it. Whether a customer's Microsoft agreement requires
+                                                // dedicated infrastructure is a fact about their license that
+                                                // this code cannot read, so the admin keeps the final say and
+                                                // the reason is shown next to the field.
+                                                if (_tenancy && f.suggested_tenancy) {
+                                                    _tenancy.value = f.suggested_tenancy;
+                                                }
+
+                                                renderFacts(f);
+                                                openStage2(true);
+                                                return _changedBaseOs;
+                                            }
+
+                                            async function lookup(applySuggestion) {
+                                                const ref = (_amiInput.value || '').trim();
+                                                if (!ref) { setStatus('error', {{ _("Enter an AMI ID or alias first.")|tojson }}); return; }
+                                                setStatus('info', {{ _("Reading the image...")|tojson }});
+                                                _factsBox.hidden = true;
+                                                openStage2(false);
+                                                try {
+                                                    const url = '/admin/virtual_desktops/ami_describe?ami_id='
+                                                        + encodeURIComponent(ref)
+                                                        + (_baseOs && _baseOs.value ? '&base_os=' + encodeURIComponent(_baseOs.value) : '');
+                                                    const r = await fetch(url, {
+                                                        credentials: 'same-origin',
+                                                        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                                                    });
+                                                    const j = await r.json();
+                                                    if (!j || j.success !== true) {
+                                                        setStatus('error', (j && j.message) || {{ _("Lookup failed.")|tojson }});
+                                                        openStage2(true);
+                                                        return;
+                                                    }
+                                                    setStatus('', '');
+                                                    if (applyFacts(j.message, applySuggestion)) { lookup(false); }
+                                                } catch (e) {
+                                                    setStatus('error', {{ _("Lookup failed: could not reach the server.")|tojson }});
+                                                    openStage2(true);
+                                                }
+                                            }
+
+                                            _lookupBtn.addEventListener('click', function () { lookup(true); });
+                                            _amiInput.addEventListener('blur', function () {
+                                                if ((_amiInput.value || '').trim()) { lookup(true); }
+                                            });
+                                            _amiInput.addEventListener('keydown', function (ev) {
+                                                if (ev.key === 'Enter') { ev.preventDefault(); lookup(true); }
+                                            });
+                                            // Re-running the lookup on a base OS change is what surfaces the
+                                            // pairing advisories (BYOL on a server OS, license-included on a
+                                            // client OS), which depend on both values.
+                                            if (_baseOs) {
+                                                _baseOs.addEventListener('change', function () {
+                                                    if (_facts) { lookup(false); }
+                                                });
+                                            }
+
+                                            // ---- Stage 1 browse ----------------------------------------
+                                            // Owned images only. The wider "shared with me" scope is 10151
+                                            // images in this account, which is not a list anyone can browse,
+                                            // so a shared AMI is registered by ID through the field above.
+                                            let _browseLoaded = false;
+                                            let _amiTable = null;
+                                            function _relAge(iso) {
+                                                if (!iso) { return ''; }
+                                                const then = Date.parse(iso);
+                                                if (isNaN(then)) { return ''; }
+                                                const days = Math.floor((Date.now() - then) / 86400000);
+                                                if (days <= 0) { return {{ _("today")|tojson }}; }
+                                                if (days === 1) { return {{ _("yesterday")|tojson }}; }
+                                                if (days < 30) { return days + ' ' + {{ _("days ago")|tojson }}; }
+                                                const months = Math.floor(days / 30);
+                                                if (months < 24) { return months + ' ' + {{ _("months ago")|tojson }}; }
+                                                return Math.floor(days / 365) + ' ' + {{ _("years ago")|tojson }};
+                                            }
+                                            function _absTime(iso) {
+                                                // Never replace the real timestamp with a relative one: show both,
+                                                // sort on the raw ISO value. EC2 returns UTC.
+                                                if (!iso) { return '-'; }
+                                                return String(iso).replace('T', ' ').replace(/\.\d+Z?$/, '').replace(/Z$/, '') + ' UTC';
+                                            }
+                                            function _knownTag(x) {
+                                                if (x.known === 'registered') {
+                                                    return '<span class="edh-tag reg" title="'
+                                                        + esc({{ _("Already registered as")|tojson }} + ' ' + (x.known_label || {{ _("a software stack")|tojson }}))
+                                                        + '">{{ _("Registered") }}</span>';
+                                                }
+                                                if (x.known === 'golden') { return '<span class="edh-tag gold">{{ _("Golden") }}</span>'; }
+                                                if (x.known === 'saved') { return '<span class="edh-tag saved">{{ _("Saved desktop") }}</span>'; }
+                                                if (x.is_backup) { return '<span class="edh-tag saved">{{ _("Backup") }}</span>'; }
+                                                return '<span class="edh-sub">{{ _("new") }}</span>';
+                                            }
+                                            function _osTag(x) {
+                                                const cls = x.os_family === 'windows' ? 'win' : 'lin';
+                                                let html = '<span class="edh-tag ' + cls + '">'
+                                                    + esc(x.os_family === 'windows' ? 'Windows' : 'Linux') + '</span>';
+                                                if (x.is_byol) { html += ' <span class="edh-tag byol">BYOL</span>'; }
+                                                return html;
+                                            }
+                                            function _fwTag(x) {
+                                                // Only a literal uefi boot mode or a TPM requirement narrows the
+                                                // instance catalog; uefi-preferred boots on either firmware, so
+                                                // badging it would cry wolf on almost every modern Linux AMI.
+                                                const bits = [];
+                                                if ((x.boot_mode || '') === 'uefi') { bits.push('UEFI'); }
+                                                if (x.tpm_support) { bits.push('TPM ' + x.tpm_support); }
+                                                if (!bits.length) {
+                                                    const bm = x.boot_mode || '';
+                                                    return '<span class="edh-sub" title="'
+                                                        + esc(bm ? {{ _("boots on either firmware")|tojson }} : {{ _("no constraint declared")|tojson }})
+                                                        + '">' + esc(bm || '-') + '</span>';
+                                                }
+                                                return '<span class="edh-tag uefi" title="'
+                                                    + esc({{ _("Restricts which instance types can run this image")|tojson }})
+                                                    + '">' + esc(bits.join(' + ')) + '</span>';
+                                            }
+                                            async function loadBrowse() {
+                                                _browseList.innerHTML = '<div style="padding:10px; font-size:12px;">'
+                                                    + esc({{ _("Loading owned images...")|tojson }}) + '</div>';
+                                                try {
+                                                    const inc = document.getElementById('edhAmiIncludeBackup').checked ? '1' : '0';
+                                                    // Fetch the WHOLE matching set (server caps at 200) so DataTables
+                                                    // searches and sorts everything, not just a visible page. 189
+                                                    // owned images in this account is nothing for a client-side table.
+                                                    const r = await fetch('/admin/virtual_desktops/ami_search?limit=200&include_backup=' + inc, {
+                                                        credentials: 'same-origin',
+                                                        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                                                    });
+                                                    const j = await r.json();
+                                                    if (!j || j.success !== true) {
+                                                        _browseList.innerHTML = '<div style="padding:10px; font-size:12px;">'
+                                                            + esc((j && j.message) || {{ _("Unable to list images.")|tojson }}) + '</div>';
+                                                        _summary.textContent = '';
+                                                        return;
+                                                    }
+                                                    const m = j.message || {};
+                                                    const rows = m.returned || [];
+
+                                                    // Say what was filtered rather than silently showing less.
+                                                    const parts = [];
+                                                    parts.push(m.total_owned + ' ' + {{ _("owned")|tojson }});
+                                                    if (m.backup_excluded > 0) {
+                                                        parts.push(m.backup_excluded + ' ' + {{ _("AWS Backup hidden")|tojson }});
+                                                    }
+                                                    // Say how many rows are actually on the page when the
+                                                    // match set was capped, rather than only the match count.
+                                                    if (m.truncated) {
+                                                        parts.push(rows.length + ' / ' + m.total_matched + ' ' + {{ _("listed")|tojson }});
+                                                    } else {
+                                                        parts.push(m.total_matched + ' ' + {{ _("listed")|tojson }});
+                                                    }
+                                                    _summary.textContent = parts.join('  /  ');
+
+                                                    // Tear the old instance down before replacing the markup, or
+                                                    // DataTables keeps a handle on detached nodes.
+                                                    if (_amiTable) {
+                                                        try { _amiTable.destroy(); } catch (e) {}
+                                                        _amiTable = null;
+                                                    }
+
+                                                    if (!rows.length) {
+                                                        _browseList.innerHTML = '<div style="padding:10px; font-size:12px;">'
+                                                            + esc({{ _("No owned images. Tick Include AWS Backup images to widen the list.")|tojson }}) + '</div>';
+                                                        return;
+                                                    }
+
+                                                    let html = '<table id="edhAmiTable" class="table table-sm" style="width:100%">'
+                                                        + '<thead><tr>'
+                                                        + '<th>{{ _("Status") }}</th>'
+                                                        + '<th>{{ _("Image") }}</th>'
+                                                        + '<th>{{ _("OS") }}</th>'
+                                                        + '<th>{{ _("Arch") }}</th>'
+                                                        + '<th>{{ _("Root GB") }}</th>'
+                                                        + '<th>{{ _("Vols") }}</th>'
+                                                        + '<th>{{ _("Firmware") }}</th>'
+                                                        + '<th>{{ _("Created (UTC)") }}</th>'
+                                                        + '<th></th>'
+                                                        + '</tr></thead><tbody>';
+                                                    rows.forEach(function (x) {
+                                                        const age = _relAge(x.creation_date);
+                                                        html += '<tr class="pick' + (x.known ? ' is-known' : '') + '"'
+                                                            + ' data-ami="' + esc(x.ami_id) + '">'
+                                                            // Sort the status column by its rank, not its label.
+                                                            + '<td data-order="' + esc(x.known || (x.is_backup ? 'zbackup' : 'znew')) + '">'
+                                                                + _knownTag(x) + '</td>'
+                                                            + '<td><div class="edh-name">' + esc(x.name || {{ _("(no name)")|tojson }}) + '</div>'
+                                                                + '<div class="edh-sub">' + esc(x.ami_id) + '</div>'
+                                                                + (x.description ? '<div class="edh-sub edh-desc">' + esc(x.description) + '</div>' : '')
+                                                                + '</td>'
+                                                            + '<td data-order="' + esc(x.os_family + (x.is_byol ? '-byol' : '')) + '">'
+                                                                + _osTag(x) + '</td>'
+                                                            + '<td><span class="edh-sub">' + esc(x.architecture) + '</span></td>'
+                                                            + '<td data-order="' + esc(x.root_gb != null ? x.root_gb : -1) + '">'
+                                                                + (x.root_gb != null ? esc(x.root_gb) : '-') + '</td>'
+                                                            + '<td data-order="' + esc(x.volume_count) + '">' + esc(x.volume_count) + '</td>'
+                                                            + '<td data-order="' + esc((x.boot_mode || '') + ' ' + (x.tpm_support || '')) + '">'
+                                                                + _fwTag(x) + '</td>'
+                                                            // Full timestamp shown AND used for sorting; the relative
+                                                            // age is an addition, never a replacement.
+                                                            + '<td data-order="' + esc(x.creation_date || '') + '"'
+                                                                + ' title="' + esc(x.creation_date || '') + '">'
+                                                                + esc(_absTime(x.creation_date))
+                                                                + (age ? ' <span class="edh-sub">(' + esc(age) + ')</span>' : '')
+                                                                + '</td>'
+                                                            + '<td><button type="button" class="edh-pick-btn">{{ _("Use this") }}</button></td>'
+                                                            + '</tr>';
+                                                    });
+                                                    html += '</tbody></table>';
+                                                    _browseList.innerHTML = html;
+
+                                                    // Same library and option shape the other admin tables use
+                                                    // (admin/virtual_desktops/list_all_virtual_desktops.html and
+                                                    // admin/cluster_status/dcv_overview.html both call
+                                                    // new DataTable(...) against the bundle header.html loads), so
+                                                    // search, sort, paging and the length menu are the library's
+                                                    // rather than hand-rolled.
+                                                    //
+                                                    // Guarded: if the bundle ever fails to load, the rows are
+                                                    // already in the DOM as a plain table, so the browse degrades
+                                                    // to unsorted-but-usable instead of throwing and leaving an
+                                                    // empty panel.
+                                                    try {
+                                                        if (typeof DataTable === 'undefined') {
+                                                            throw new Error('DataTables not loaded');
+                                                        }
+                                                        _amiTable = new DataTable('#edhAmiTable', {
+                                                            order: [[7, 'desc']],
+                                                            pageLength: 10,
+                                                            lengthMenu: [[10, 25, 50, -1], [10, 25, 50, {{ _("All")|tojson }}]],
+                                                            columnDefs: [{ orderable: false, searchable: false, targets: -1 }],
+                                                            language: {
+                                                                search: {{ _("Search images:")|tojson }},
+                                                                searchPlaceholder: {{ _("name, AMI id, OS, firmware...")|tojson }},
+                                                            },
+                                                        });
+                                                    } catch (e) {
+                                                        _amiTable = null;
+                                                        _summary.textContent += '  /  '
+                                                            + {{ _("sorting unavailable (table library did not load)")|tojson }};
+                                                    }
+
+                                                    // One delegated handler on the table: DataTables re-creates row
+                                                    // elements on sort, search and paging, so per-row listeners
+                                                    // would stop working after the first interaction.
+                                                    const _tableEl = document.getElementById('edhAmiTable');
+                                                    _tableEl.addEventListener('click', function (ev) {
+                                                        const tr = ev.target.closest('tr.pick');
+                                                        if (!tr || !_tableEl.contains(tr)) { return; }
+                                                        const ami = tr.getAttribute('data-ami');
+                                                        if (!ami) { return; }
+                                                        _amiInput.value = ami;
+                                                        _browse.hidden = true;
+                                                        lookup(true);
+                                                    });
+                                                } catch (e) {
+                                                    _browseList.innerHTML = '<div style="padding:10px; font-size:12px;">'
+                                                        + esc({{ _("Unable to reach the server.")|tojson }}) + '</div>';
+                                                    _summary.textContent = '';
+                                                }
+                                            }
+                                            _browseBtn.addEventListener('click', function () {
+                                                _browse.hidden = !_browse.hidden;
+                                                if (!_browse.hidden && !_browseLoaded) {
+                                                    _browseLoaded = true;
+                                                    loadBrowse();
+                                                }
+                                            });
+                                            document.getElementById('edhAmiIncludeBackup')
+                                                .addEventListener('change', loadBrowse);
+
+                                            // A rejected submission comes back with its values restored, so
+                                            // re-run the lookup to rebuild stage 2 rather than making the
+                                            // admin paste the AMI again.
+                                            if ((_amiInput.value || '').trim()) { lookup(false); }
+                                            else { openStage2(false); }
+                                        })();
+                                        </script>
                                     </div>
                                 </div>
                             </div>
@@ -192,11 +684,20 @@
                                             <form id="softwareStackForm" action="/admin/virtual_desktops/software_stacks/delete" method="post">
                                                 <div class="form-group">
                                                     <select class="form-control" id="software_stack_id" name="software_stack_id">
-                                                        {% for software_stack_id, software_stack_info in software_stacks.items() %}
+                                                        {#- Sort on the numeric id from the row, not on the dict key:
+                                                            the payload crosses JSON, which turns integer keys into
+                                                            strings, and a string sort puts "10" before "2". The API
+                                                            now orders by id as well; this keeps the dropdown stable
+                                                            even if that ordering is ever lost in transit. -#}
+                                                        {% for software_stack_id, software_stack_info in software_stacks.items() | sort(attribute='1.id') %}
                                                             <option value="{{ software_stack_id }}"
                                                                     data-soca-ami-base-os="{{ software_stack_info.ami_base_os }}"
                                                                     data-soca-ami-arch="{{ software_stack_info.ami_arch }}"
                                                                     data-soca-ami-id="{{ software_stack_info.ami_id }}"
+                                                                    data-soca-ami-boot-mode="{{ software_stack_info.ami_boot_mode or '' }}"
+                                                                    data-soca-ami-tpm="{{ software_stack_info.ami_tpm_support or '' }}"
+                                                                    data-soca-ami-root-size="{{ software_stack_info.ami_root_disk_size or '' }}"
+                                                                    data-soca-launch-tenancy="{{ software_stack_info.launch_tenancy or '' }}"
                                                                     data-soca-created-on="{{ software_stack_info.created_on }}"
                                                                     data-soca-vdi-profile="{{ software_stack_info.virtual_desktop_profile_id }}"
                                                                     data-soca-project-ids="{{ software_stack_info.project_ids }}"
@@ -268,11 +769,43 @@
                         var hwId = selectedOption.getAttribute("data-soca-hardware-profile-id");
                         var hwName = (hwId && EDH_HW_PROFILES[hwId]) ? EDH_HW_PROFILES[hwId] : "None";
 
+                        // Firmware requirements read off the AMI at registration. These
+                        // decide which instance types can run the stack at all -- EC2
+                        // refuses RunInstances on a type that cannot provide them -- so
+                        // they belong in the details rather than only in the launch form.
+                        var _bootMode = selectedOption.getAttribute("data-soca-ami-boot-mode") || "";
+                        var _tpm = selectedOption.getAttribute("data-soca-ami-tpm") || "";
+                        var _rootSize = selectedOption.getAttribute("data-soca-ami-root-size") || "";
+                        var _tenancy = selectedOption.getAttribute("data-soca-launch-tenancy") || "";
+
+                        var _fwText;
+                        if (!_bootMode && !_tpm) {
+                            // NULL means the AMI declared nothing, or the row predates
+                            // the columns. Both mean no known constraint, and both are
+                            // treated the same way: nothing is restricted.
+                            _fwText = "<span style='color:#6b7280'>no constraint declared</span>";
+                        } else {
+                            var _bits = [];
+                            if (_bootMode) { _bits.push("BootMode " + _se(_bootMode)); }
+                            if (_tpm) { _bits.push("TPM " + _se(_tpm)); }
+                            _fwText = _bits.join(" + ");
+                            if (_bootMode === "uefi" || _tpm) {
+                                _fwText += " <span style='color:#6d28d9'>(restricts instance types"
+                                    + "; bare metal cannot provide either)</span>";
+                            } else if (_bootMode === "uefi-preferred") {
+                                _fwText += " <span style='color:#6b7280'>(boots on either firmware,"
+                                    + " nothing restricted)</span>";
+                            }
+                        }
+
                         document.getElementById("stackInfo").innerHTML =
                             "<h3>Software Stack Details:</h3> <hr>" +
                             "<strong>Base OS:</strong> " + _se(selectedOption.getAttribute("data-soca-ami-base-os")) +
                             "<br><strong>Architecture:</strong> " + _se(selectedOption.getAttribute("data-soca-ami-arch")) +
                             "<br><strong>AMI ID:</strong> " + _se(selectedOption.getAttribute("data-soca-ami-id")) +
+                            "<br><strong>Firmware:</strong> " + _fwText +
+                            "<br><strong>Root volume:</strong> " + (_rootSize ? _se(_rootSize) + " GB" : "-") +
+                            "<br><strong>Launch tenancy:</strong> " + (_tenancy ? _se(_tenancy) : "default") +
                             "<br><strong><a href='/admin/virtual_desktops/profiles' target='_blank'>Associated VDI Profile ID:</a></strong> " + _se(selectedOption.getAttribute("data-soca-vdi-profile")) +
                             "<br><strong><a href='/admin/projects' target='_blank'>Associated Project IDs:</a></strong> " + _se(selectedOption.getAttribute("data-soca-project-ids")) +
                             "<br><strong><a href='/admin/virtual_desktops/hardware_profiles' target='_blank'>Hardware Profile:</a></strong> " + _se(hwName) +

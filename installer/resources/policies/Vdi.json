@@ -61,7 +61,9 @@
                 },
                 "ForAllValues:StringEquals": {
                     "aws:TagKeys": [
-                        "edh:ADComputerName"
+                        "edh:ADComputerName",
+                        "edh:ResumeAdHealed",
+                        "edh:ResumeHealNeedsOdj"
                     ]
                 }
             },

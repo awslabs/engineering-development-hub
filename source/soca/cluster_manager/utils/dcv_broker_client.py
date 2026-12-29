@@ -11,7 +11,7 @@ https://docs.aws.amazon.com/dcv/latest/sm-admin/configure-dcv-server.html ).
 
 The flow is:
   1. SOCA launches a VDI via CFN; bootstrap renders DCV with create-session=false
-     (no auto-created console session — see dcv_server.sh.j2 + dcv_session_setup.ps.j2)
+     (no auto-created console session -- see dcv_server.sh.j2 + dcv_session_setup.ps.j2)
   2. SM Agent on the VDI registers with the broker; broker now sees the
      server in describeServers
   3. SOCA controller (via session_state_watcher) calls broker.create_session()
@@ -21,7 +21,7 @@ The flow is:
   5. Broker returns Session record including AuthenticationToken
   6. SOCA stores the broker-issued token in VirtualDesktopSessions.authentication_token
   7. /virtual_desktops uses this token in the connection_string
-  8. User connects → DCV server validates via broker → broker confirms
+  8. User connects, DCV server validates via broker, broker confirms
 
 The broker has enable-authorization=false (no inbound auth on its API surface)
 and runs in private subnets reachable only from the controller and gateway, so
@@ -37,8 +37,10 @@ from typing import Optional
 
 import urllib3
 
+from utils.cast import SocaCastEngine
 from utils.config import SocaConfig
 from utils.response import SocaResponse
+from utils.validators import Validators
 
 logger = logging.getLogger("soca_logger")
 
@@ -52,6 +54,140 @@ _HEADERS = {"Content-Type": "application/json"}
 # call so a degrading broker (5xx / timeouts / latency creep) surfaces a
 # CloudWatch signal + admin-page panel instead of only a WebUI log line.
 _METRIC_NAMESPACE = "EDH/DCVBroker"
+
+# Broker session states in which a record is on its way out and cannot be
+# connected to.
+TERMINAL_SESSION_STATES = frozenset({"DELETING", "DELETED"})
+
+
+def _as_text(*, value) -> str:
+    """A value from a broker body as text, empty when it cannot be cast."""
+    _cast = SocaCastEngine(data=value).cast_as(expected_type=str)
+    if _cast.get("success") is not True:
+        logger.warning("Unable to read a broker value as text: %s", value)
+        return ""
+    return _cast.get("message")
+
+
+def broker_session_login(*, value) -> str:
+    """A broker Owner value as a comparable login name, without a domain prefix."""
+    return _as_text(value=value or "").strip().rsplit("\\", 1)[-1].casefold()
+
+
+def broker_session_owner_matches(*, session: dict, owner: str) -> bool:
+    """True when a broker session record belongs to `owner`. An empty owner on
+    either side matches nothing."""
+    _expected = broker_session_login(value=owner)
+    if not _expected:
+        return False
+    return broker_session_login(value=(session or {}).get("Owner")) == _expected
+
+
+def broker_session_instance_id(*, session: dict) -> str:
+    """The EC2 instance id the broker reports for a session's DCV server. Read
+    from both shapes the broker uses: Server.Host.Aws and Server.Aws."""
+    _server = (session or {}).get("Server") or {}
+    for _block in ((_server.get("Host") or {}).get("Aws"), _server.get("Aws")):
+        _instance_id = (_block or {}).get("EC2InstanceId")
+        if _instance_id:
+            return _as_text(value=_instance_id)
+    return ""
+
+
+def broker_session_on_server(
+    *, session: dict, server_id=None, instance_id=None
+) -> bool:
+    """True when a broker session record sits on one named DCV server. A record
+    whose server cannot be read matches nothing."""
+    _record_server_id = _as_text(
+        value=((session or {}).get("Server") or {}).get("Id") or ""
+    )
+    if server_id and _record_server_id == _as_text(value=server_id):
+        return True
+    _record_instance_id = broker_session_instance_id(session=session)
+    if instance_id and _record_instance_id == _as_text(value=instance_id):
+        return True
+    return False
+
+
+def broker_server_ids_by_instance(*, describe_servers_body: dict) -> dict:
+    """EC2 instance id -> the broker's opaque server Id, from a describeServers
+    body. An instance id claimed by more than one server is left out."""
+    _ids = {}
+    _claimed = {}
+    for _server in (describe_servers_body or {}).get("Servers") or []:
+        _instance_id = ((_server.get("Host") or {}).get("Aws") or {}).get(
+            "EC2InstanceId"
+        )
+        if _instance_id and _server.get("Id"):
+            _key = _as_text(value=_instance_id)
+            _claimed[_key] = _claimed.get(_key, 0) + 1
+            _ids[_key] = _as_text(value=_server.get("Id"))
+    for _key, _count in _claimed.items():
+        if _count > 1:
+            logger.warning("%d DCV servers claim instance %s; refusing all of them", _count, _key)
+            _ids.pop(_key, None)
+    return _ids
+
+
+def _ec2_private_ips(instance_id: str) -> Optional[set]:
+    """Private IPs EC2 reports for an instance, or None when EC2 cannot answer."""
+    from utils.aws.ec2_helper import describe_instances_paginate
+
+    _result = describe_instances_paginate(
+        filters=[{"Name": "instance-id", "Values": [instance_id]}]
+    )
+    if _result.get("success") is not True or not _result.get("message"):
+        return None
+    _ips = set()
+    for _instance in _result.get("message"):
+        if _instance.get("PrivateIpAddress"):
+            _ips.add(_instance["PrivateIpAddress"])
+        for _eni in _instance.get("NetworkInterfaces") or []:
+            for _address in _eni.get("PrivateIpAddresses") or []:
+                if _address.get("PrivateIpAddress"):
+                    _ips.add(_address["PrivateIpAddress"])
+    return _ips
+
+
+def broker_server_for_instance(*, servers: list, instance_id: str) -> Optional[dict]:
+    """The one registered server whose claim on `instance_id` EC2 corroborates.
+
+    None when no server or several claim it, or when the server's reported IP is
+    not one EC2 gives that instance.
+    """
+    _claimants = [
+        _server
+        for _server in servers or []
+        if ((_server.get("Host") or {}).get("Aws") or {}).get("EC2InstanceId") == instance_id
+    ]
+    if Validators.is_list_length_not_equal_of(value=_claimants, number=1):
+        if Validators.is_list_not_empty(value=_claimants):
+            logger.warning(
+                "%d DCV servers claim instance %s; refusing all of them",
+                len(_claimants),
+                instance_id,
+            )
+        return None
+    _server = _claimants[0]
+    _reported_ip = _server.get("Ip")
+    if not _reported_ip:
+        logger.warning(
+            "DCV server %s claims instance %s but reports no IP; refusing the claim",
+            _server.get("Id"),
+            instance_id,
+        )
+        return None
+    _ips = _ec2_private_ips(instance_id=instance_id)
+    if _ips is None or _as_text(value=_reported_ip) not in _ips:
+        logger.warning(
+            "DCV server %s claims instance %s but reports %s, which EC2 does not give it",
+            _server.get("Id"),
+            instance_id,
+            _reported_ip,
+        )
+        return None
+    return _server
 
 
 def _emit_broker_metric(path: str, ok: bool, latency_ms: float) -> None:
@@ -102,7 +238,7 @@ class DcvBrokerClient:
         )
         if not _val:
             raise RuntimeError(
-                "DCV broker endpoint not available — /dcv/backend_nlb_dns is unset. "
+                "DCV broker endpoint not available -- /dcv/backend_nlb_dns is unset. "
                 "Is the cluster running in high-scale mode?"
             )
         return _val
@@ -288,7 +424,7 @@ class DcvBrokerClient:
             # (Property server:Tag.instance / server:Host.Aws.EC2InstanceId
             # both rejected at runtime). Pre-resolve to the broker's opaque
             # server Id via describeServers, then target with `server:Id`.
-            server_id = self.find_server_id_by_instance(instance_id)
+            server_id = self.find_server_id_by_instance(instance_id=instance_id)
             if not server_id:
                 return SocaResponse(
                     success=False,
@@ -403,35 +539,86 @@ class DcvBrokerClient:
 
     # --- helpers -------------------------------------------------------------
 
-    def find_session_by_name(self, name: str) -> Optional[dict]:
+    def find_session_for_desktop(
+        self,
+        *,
+        name: str,
+        owner: str,
+        instance_id: str,
+        server_id: Optional[str] = None,
+    ) -> Optional[dict]:
         """
-        Look up an existing broker session that "matches" our SOCA session.
-        Returns the broker session record (with Id, State, Owner, ...) or
-        None if no match.
+        The broker session that belongs to ONE desktop, or None.
 
-        Matching falls through two cases:
+        `name` matches either key the broker holds a session under: the Name,
+        which is the SOCA session uuid for a session createSessions registered,
+        or the Id, which is the broker-assigned id for those and the SOCA uuid
+        for one created locally on the host by socadcv.service at boot. The
+        record must also sit on the DCV server registered for `instance_id` and
+        carry `owner`. A session Id is chosen by whoever creates the session and
+        describeSessions spans every registered server, so a record matched on
+        the key alone can be one another host published under this uuid.
 
-        1. Sessions created via broker.createSessions get a broker-assigned
-           Id and we set Name=<our SOCA session_uuid>. Match by Name.
-        2. Sessions created locally on the DCV host (e.g. by socadcv.service
-           running `dcv create-session ... <SOCA-UUID>` at boot) get
-           Id=<SOCA-UUID> and Name="" when the SM agent reports them up.
-           Match by Id == name.
+        Makes a create idempotent across watcher cycles: a session a previous
+        cycle registered is recovered rather than duplicated, which the broker
+        would refuse with "no dcv server found for placement" once the server is
+        SERVER_FULL with the existing session.
 
-        Used to make `create_session` idempotent across watcher cycles --
-        if a previous cycle (or the local DCV server bootstrap) already
-        registered the session, we recover the broker handle without
-        trying to create a duplicate (which would fail with
-        "no dcv server found for placement" because the server is
-        SERVER_FULL with the existing session).
+        None when the key, owner or instance is unknown, when the desktop's
+        server is not registered with the broker, or when no record satisfies
+        both conditions. A caller that gets None registers its own session
+        rather than adopting one.
+
+        A live record wins over a terminal one carrying the same key, which the
+        broker can report together for a few seconds after a teardown.
         """
+        _name = _as_text(value=name or "").strip()
+        _owner = _as_text(value=owner or "").strip()
+        _instance_id = _as_text(value=instance_id or "").strip()
+        if not _name or not _owner or not _instance_id:
+            return None
+
+        _server_id = server_id or self.find_server_id_by_instance(
+            instance_id=_instance_id
+        )
+        if not _server_id:
+            return None
+
         result = self.describe_sessions()
         if not result.success:
             return None
+
+        _terminal_match = None
         for session in (result.message or {}).get("Sessions", []):
-            if session.get("Name") == name or session.get("Id") == name:
+            if session.get("Name") != _name and session.get("Id") != _name:
+                continue
+            if not broker_session_owner_matches(session=session, owner=_owner):
+                logger.warning(
+                    "DcvBrokerClient: broker session %r carries owner %r, not %r; "
+                    "not adopting it onto %s",
+                    _name,
+                    session.get("Owner"),
+                    _owner,
+                    _instance_id,
+                )
+                continue
+            if not broker_session_on_server(
+                session=session, server_id=_server_id, instance_id=_instance_id
+            ):
+                logger.warning(
+                    "DcvBrokerClient: broker session %r sits on server %r, not on "
+                    "%r (%s); not adopting it",
+                    _name,
+                    (session.get("Server") or {}).get("Id"),
+                    _server_id,
+                    _instance_id,
+                )
+                continue
+            if (session.get("State") or "").upper() not in TERMINAL_SESSION_STATES:
                 return session
-        return None
+            if _terminal_match is None:
+                _terminal_match = session
+        return _terminal_match
 
     def find_server_id_by_instance(self, instance_id: str) -> Optional[str]:
         """
@@ -450,11 +637,10 @@ class DcvBrokerClient:
         result = self.describe_servers()
         if not result.success:
             return None
-        for server in (result.message or {}).get("Servers", []):
-            host_aws = (server.get("Host") or {}).get("Aws") or {}
-            if host_aws.get("EC2InstanceId") == instance_id:
-                return server.get("Id")
-        return None
+        server = broker_server_for_instance(
+            servers=(result.message or {}).get("Servers", []), instance_id=instance_id
+        )
+        return server.get("Id") if server else None
 
     def is_server_ready(self, instance_id: str) -> bool:
         """True if a DCV server matching this instance (by live
@@ -463,8 +649,7 @@ class DcvBrokerClient:
         result = self.describe_servers()
         if not result.success:
             return False
-        for server in (result.message or {}).get("Servers", []):
-            host_aws = (server.get("Host") or {}).get("Aws") or {}
-            if host_aws.get("EC2InstanceId") == instance_id:
-                return server.get("Availability") == "AVAILABLE"
-        return False
+        server = broker_server_for_instance(
+            servers=(result.message or {}).get("Servers", []), instance_id=instance_id
+        )
+        return bool(server) and server.get("Availability") == "AVAILABLE"

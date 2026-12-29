@@ -29,12 +29,9 @@ administrator-controlled state lives on the peer row in `overlay_config` as
 request would have fallen through to bearer, which is the shape that looks like
 it works because the fallback answers.
 
-What a peer actually owns is a PREFIX. `Peer.ula_prefix` is its /64 and
-`Peer.cgn_prefix` its /24, both allocated from the mesh address plan by site_seq,
-so identification is prefix containment rather than an equality match on a single
-address. That is also more correct than an equality match would have been: a
-controller may source from any address inside its own allocation, and an equality
-match against one recorded address would refuse the others.
+A peer is identified by its controller address, the first address of its
+`Peer.ula_prefix` /64 or `Peer.cgn_prefix` /24. This cluster's own row is never a
+match, so a local process cannot reach the sidecar as a peer.
 
 CACHING. Keyed on the source address with a short TTL, because this runs on every
 P2P request and the alternative is a mesh read per request. Only a POSITIVE
@@ -99,14 +96,12 @@ def trust_wg_source_ip_enabled() -> bool:
 
 def _owns(peer, address) -> bool:
     """
-    Whether `address` falls inside either prefix allocated to `peer`.
+    Whether `address` is the peer's controller address in either of its prefixes.
 
-    Both prefixes are checked because the mesh assigns each cluster one of each,
-    a ULA /64 and a CGN /24, and which one a controller sources from depends on
-    the route the sender picked. A malformed prefix on a row is skipped rather
-    than raising: one corrupt peer row must not make every other peer
-    unidentifiable, which is the same posture `ddb_client.query_mesh` takes on a
-    row it cannot validate.
+    Only the controller carries a mesh address, so any other address inside the
+    peer's /24 or /64 is not that peer. A malformed prefix on a row is skipped
+    rather than raising, so one corrupt row cannot make every other peer
+    unidentifiable.
     """
     for prefix in (peer.ula_prefix, peer.cgn_prefix):
         if not prefix:
@@ -125,7 +120,7 @@ def _owns(peer, address) -> bool:
         # IPv6Network is False - so a version check here would be dead code that
         # reads as protection. An earlier draft had one; a probe showed removing
         # it changed no behaviour, which is what says it was never doing anything.
-        if address in network:
+        if address == network.network_address + 1:
             return True
     return False
 
@@ -158,7 +153,11 @@ def peer_cluster_for_source_ip(source_ip: Optional[str]) -> Optional[str]:
     # The one copy of this resolution, and the one that distinguishes an unbound
     # cluster from an unreadable config store. A local copy is what drifted in
     # the prototype and what an invariant in this package now forbids.
-    from api.v1.mesh._context import MeshContextError, resolve_mesh_id
+    from api.v1.mesh._context import (
+        MeshContextError,
+        resolve_mesh_id,
+        resolve_self_cluster_id,
+    )
 
     try:
         mesh_id = resolve_mesh_id()
@@ -167,6 +166,12 @@ def peer_cluster_for_source_ip(source_ip: Optional[str]) -> Optional[str]:
             f"cannot resolve this cluster's mesh binding, so the source address "
             f"cannot be attributed to a peer: {e}"
         ) from e
+
+    self_cluster_id = resolve_self_cluster_id()
+    if not self_cluster_id:
+        raise PeerLookupUnavailable(
+            "cannot resolve this cluster's id, so its own address cannot be excluded"
+        )
 
     # Through the daemon's typed layer rather than a boto3 resource of our own.
     # That module pins a region and can carry a cross-account assumed role, and
@@ -177,17 +182,64 @@ def peer_cluster_for_source_ip(source_ip: Optional[str]) -> Optional[str]:
     from overlay_daemon import ddb_client
 
     try:
-        peers, _meta = ddb_client.query_mesh(mesh_id)
+        peers, meta = ddb_client.query_mesh(mesh_id=mesh_id)
     except ddb_client.DDBQueryError as e:
         raise PeerLookupUnavailable(
             f"cannot read the mesh peer rows, so the source address cannot be "
             f"attributed to a peer: {e}"
         ) from e
 
-    from overlay_daemon.models import Lifecycle
+    # A missing or unreadable mesh metadata row is UNEVALUABLE, not a confirmed
+    # absence: without it the address plan cannot be re-derived, so no row can be
+    # validated. Raise rather than fall through to None, which this module
+    # reserves for "the read succeeded and no active peer owns this address". Any
+    # member can delete that row, so demoting its absence to "no peer" would turn
+    # a structural gap into a permanent-sounding answer.
+    if meta is None:
+        raise PeerLookupUnavailable(
+            "the mesh metadata row is missing or unreadable, so the source address "
+            "cannot be attributed to a peer"
+        )
 
+    from collections import Counter
+
+    from overlay_daemon.models import Lifecycle
+    from overlay_daemon.peer_validation import validate_peer_plan
+
+    # A peer row is only trustworthy for source-IP attribution if its prefixes are
+    # this peer's actual slot in the mesh address plan. Without this a row carrying
+    # cgn_prefix=0.0.0.0/0 or ula_prefix=::/0 would make _owns() true for every
+    # source address, so the writer of that row could be attributed any other
+    # cluster's identity. Re-derived from the mesh metadata, never read from the row.
+    _valid = []
     for peer in peers:
-        if peer.lifecycle != Lifecycle.ACTIVE:
+        if peer.lifecycle != Lifecycle.ACTIVE or peer.cluster_id == self_cluster_id:
+            continue
+        _check = validate_peer_plan(peer=peer, meta=meta)
+        if _check.success is not True:
+            logger.warning(
+                "peer auth: ignoring cluster_id=%s, its row does not match the "
+                "mesh address plan (%s)",
+                peer.cluster_id,
+                _check.message,
+            )
+            continue
+        _valid.append(peer)
+
+    # Two ACTIVE rows sharing a site_seq derive the same slot, so attribution would
+    # be order-dependent: a row written for a victim's slot could resolve to a
+    # different cluster_id. Mirror the renderer and resolve an ambiguous slot to no
+    # peer rather than an arbitrary one.
+    _seq_counts = Counter(p.site_seq for p in _valid)
+
+    for peer in _valid:
+        if _seq_counts[peer.site_seq] > 1:
+            logger.warning(
+                "peer auth: ignoring cluster_id=%s, site_seq %s collides with "
+                "another active row, so the slot is ambiguous",
+                peer.cluster_id,
+                peer.site_seq,
+            )
             continue
         if not _owns(peer, address):
             continue

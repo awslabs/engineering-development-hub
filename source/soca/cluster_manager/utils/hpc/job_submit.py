@@ -8,9 +8,6 @@ import os
 import sys
 import pathlib
 from typing import Optional
-import random
-import string
-import shutil
 from utils.response import SocaResponse
 from utils.subprocess_client import SocaSubprocessClient
 from utils.datamodels.hpc.scheduler import get_schedulers
@@ -34,11 +31,183 @@ from utils.hpc.job_dependencies import (
 )
 import shlex
 import pwd
+import errno
+import secrets
+import stat
 
 from utils.error import SocaError
+from utils.validators import Validators
 import base64
 
 logger = logging.getLogger("soca_logger")
+
+
+# Job script file: written as root into a user-controlled directory, so every operation goes
+# through an open directory descriptor (O_NOFOLLOW, ownership checks), never a path a user
+# could swap for a symlink.
+
+def _real_path(fd: int) -> str:
+    """Where an open file or directory really is (Linux)."""
+    return os.readlink(f"/proc/self/fd/{fd}")
+
+
+def _open_default_output_folder(user_info) -> SocaResponse:
+    """
+    Open (creating it if needed) <home>/soca_job_output. Returns SocaResponse(message=dir_fd).
+    The folder must be a real directory owned by the user; it is then set to 0700 and the
+    user's owner and group, through the descriptor.
+    """
+    try:
+        # The home directory entry itself sits in a root-owned parent, so the user cannot swap it.
+        _home_fd = os.open(user_info.pw_dir, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as err:
+        return SocaError.GENERIC_ERROR(helper=f"Unable to open home directory {user_info.pw_dir}: {err.strerror}")
+
+    try:
+        try:
+            os.mkdir("soca_job_output", 0o700, dir_fd=_home_fd)
+            _created = True
+        except FileExistsError:
+            _created = False
+        except OSError as err:
+            # Permission denied, read-only filesystem, disk full or quota exceeded, ...
+            logger.error(
+                "Unable to create %s/%s for %s: %s",
+                user_info.pw_dir,
+                "soca_job_output",
+                user_info.pw_name,
+                err,
+            )
+            return SocaError.GENERIC_ERROR(
+                helper=f"Unable to create {user_info.pw_dir}/soca_job_output: {err.strerror}"
+            )
+        try:
+            # O_NOFOLLOW: a symlink named soca_job_output is refused, never followed.
+            _dir_fd = os.open(
+                "soca_job_output",
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=_home_fd,
+            )
+        except OSError as err:
+            if err.errno in (errno.ELOOP, errno.ENOTDIR):
+                logger.error(
+                    "Refusing %s/%s for %s: it is a symlink or not a directory",
+                    user_info.pw_dir,
+                    "soca_job_output",
+                    user_info.pw_name,
+                )
+                return SocaError.GENERIC_ERROR(
+                    helper=f"{user_info.pw_dir}/soca_job_output must be a real directory, not a symlink or a file. Remove or rename it and submit again."
+                )
+            return SocaError.GENERIC_ERROR(
+                helper=f"Unable to open {user_info.pw_dir}/soca_job_output: {err.strerror}"
+            )
+    finally:
+        os.close(_home_fd)
+
+    try:
+        _owner_uid = os.fstat(_dir_fd).st_uid
+    except OSError as err:
+        os.close(_dir_fd)
+        return SocaError.GENERIC_ERROR(helper=f"Unable to inspect {user_info.pw_dir}/soca_job_output: {err.strerror}")
+
+    # An existing folder must already be the user's: root never takes ownership of a directory
+    # it did not create.
+    if not _created and not Validators.is_int_equal(value=_owner_uid, other=user_info.pw_uid):
+        os.close(_dir_fd)
+        logger.error("Refusing %s/soca_job_output: not owned by %s", user_info.pw_dir, user_info.pw_name)
+        return SocaError.GENERIC_ERROR(
+            helper=f"{user_info.pw_dir}/soca_job_output is not owned by {user_info.pw_name}"
+        )
+
+    try:
+        if _created:
+            os.fchown(_dir_fd, user_info.pw_uid, user_info.pw_gid)
+        os.fchmod(_dir_fd, 0o700)
+    except OSError as err:
+        os.close(_dir_fd)
+        logger.error("Unable to set ownership of the job output folder for %s: %s", user_info.pw_name, err)
+        return SocaError.GENERIC_ERROR(helper=f"Unable to use the job output folder: {err.strerror}")
+    return SocaResponse(success=True, message=_dir_fd)
+
+
+def _open_submit_directory(submit_directory: str, user_info) -> SocaResponse:
+    """
+    Open a user-chosen submit directory and authorize where it really is: the user must be able
+    to write there. Returns SocaResponse(message=dir_fd).
+    """
+    try:
+        _dir_fd = os.open(os.path.realpath(submit_directory), os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as err:
+        return SocaError.GENERIC_ERROR(helper=f"Unable to open {submit_directory}: {err.strerror}")
+    try:
+        _real = _real_path(fd=_dir_fd)
+    except OSError as err:
+        os.close(_dir_fd)
+        return SocaError.GENERIC_ERROR(helper=f"Unable to resolve {submit_directory}: {err.strerror}")
+
+    # `is not True`: anything other than an explicit True (False, an error tuple) is a denial.
+    if check_user_permission(path=_real, permissions=Permissions.WRITE, user=user_info.pw_name) is not True:
+        os.close(_dir_fd)
+        return SocaError.GENERIC_ERROR(
+            helper=f"User {user_info.pw_name} does not have WRITE permission on {submit_directory}"
+        )
+    return SocaResponse(success=True, message=_dir_fd)
+
+
+def _write_job_script(user_info, content: str, submit_directory: str = None, file_prefix: str = "job_submit") -> SocaResponse:
+    """
+    Write content as a new job script owned by the user (mode 0700), in submit_directory or in
+    ~/soca_job_output by default, named <file_prefix>_<random>.sh. user_info is the user's pwd
+    entry (pwd.getpwnam()).
+
+    Returns SocaResponse(message=<absolute path of the script>), the path the scheduler should
+    run (as the user), or a SocaError.
+    """
+    if submit_directory is None:
+        _directory = _open_default_output_folder(user_info=user_info)
+    else:
+        _directory = _open_submit_directory(submit_directory=submit_directory, user_info=user_info)
+    if _directory.get("success") is False:
+        return _directory
+    _dir_fd = _directory.get("message")
+
+    _script_name = f"{file_prefix}_{secrets.token_hex(10)}.sh"
+    try:
+        _directory_path = _real_path(fd=_dir_fd)
+        # O_EXCL never opens an existing file or symlink; O_NOFOLLOW makes that explicit.
+        _fd = os.open(
+            _script_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o700,
+            dir_fd=_dir_fd,
+        )
+    except OSError as err:
+        os.close(_dir_fd)
+        return SocaError.GENERIC_ERROR(helper=f"Unable to create the job script: {err.strerror}")
+
+    try:
+        try:
+            # Owner and mode first: root never leaves user content in a root-owned file.
+            os.fchown(_fd, user_info.pw_uid, user_info.pw_gid)
+            os.fchmod(_fd, 0o700)
+            with os.fdopen(_fd, "w") as _script:
+                _fd = None
+                _script.write(content)
+        except OSError as err:
+            if _fd is not None:
+                os.close(_fd)
+            try:
+                os.unlink(_script_name, dir_fd=_dir_fd)
+            except OSError:
+                pass
+            return SocaError.GENERIC_ERROR(helper=f"Unable to write the job script: {err.strerror}")
+    finally:
+        os.close(_dir_fd)
+
+    _script_path = os.path.join(_directory_path, _script_name)
+    logger.info("Job script for %s written to %s", user_info.pw_name, _script_path)
+    return SocaResponse(success=True, message=_script_path)
 
 
 class SocaHpcJobSubmit:
@@ -233,14 +402,9 @@ class SocaHpcJobSubmit:
                 helper=f"Unknown error trying to read base64 payload {err}, {exc_type}, {fname}, {exc_tb.tb_lineno}"
             )
 
-        logger.debug(f"Job payload: {_plain_payload}")
+        logger.debug("Job payload: %s", _plain_payload)
 
         try:
-            _random_id = "".join(
-                random.choice(string.ascii_letters + string.digits) for _i in range(20)
-            )
-            _job_submit_file = f"job_submit_{_random_id}.sh"
-
             try:
                 _user_info = pwd.getpwnam(self._user)
             except Exception as err:
@@ -251,56 +415,17 @@ class SocaHpcJobSubmit:
                     helper=f"Unable to get user info for {self._user}. Check logs for more details."
                 )
 
-            if submit_directory is None:
-                _user_home = _user_info.pw_dir
-                _job_submit_folder = f"{_user_home}/soca_job_output"
-                _job_submit_script_path = f"{_job_submit_folder}/{_job_submit_file}"
-                logger.info(
-                    f"submit_directory not specified. Job script path will be stored on {_job_submit_script_path}, creating it ... "
-                )
-                os.makedirs(_job_submit_folder, exist_ok=True)
-                logger.debug(
-                    f"Applying 0o700 permission to {_job_submit_folder} and correct chown"
-                )
-                os.chmod(_job_submit_folder, 0o700)
-                shutil.chown(
-                    _job_submit_folder, user=_user_info.pw_name, group=_user_info.pw_gid
-                )
-            else:
-                logger.info(
-                    f"Using {submit_directory=}, checking if {self._user} has write permissions"
-                )
-                if (
-                    check_user_permission(
-                        path=submit_directory,
-                        permissions=Permissions.WRITE,
-                        user=self._user,
-                    )
-                    is False
-                ):
-                    return SocaError.GENERIC_ERROR(
-                        helper=f"User {self._user} does not have WRITE permission on {submit_directory=}"
-                    )
-                else:
-                    _job_submit_folder = f"{submit_directory}"
-                    _job_submit_script_path = f"{_job_submit_folder}/{_job_submit_file}"
-
-            logger.info(
-                f"Job Submit Script Path: {_job_submit_script_path}, creating file "
+            # Written relative to verified directory descriptors (see _write_job_script):
+            # a symlinked soca_job_output or submit_directory cannot redirect these root operations.
+            _write_script = _write_job_script(
+                user_info=_user_info,
+                content=_plain_payload,
+                submit_directory=submit_directory,
+                file_prefix="job_submit",
             )
-
-            _fd = os.open(
-                _job_submit_script_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700
-            )
-            with os.fdopen(_fd, "w") as text_file:
-                text_file.write(_plain_payload)
-                # fchown/fchmod on the fd, not the path -- a symlink swapped in after close can't redirect the root op.
-                os.fchown(text_file.fileno(), _user_info.pw_uid, _user_info.pw_gid)
-                os.fchmod(text_file.fileno(), 0o700)
-
-            logger.info(
-                f"{_job_submit_script_path} created successfully, applying correct permissions"
-            )
+            if _write_script.get("success") is False:
+                return _write_script
+            _job_submit_script_path = _write_script.get("message")
 
             logger.info(f"About to submit job via {_job_submit_script_path}")
             _submit_request = self.submit_script_path(
@@ -685,14 +810,9 @@ class SocaShellScriptSubmit:
                 helper=f"Unknown error trying to read base64 payload {err}, {exc_type}, {fname}, {exc_tb.tb_lineno}"
             )
 
-        logger.debug(f"Script payload: {_plain_payload}")
+        logger.debug("Script payload: %s", _plain_payload)
 
         try:
-            _random_id = "".join(
-                random.choice(string.ascii_letters + string.digits) for _i in range(20)
-            )
-            _job_submit_file = f"script_submit_{_random_id}.sh"
-
             try:
                 _user_info = pwd.getpwnam(self._user)
             except Exception as err:
@@ -703,56 +823,17 @@ class SocaShellScriptSubmit:
                     helper=f"Unable to get user info for {self._user}. Check logs for more details."
                 )
 
-            if submit_directory is None:
-                _user_home = _user_info.pw_dir
-                _job_submit_folder = f"{_user_home}/soca_job_output"
-                _job_submit_script_path = f"{_job_submit_folder}/{_job_submit_file}"
-                logger.info(
-                    f"submit_directory not specified. Job script path will be stored on {_job_submit_script_path}, creating it ... "
-                )
-                os.makedirs(_job_submit_folder, exist_ok=True)
-                logger.debug(
-                    f"Applying 0o700 permission to {_job_submit_folder} and correct chown"
-                )
-                os.chmod(_job_submit_folder, 0o700)
-                shutil.chown(
-                    _job_submit_folder, user=_user_info.pw_name, group=_user_info.pw_gid
-                )
-            else:
-                logger.info(
-                    f"Using {submit_directory=}, checking if {self._user} has write permissions"
-                )
-                if (
-                    check_user_permission(
-                        path=submit_directory,
-                        permissions=Permissions.WRITE,
-                        user=self._user,
-                    )
-                    is False
-                ):
-                    return SocaError.GENERIC_ERROR(
-                        helper=f"User {self._user} does not have WRITE permission on {submit_directory=}"
-                    )
-                else:
-                    _job_submit_folder = f"{submit_directory.rstrip('/')}"
-                    _job_submit_script_path = f"{_job_submit_folder}/{_job_submit_file}"
-
-            logger.info(
-                f"Job Submit Script Path: {_job_submit_script_path}, creating file "
+            # Written relative to verified directory descriptors (see _write_job_script):
+            # a symlinked soca_job_output or submit_directory cannot redirect these root operations.
+            _write_script = _write_job_script(
+                user_info=_user_info,
+                content=_plain_payload,
+                submit_directory=submit_directory,
+                file_prefix="script_submit",
             )
-
-            _fd = os.open(
-                _job_submit_script_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700
-            )
-            with os.fdopen(_fd, "w") as text_file:
-                text_file.write(_plain_payload)
-                # fchown/fchmod on the fd, not the path -- a symlink swapped in after close can't redirect the root op.
-                os.fchown(text_file.fileno(), _user_info.pw_uid, _user_info.pw_gid)
-                os.fchmod(text_file.fileno(), 0o700)
-
-            logger.info(
-                f"{_job_submit_script_path} created successfully, applying correct permissions"
-            )
+            if _write_script.get("success") is False:
+                return _write_script
+            _job_submit_script_path = _write_script.get("message")
 
             logger.info(f"About to submit script via {_job_submit_script_path}")
             _submit_request = SocaSubprocessClient(

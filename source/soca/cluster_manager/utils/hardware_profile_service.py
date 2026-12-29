@@ -156,7 +156,8 @@ def create_hardware_profile(
     except Exception as err:
         db.session.rollback()
         return SocaError.DB_ERROR(
-            helper=f"Failed to create HardwareProfile due to {err}"
+            query="INSERT hardware_profiles",
+            helper=f"Failed to create HardwareProfile due to {err}",
         )
     return SocaResponse(success=True, message=_hp_as_dict(hp))
 
@@ -210,7 +211,8 @@ def update_hardware_profile(hp_id: int, updated_by: str, **fields) -> SocaRespon
     except Exception as err:
         db.session.rollback()
         return SocaError.DB_ERROR(
-            helper=f"Failed to update HardwareProfile {hp_id} due to {err}"
+            query="UPDATE hardware_profiles",
+            helper=f"Failed to update HardwareProfile {hp_id} due to {err}",
         )
     return SocaResponse(success=True, message=_hp_as_dict(hp))
 
@@ -235,7 +237,8 @@ def deactivate_hardware_profile(hp_id: int, deactivated_by: str) -> SocaResponse
     except Exception as err:
         db.session.rollback()
         return SocaError.DB_ERROR(
-            helper=f"Failed to deactivate HardwareProfile {hp_id} due to {err}"
+            query="UPDATE hardware_profiles SET is_active=false",
+            helper=f"Failed to deactivate HardwareProfile {hp_id} due to {err}",
         )
     return SocaResponse(success=True, message="Deactivated")
 
@@ -260,7 +263,8 @@ def _bind(model, obj_id: int, hp_id, updated_by: str, label: str) -> SocaRespons
     except Exception as err:
         db.session.rollback()
         return SocaError.DB_ERROR(
-            helper=f"Failed to bind HardwareProfile to {label} {obj_id} due to {err}"
+            query=f"UPDATE {label} SET hardware_profile_id",
+            helper=f"Failed to bind HardwareProfile to {label} {obj_id} due to {err}",
         )
     return SocaResponse(success=True, message=f"{label} binding updated")
 

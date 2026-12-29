@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Golden Image Publish — async orchestrator.
+Golden Image Publish -- async orchestrator.
 
 The publish endpoint creates a PENDING SoftwareStackVersion row synchronously
 and returns immediately. This module runs the slow work (sysprep verify/auto-

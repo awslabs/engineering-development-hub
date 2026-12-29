@@ -16,7 +16,12 @@ from flask_restful import Resource, reqparse
 import logging
 from decorators import admin_api, restricted_api, private_api, feature_flag
 from datetime import datetime, timezone
-from models import db, SoftwareStacks, HardwareProfiles
+from models import (
+    db,
+    SoftwareStacks,
+    HardwareProfiles,
+    VirtualDesktopCapacityGroups,
+)
 import math
 import utils.aws.boto3_wrapper as utils_boto3
 import utils.aws.ec2_helper as ec2_helper
@@ -24,11 +29,13 @@ from utils.aws.ssm_helper import get_ami_id_from_alias
 from utils.error import SocaError
 from utils.cast import SocaCastEngine
 from utils.response import SocaResponse
+from helpers.launch_tenancy import is_windows_client_base_os
+from utils.aws.ami_firmware import NO_FIRMWARE_CONSTRAINT, ami_firmware_requirements
 from helpers.vdi_root_volume import ami_root_snapshot_size
 from flask import request
 from flask_babel import gettext as _
 import base64
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import joinedload, selectinload
 
 
 logger = logging.getLogger("soca_logger")
@@ -87,7 +94,7 @@ class SoftwareStacksManager(Resource):
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
               example: "admin.user"
-            description: SOCA username for authentication (must be admin)
+            description: EDH username for authentication (must be admin)
           - in: header
             name: X-EDH-TOKEN
             required: true
@@ -95,7 +102,7 @@ class SoftwareStacksManager(Resource):
               type: string
               minLength: 1
               example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-            description: SOCA authentication token
+            description: EDH authentication token
           - in: query
             name: software_stack_id
             required: false
@@ -162,7 +169,7 @@ class SoftwareStacksManager(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA authentication using username and token headers
+              description: EDH authentication using username and token headers
         """
         parser = reqparse.RequestParser()
         parser.add_argument("software_stack_id", type=str, location="args")
@@ -170,9 +177,28 @@ class SoftwareStacksManager(Resource):
         _software_stack_info = {}
         logger.debug("List all DCV Software Stacks available")
         if args["software_stack_id"] is None:
-            _list_software_stacks = SoftwareStacks.query.filter_by(
-                is_active=True
-            ).options(joinedload(SoftwareStacks.projects))
+            # ORDER BY is not cosmetic here. Without it Postgres returns rows
+            # in heap order, and an UPDATE writes a NEW physical row version,
+            # so any edit silently reshuffles the list: after a backfill wrote
+            # the firmware columns, the ids came back as
+            # [1..8, 10, 9, 17, 18, 12, 13, 14, 20, 11, 15, 16, 19] and the
+            # admin dropdown showed stack 20 in the middle. Sorting by id
+            # matches the "ID: n - name" label the dropdown renders.
+            # capacity_groups, their entries and launch_policy all load lazily,
+            # and as_dict() reads all three, so without these the serializer
+            # issues two statements per stack. Measured on a 19-stack cluster:
+            # 42 SELECTs and 61ms, against 5 and 10ms with them.
+            _list_software_stacks = (
+                SoftwareStacks.query.filter_by(is_active=True)
+                .options(
+                    joinedload(SoftwareStacks.projects),
+                    selectinload(SoftwareStacks.capacity_groups).selectinload(
+                        VirtualDesktopCapacityGroups.entries
+                    ),
+                    selectinload(SoftwareStacks.launch_policy),
+                )
+                .order_by(SoftwareStacks.id)
+            )
         else:
             if (
                 _software_stack_id := SocaCastEngine(
@@ -181,7 +207,13 @@ class SoftwareStacksManager(Resource):
             ).get("success") is True:
                 _list_software_stacks = SoftwareStacks.query.filter_by(
                     id=_software_stack_id.get("message"), is_active=True
-                ).options(joinedload(SoftwareStacks.projects))
+                ).options(
+                    joinedload(SoftwareStacks.projects),
+                    selectinload(SoftwareStacks.capacity_groups).selectinload(
+                        VirtualDesktopCapacityGroups.entries
+                    ),
+                    selectinload(SoftwareStacks.launch_policy),
+                )
             else:
                 return SocaError.GENERIC_ERROR(
                     helper="software_stack_id does not seems to be a valid integer"
@@ -223,7 +255,7 @@ class SoftwareStacksManager(Resource):
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
               example: "admin.user"
-            description: SOCA username for authentication (must be admin)
+            description: EDH username for authentication (must be admin)
           - in: header
             name: X-EDH-TOKEN
             required: true
@@ -231,7 +263,7 @@ class SoftwareStacksManager(Resource):
               type: string
               minLength: 1
               example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:
@@ -310,7 +342,7 @@ class SoftwareStacksManager(Resource):
                       example: true
                     message:
                       type: string
-                      example: "ami-12345678 registered successfully in SOCA as Ubuntu Desktop 20.04"
+                      example: "ami-12345678 registered successfully in EDH as Ubuntu Desktop 20.04"
           '400':
             description: Invalid request parameters
           '401':
@@ -327,7 +359,7 @@ class SoftwareStacksManager(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA authentication using username and token headers
+              description: EDH authentication using username and token headers
         """
         parser = reqparse.RequestParser()
         parser.add_argument("ami_id", type=str, location="form")
@@ -375,6 +407,23 @@ class SoftwareStacksManager(Resource):
                 image_label=_stack_name,
                 helper=f"Invalid launch_tenancy {_launch_tenancy}, must be default, dedicated or host",
             ).as_flask()
+
+        # A Windows client OS is normally licensed per user through a VDA E3/E5
+        # subscription, and Microsoft's terms for that route require dedicated
+        # infrastructure. Whether a given customer's agreement requires it is a
+        # fact about their license, not about this AMI or this cluster, so warn
+        # the administrator and let them decide rather than refusing the stack.
+        if (
+            is_windows_client_base_os(base_os=_ami_base_os)
+            and _launch_tenancy.lower() == "default"
+        ):
+            logger.warning(
+                f"Software stack {_stack_name} ({_ami_id}) registers base OS "
+                f"{_ami_base_os} with launch_tenancy 'default' (shared). A Windows "
+                "client OS licensed through VDA requires dedicated infrastructure "
+                "under Microsoft's terms; confirm this is permitted by your own "
+                "license agreement."
+            )
 
         # Remove launch_host if we are not in host mode
         if _launch_tenancy.lower() not in {"host"}:
@@ -445,14 +494,14 @@ class SoftwareStacksManager(Resource):
         else:
             _ami_alias = None
 
-        _get_image = ec2_helper.describe_images(image_ids=[_ami_id])
+        _get_image = ec2_helper.describe_trusted_image(image_id=_ami_id)
         logger.debug(f"API response - AMI {_ami_id}: {_get_image}")
 
         if _get_image.get("success") is False:
             return SocaError.IMAGE_REGISTER_ERROR(
                 image_id=_ami_id,
                 image_label=_stack_name,
-                helper=f"{_ami_id} is not available in AWS account. If you just created it, make sure the state of the image is 'available' on the AWS console",
+                helper=f"{_get_image.get('message')}",
             ).as_flask()
         else:
             _image_details = _get_image.get("message")
@@ -487,6 +536,9 @@ class SoftwareStacksManager(Resource):
                 root_size = math.ceil(_ami_root_size)
 
             _ami_arch = _image_details["Images"][0].get("Architecture")
+            _ami_firmware = ami_firmware_requirements(
+                image=_image_details["Images"][0]
+            ).get("message", default_if_false=NO_FIRMWARE_CONSTRAINT)
 
             # thumbnail
             if _thumbnail is None:
@@ -545,6 +597,8 @@ class SoftwareStacksManager(Resource):
                 os_family=_family,
                 stack_name=_stack_name,
                 ami_arch=_ami_arch,
+                ami_boot_mode=_ami_firmware["boot_mode"],
+                ami_tpm_support=_ami_firmware["tpm_support"],
                 virtual_desktop_profile_id=_virtual_desktop_profile_id,
                 is_active=True,
                 ami_root_disk_size=root_size,
@@ -570,7 +624,7 @@ class SoftwareStacksManager(Resource):
 
             return SocaResponse(
                 success=True,
-                message=f"{_ami_id} registered successfully in SOCA as {_stack_name} {_extra_logging}",
+                message=f"{_ami_id} registered successfully in EDH as {_stack_name} {_extra_logging}",
             ).as_flask()
 
     @admin_api
@@ -597,7 +651,7 @@ class SoftwareStacksManager(Resource):
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
               example: "admin.user"
-            description: SOCA username for authentication (must be admin)
+            description: EDH username for authentication (must be admin)
           - in: header
             name: X-EDH-TOKEN
             required: true
@@ -605,7 +659,7 @@ class SoftwareStacksManager(Resource):
               type: string
               minLength: 1
               example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:
@@ -636,7 +690,7 @@ class SoftwareStacksManager(Resource):
                       example: true
                     message:
                       type: string
-                      example: "Software Stack removed from SOCA"
+                      example: "Software Stack removed from EDH"
           '400':
             description: Invalid request parameters
           '401':
@@ -653,7 +707,7 @@ class SoftwareStacksManager(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA authentication using username and token headers
+              description: EDH authentication using username and token headers
         """
         parser = reqparse.RequestParser()
         parser.add_argument("software_stack_id", type=str, location="form")
@@ -694,9 +748,9 @@ class SoftwareStacksManager(Resource):
                     helper=f"Unable to deactivate software stack {_software_stack_id} due to {err}",
                 ).as_flask()
 
-            logger.info(f"AMI Label {_software_stack_id} deleted from SOCA")
+            logger.info(f"AMI Label {_software_stack_id} deleted from EDH")
             return SocaResponse(
-                success=True, message=_("Software Stack removed from SOCA")
+                success=True, message=_("Software Stack removed from EDH")
             ).as_flask()
 
         else:
@@ -728,7 +782,7 @@ class SoftwareStacksManager(Resource):
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
               example: "admin.user"
-            description: SOCA username for authentication (must be admin)
+            description: EDH username for authentication (must be admin)
           - in: header
             name: X-EDH-TOKEN
             required: true
@@ -736,7 +790,7 @@ class SoftwareStacksManager(Resource):
               type: string
               minLength: 1
               example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:
@@ -813,7 +867,7 @@ class SoftwareStacksManager(Resource):
                       example: true
                     message:
                       type: string
-                      example: "ami-0abcdef1234567890 updated successfully in SOCA"
+                      example: "ami-0abcdef1234567890 updated successfully in EDH"
           '400':
             description: Invalid request parameters
           '401':
@@ -830,7 +884,7 @@ class SoftwareStacksManager(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA authentication using username and token headers
+              description: EDH authentication using username and token headers
         """
         parser = reqparse.RequestParser()
         parser.add_argument("ami_id", type=str, location="form")
@@ -902,6 +956,21 @@ class SoftwareStacksManager(Resource):
                 helper=f"Invalid launch_tenancy {_launch_tenancy}, must be default, dedicated or host",
             ).as_flask()
 
+        # Same licensing advisory as the create path: warn, do not refuse. The
+        # dedicated-infrastructure requirement belongs to the customer's own
+        # Microsoft agreement, which this code cannot read.
+        if (
+            is_windows_client_base_os(base_os=_ami_base_os)
+            and _launch_tenancy.lower() == "default"
+        ):
+            logger.warning(
+                f"Software stack {_software_stack_id} updates base OS "
+                f"{_ami_base_os} to launch_tenancy 'default' (shared). A Windows "
+                "client OS licensed through VDA requires dedicated infrastructure "
+                "under Microsoft's terms; confirm this is permitted by your own "
+                "license agreement."
+            )
+
         # Remove launch_host if we are not in host mode
         if _launch_tenancy.lower() not in {"host"}:
             _launch_host = None
@@ -960,7 +1029,7 @@ class SoftwareStacksManager(Resource):
         else:
             _ami_alias = None
             
-        _get_image = ec2_helper.describe_images(image_ids=[_ami_id])
+        _get_image = ec2_helper.describe_trusted_image(image_id=_ami_id)
         logger.debug(f"API response - AMI {_ami_id}: {_get_image}")
         if _get_image.get("success") is True:
             # Grab the root size from the AMI to make sure our admin-input size is at least that size.
@@ -987,6 +1056,9 @@ class SoftwareStacksManager(Resource):
                 root_size = math.ceil(_ami_root_size)
 
             _ami_arch = _image_details["Images"][0].get("Architecture")
+            _ami_firmware = ami_firmware_requirements(
+                image=_image_details["Images"][0]
+            ).get("message", default_if_false=NO_FIRMWARE_CONSTRAINT)
 
             # thumbnail
             if _thumbnail is not None:
@@ -1020,6 +1092,10 @@ class SoftwareStacksManager(Resource):
                 _software_stack_to_update.ami_id = _ami_id if not _ami_alias else _ami_alias
                 _software_stack_to_update.ami_base_os = _ami_base_os
                 _software_stack_to_update.ami_arch = _ami_arch
+                _software_stack_to_update.ami_boot_mode = _ami_firmware["boot_mode"]
+                _software_stack_to_update.ami_tpm_support = _ami_firmware[
+                    "tpm_support"
+                ]
                 _software_stack_to_update.virtual_desktop_profile_id = (
                     _virtual_desktop_profile_id
                 )
@@ -1061,7 +1137,7 @@ class SoftwareStacksManager(Resource):
 
                 return SocaResponse(
                     success=True,
-                    message=f"{_ami_id} updated successfully in SOCA {_extra_logging}",
+                    message=f"{_ami_id} updated successfully in EDH {_extra_logging}",
                 ).as_flask()
 
             except Exception as err:
@@ -1073,5 +1149,5 @@ class SoftwareStacksManager(Resource):
 
         else:
             return SocaError.GENERIC_ERROR(
-                helper=f"{_ami_id} is not available in AWS account. If you just created it, make sure the state of the image is 'available' on the AWS console",
+                helper=f"{_get_image.get('message')}",
             ).as_flask()

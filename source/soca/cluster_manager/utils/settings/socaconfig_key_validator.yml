@@ -15,8 +15,10 @@ ValidationFunctions:
   EXPECT_LIST_OF_EC2_SUBNET_IDS: &list_of_ec2_subnet_ids 'list_of_ec2_subnet_ids' # Verify if list provides contains only EC2 subnet IDs
   EXPECT_LIST_OF_STRINGS: &list_of_strings 'list_of_strings' # Verify the value is a list where each element is a string
   EXPECT_LIST_OF_GROUP_DNS: &list_of_group_dns 'list_of_group_dns' # Verify the value is a list where each element is a full group DN starting with CN= (e.g. CN=group1,OU=Groups,DC=corp,DC=com)
+  EXPECT_LIST_OF_AMI_OWNERS: &list_of_ami_owners 'list_of_ami_owners' # Verify the value is a list of 12-digit AWS account IDs or the EC2 owner aliases self, amazon, aws-marketplace
   EXPECT_VALID_SSH_KEYPAIR: &valid_ssh_keypair 'valid_ssh_keypair'
   VALIDATE_FEATURE_FLAGS: &validate_feature_flags 'validate_feature_flags'
+  VALIDATE_API_TOKEN_POLICY: &validate_api_token_policy 'validate_api_token_policy' # JSON object with only known API token policy keys
   # A distinguished name. These keys are a resolution chain rather than
   # required values, so an unset one must be tolerated: it is pruned before it
   # reaches SSM, and SSM rejects an empty value outright, so a key in this tree
@@ -78,6 +80,7 @@ configuration:
     AsyncPlacement: *bool
     EnableCapacityReservation: *bool
     EnforceStrictCapacityReservation: *bool
+
     Hpc:
       AllowCustomTags: *bool
       EnableDryRun: *bool
@@ -86,6 +89,7 @@ configuration:
       JoinEphemeralNodesToAD: *bool
       JoinAlwaysOnNodesToAD: *bool
       JoinPCSNodesToAD: *bool
+      ExternalDatastore: *bool
 
     Networking:
       EnableIPv6: *bool
@@ -95,6 +99,13 @@ configuration:
        AllowCustomTags: *bool
        AllowSavedDesktops: *bool
        AllowSpot: *bool
+       AutoEnableHibernation: *bool
+       # Comma-separated base OS values, validated against the capable set by
+       # helpers/vdi_hibernation.auto_enable_base_os() -- which lowercases each
+       # entry and ignores anything AWS has no hibernation-capable AMI for. A
+       # stricter pattern here could only reject a value that function accepts.
+       AutoEnableHibernationBaseOS: *str
+       AutoEnableHyperThreading: *bool
        EnableNestedVirtualization: *bool
        SavedImageRecycleTTLDays: *positive_int
 
@@ -107,6 +118,167 @@ configuration:
       ttl_minutes: *positive_int
       cleanup_retention_days: *positive_int
 
+    # Per-flag overlay over the feature_flags.py code defaults. Enumerated
+    # rather than pattern-matched so edhctl refuses a misspelled flag name,
+    # which the web tier would silently ignore. tests/feature_flag_overlay
+    # fails if this list and FEATURE_FLAGS diverge.
+    VIRTUAL_DESKTOPS:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    TARGET_NODES:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    LOGIN_NODES:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    WEBSHELL:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    CODE_SERVER:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    HPC:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    JOB_CHAIN_SUBMIT_API:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    RUN_REMOTE_COMMAND:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    FILE_BROWSER:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    FILE_LIVE_TAIL:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    USERS_GROUPS_MANAGEMENT:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    CONTAINERS_MANAGEMENT_EKS:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    CONTAINERS_MANAGEMENT_BATCH:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    MY_API_KEY_MANAGEMENT:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    MY_API_TOKENS:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    MY_ACCOUNT_MANAGEMENT:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    ANALYTICS_COST_MANAGEMENT:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    CONFIG_EDITOR:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    PCS:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    AI_ASSISTANT:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    SERVICE_QUOTAS:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    SERVICE_QUOTAS_WRITE:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    GOLDEN_IMAGE_PUBLISH:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    SAVED_DESKTOPS:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    WEBUI_INPUT_HTML_REJECT:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+    HPC_SHELL_INTERPRETER:
+      Enabled: *bool
+      AllowedUsers: *list_of_strings
+      DeniedUsers: *list_of_strings
+      AllowedGroups: *list_of_strings
+      DeniedGroups: *list_of_strings
+
   HPC:
     JobListing:
       VisibilityScope: '^(all|project|owner_only)$'
@@ -117,7 +289,8 @@ configuration:
       MaxStages: *positive_int
       # 0 is meaningful here and means "no limit beyond the stage count", so
       # positive_int would reject the shipped default. Inline rather than a new
-      # anchor because this is the only non-negative integer key today.
+      # anchor, as system/orchestration/capacity_reservation/
+      # activation_settle_seconds also does for its own non-negative range.
       MaxParentsPerStage: '^(0|[1-9]\d*)$'
     # One parameter holding a dict, the same wire format as the HPC/schedulers
     # keys, so it takes a validation function rather than a per-member regex.
@@ -129,10 +302,30 @@ configuration:
     # never goes through this verifier.
     containers:
       apptainer: validate_containers_apptainer
+    Operations:
+      # Days of finished-job history the Operations page reads for its realized
+      # queue-wait panel. A cluster used in bursts needs a longer window, or the
+      # panel correctly reports that nothing was measured. Values outside 1-365
+      # fall back to the shipped default of 7.
+      wait_lookback_days: *positive_int
+    Licenses:
+      # Whether the web tier publishes license availability to the
+      # EDH/Licenses CloudWatch namespace. Default true; the sweep is a no-op
+      # on a cluster with no license daemons configured.
+      metrics_enabled: *bool
+      # Minutes between sweeps. Each sweep is one license-server round trip
+      # per configured feature, so this is a load knob on a server EDH does
+      # not own. Read when the job is registered, so a change takes effect on
+      # the next web tier restart. Values outside 1-60 fall back to 5.
+      metrics_interval_minutes: *positive_int
 
   WebInterface:
     csrf_token_follows_session: *bool
     csrf_token_lifetime_seconds: *positive_int
+    # 0 is meaningful here and disables the hold, so positive_int would
+    # reject a legitimate setting.
+    auth_response_deadline_ms: '^(0|[1-9]\d*)$'
+    auth_response_max_concurrent_holds: *positive_int
     file_tail:
       max_file_size: *positive_int
       max_concurrent_per_user: *positive_int
@@ -142,10 +335,24 @@ configuration:
       poll_interval_ms: *positive_int
       initial_tail_bytes: *positive_int
       chunk_size: *positive_int
+    Sso:
+      enabled: *bool
+      allow_password_fallback: *bool
+      issuer: *url
+      client_id: *str
+      client_secret_secret_arn: '^$|^arn:[a-z0-9-]+:secretsmanager:[a-z0-9-]+:\d{12}:secret:.+$'
+      redirect_uri: *url
+      scopes: *str
+      username_claim: *str
+      username_claim_strip_domain: *bool
+      username_claim_require_verified: *bool
+      username_claim_domains: '^$|^none$|^\s*@?[A-Za-z0-9.-]+\.[A-Za-z]{2,}(\s*,\s*@?[A-Za-z0-9.-]+\.[A-Za-z]{2,})*\s*$'
   FileBrowser:
     TransferEngine: '^(v1|v2)$'
     StagingDirectory: '^/[a-zA-Z0-9_./-]+$'
     ZipStagingDirectory: '^/[a-zA-Z0-9_./-]+$'
+  Images:
+    AllowedAmiOwners: *list_of_ami_owners
   BaseImageAcceleration:
     Enabled: '^(true|false)$'
     Priority: '^[A-Za-z0-9_,:\[\]\{\}" ]*$'
@@ -161,7 +368,6 @@ configuration:
   ComputeNodeIAMRole: *valid_iam_role
   ControllerIAMRole: *valid_iam_role
   ControllerSecurityGroup: '^sg-[0-9a-fz]{8,17}$'
-  DCVAllowPreviousGenerations: *bool
   DCVDefaultVersion: *str
   LoadBalancerDNSName: *str
   FileSystems:
@@ -177,6 +383,7 @@ configuration:
     svm_netbios_name: '^[A-Za-z0-9-]{1,15}$'
     svm_organizational_unit: '((?:[a-zA-Z]+\s*=\s*[^,+=<>#;]+)(?:\+[a-zA-Z]+\s*=\s*[^,+=<>#;]+)*)'
     svm_file_system_administrators_group: *str
+    svm_service_account_secret_arn: '^arn:[a-z0-9-]+:secretsmanager:[a-z0-9-]+:\d{12}:secret:\S+$'
   OSDomainEndpoint: *str
   Integrity:
     # Fatality for integrity findings. Vocabulary intentionally reuses
@@ -187,12 +394,32 @@ configuration:
     on_validation_failure: '^(ignore|warn|exit)$'
   AnalyticsEngine: '^(opensearch|opensearch_serverless|aoss_serverless|elasticsearch)$'
   Analytics:
+    # Days of scheduler accounting history each hourly job_tracking run parses.
+    # Default 3. Raising it is how an older accounting day reaches the index,
+    # but the script runs hourly and issues one dedup query per job in the
+    # window, so prefer a one-off `job_tracking.py --days N` backfill and leave
+    # this low. Values outside 1-365 fall back to the default.
+    job_ingest_days: *positive_int
     enabled: *bool
     engine: '^(opensearch|opensearch_serverless|aoss_serverless|elasticsearch)$'
     endpoint: *str
+    # Minimum TLS policy on the OpenSearch domain endpoint. Takes effect at
+    # install; the domain's own endpoint options are not changed by writing it.
+    tls_security_policy: '^(TLS_1_0|TLS_1_2|TLS_1_2_PFS)\Z'
   UserDirectory:
     provider: '^(aws_ds_managed_activedirectory|existing_active_directory|openldap|existing_openldap)$'
     admins_search_base: '((?:[a-zA-Z]+\s*=\s*[^,+=<>#;]+)(?:\+[a-zA-Z]+\s*=\s*[^,+=<>#;]+)*)'
+    # How the service account binds. gssapi needs no certificate: Kerberos
+    # supplies mutual authentication and a sealed channel. simple sends the
+    # password and is refused by a directory that requires signing.
+    ldap_auth_method: '^(auto|gssapi|simple)$'
+    # PEM trust anchor for an ldaps endpoint. A CA certificate is public, so it
+    # belongs here rather than in a secret.
+    # Not *str: that anchor is '^.*$' applied with re.match, where '.' does not
+    # cross a newline, so no multi-line PEM can match it.
+    ldap_tls_ca_pem: '^[\s\S]*\Z'
+    ldap_tls_ca_file: '^/[A-Za-z0-9._/-]{1,255}\Z'
+    ldap_tls_verify: '^(demand|never)$'
     people_search_base: '((?:[a-zA-Z]+\s*=\s*[^,+=<>#;]+)(?:\+[a-zA-Z]+\s*=\s*[^,+=<>#;]+)*)'
     group_search_base: '((?:[a-zA-Z]+\s*=\s*[^,+=<>#;]+)(?:\+[a-zA-Z]+\s*=\s*[^,+=<>#;]+)*)'
     endpoint: *str
@@ -201,10 +428,43 @@ configuration:
     short_name: *str
     use_existing_directory: *bool
     service_account_secret_name: *str
+    service_account_secret_arn: '^arn:[a-z0-9-]+:secretsmanager:[a-z0-9-]+:\d{12}:secret:\S+$'
     ad_aws_directory_service_id: *str
     ad_aws_lambda_reset_password: *str
     domain_controller_ips: *str
     ad_authentication_groups: *list_of_group_dns
+    # Directory attributes a user may type at the login prompt. Each value is
+    # interpolated into an LDAP filter as the ATTRIBUTE NAME, which cannot be
+    # escaped the way a value can, so resolve_login_name() additionally accepts
+    # only a fixed set of names and drops anything else.
+    login_attributes: *list_of_strings
+    # Names refused on user creation and at login because they collide with a
+    # local account on a node.
+    block_reserved_usernames: *bool
+    reserved_usernames: *list_of_strings
+    # OTP/ODJ AD-join authority. Published by the installer when
+    # Config.directoryservice.join_method is odj; read by node bootstrap and by
+    # the web tier's offline_join route guard. Patterns are tight because every
+    # one of these values is interpolated into a node bootstrap script.
+    # join_method is not listed here: it is install-time only.
+    ad_otp_join:
+      request_queue_url: '^https://sqs\.[a-z0-9-]+\.amazonaws\.com(\.cn)?/\d{12}/[A-Za-z0-9_-]+\.fifo$'
+      response_table: '^[A-Za-z0-9_.-]{3,255}$'
+      web_api_token_secret_arn: '^arn:(aws|aws-us-gov|aws-cn):secretsmanager:[a-z0-9-]+:\d{12}:secret:.+$'
+      # 300 to 3600 seconds, the range the authority accepts.
+      otp_ttl_seconds: '^(3\d{2}|[4-9]\d{2}|[12]\d{3}|3[0-5]\d{2}|3600)\Z'
+      mint_window_seconds: '^(3\d{2}|[4-9]\d{2}|[12]\d{3}|3[0-5]\d{2}|3600)\Z'
+
+    # \Z not $, and no [ ] = or newline in the class: these land in sssd.conf,
+    # and verify_regex uses re.match, where $ would accept a trailing newline.
+    unix_home_root: '^/[A-Za-z0-9._/-]{1,255}\Z'
+    unix_home_override: '^(/[A-Za-z0-9._/%-]{1,255})?\Z'
+    # Whether the home comes from unix_home_root or from the directory's own
+    # unixHomeDirectory. Empty means cluster.
+    unix_home_source: '^(cluster|directory)?\Z'
+    # sssd ad_site. Becomes a DNS label in _ldap._tcp.<site>._sites.<domain>,
+    # so it takes RFC 1123 label rules: no leading or trailing hyphen, 63 max.
+    ad_site: '^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)?\Z'
     windows_home_drive: '^([A-Z]:)?$'
     windows_home_unc_template: '^(?=.*\{username\})\\\\[^\\/:*?"<>|]+(\\[^\\/:*?"<>|]+)+$'
     ontap_ldap_schema: '^(MS-AD-BIS|AD-IDMU|AD-SFU|RFC-2307)$'
@@ -246,6 +506,14 @@ configuration:
     # about-to-refuse path. Stops a queue of callers blocked on the same quota
     # from forcing one API read each.
     RevalidationFloor: *positive_int
+    # JSON list overriding the curated quota set the admin page watches. The
+    # shipped default lives in utils/service_quotas/defaults.py; an unresolved
+    # or denied quota code degrades to one skipped row rather than failing the
+    # page, so a per-cluster list can name quotas this account cannot read.
+    curated_quotas: *str
+    # JSON object of usage colouring thresholds as percentages of the applied
+    # limit, for example {"amber": 80, "red": 90}.
+    thresholds: *str
 
   Cache:
     port: *int
@@ -309,6 +577,110 @@ configuration:
     allow_large_diff_until: *int
     # Observability
     cw_namespace: *str
+  Security:
+    api_token_policy: *validate_api_token_policy
+    # Absolute web session lifetime in hours, counted from login. The Flask
+    # session slides on every request, so this is what ends it. Unset means
+    # the shipped default in web_interface/utils/token_service.py.
+    web_session_max_lifetime_hours: *positive_int
+    # SSH public key types this cluster accepts. Absent, or an empty list,
+    # means the shipped list in utils/ssh_public_keys.py. A non-empty value
+    # replaces that list, so it names every type the cluster accepts.
+    ssh_public_key_allowed_types: *list_of_strings
+    # reject refuses a key whose type is not accepted, and is the default.
+    # warn keeps the key and logs it.
+    ssh_public_key_enforcement: '^(warn|reject)\Z'
+  network:
+    # TLS security policy on the viewer ALB HTTPS listener. Mirror of the
+    # CDK-time key Config.network.alb_tls_policy, writable here so a client
+    # compatibility problem can be rolled back on a running cluster rather than
+    # waiting for a reinstall. 'edhctl config rollback' restores the previous
+    # value from this key's own history.
+    #
+    # Only the name shape is checked. The set of valid names differs by region
+    # and AWS adds to it, so an allowlist baked in here would reject a policy
+    # that exists and would need a code change every time AWS ships one.
+    # 'edhctl crypto list' validates a candidate name against what the region
+    # actually offers, which is the authority.
+    alb_tls_policy: '^ELBSecurityPolicy-[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\Z'
+
+# DCV infrastructure endpoints, published at /edh/<cluster>/dcv/... for node
+# bootstrap and the web UI to discover. Distinct from configuration.dcv, which
+# is a different path (/configuration/dcv/...) holding user-facing settings
+# rather than resolved endpoints; registering one does not register the other.
+#
+# frontend_nlb_dns is the name every DCV session URL is built from on the
+# high-scale path, which is the default, so it has to be correctable in place.
+dcv:
+  # Resolved endpoint names. Either a load balancer's AWS DNS name or an
+  # operator's own hostname aliased to it.
+  backend_nlb_dns: *str
+  frontend_nlb_dns: *str
+  high_scale_enabled: *bool
+  broker:
+    client_port: *positive_int
+    agent_port: *positive_int
+    gateway_port: *positive_int
+    connect_session_token_duration_minutes: *positive_int
+    target_group_arn: '^arn:(aws|aws-us-gov|aws-cn):elasticloadbalancing:.*:\d{12}:targetgroup/.+$'
+    ca_secret_arn: '^arn:(aws|aws-us-gov|aws-cn):secretsmanager:.*:\d{12}:secret:.+$'
+  screenshot:
+    privacy_mode: *bool
+    refresh_seconds: *positive_int
+    retention_days: *positive_int
+    s3_bucket: *valid_s3_bucket
+    s3_prefix: *str
+
+# TLS certificates per cluster endpoint. Its own top-level tree because the
+# keys live at /edh/<cluster>/tls_certs/..., not under /configuration.
+#
+# Without this tree every certificate key was refused by edhctl config set
+# ("does not exist in util.config_checks"), so an admin could not change any
+# certificate setting through the supported path -- including correcting
+# acme.directory_url after an install pointed at the Let's Encrypt staging CA.
+# The renewer also writes two of these keys through SocaConfig, so an
+# unregistered key is a failed renewal, not only a blocked admin.
+tls_certs:
+  # Shared ACME settings, used by every target with provider: letsencrypt.
+  acme:
+    directory_url: *url
+    dns_provider: '^route53$'
+    dns_resolvers: '^$|^[A-Za-z0-9.:\[\]-]+(,[A-Za-z0-9.:\[\]-]+)*$'
+    email: '^$|^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    # Empty means discover the zone by public SOA lookup.
+    hosted_zone_id: '^$|^Z[A-Z0-9]{1,31}$'
+    mode: '^(discrete|shared|wildcard)$'
+    # ACM ACME rejects ec256 from 2027-01-06, renewals included.
+    key_type: '^(ec256|ec384|rsa2048)$'
+    renew_days: *positive_int
+    # ACM's ACME endpoint issues 45-day certs, so it renews on its own
+    # threshold rather than the Let's Encrypt one.
+    aws_renew_days: *positive_int
+    aws_endpoint_arn: '^arn:(aws|aws-us-gov|aws-cn):acm:.*:\d{12}:acme-endpoint/.+$'
+    aws_endpoint_url: *url
+    aws_eab_arn: '^arn:(aws|aws-us-gov|aws-cn):acm:.*:\d{12}:acme-endpoint/.+/acme-external-account-binding/.+$'
+    aws_eab_role_arn: '^arn:(aws|aws-us-gov|aws-cn):iam::\d{12}:role/.+$'
+    aws_eab_secret_arn: '^arn:(aws|aws-us-gov|aws-cn):secretsmanager:.*:\d{12}:secret:.+$'
+  # TLS terminates on the gateway HOST, so this target needs the private key.
+  dcv_gateway:
+    provider: '^(self_signed|acm|byo|letsencrypt|acm_acme)$'
+    hostname: *str
+    strict: *bool
+    aws_domain_validation_arn: '^arn:(aws|aws-us-gov|aws-cn):acm:.*:\d{12}:acme-endpoint/.+/acme-domain-validation/.+$'
+    aws_validation_cname_name: *str
+    aws_validation_cname_value: *str
+    secret_arn: '^arn:(aws|aws-us-gov|aws-cn):secretsmanager:.*:\d{12}:secret:.+$'
+    acm_certificate_arn: '^$|^~$|^arn:(aws|aws-us-gov|aws-cn):acm:.*:\d{12}:certificate/.+$'
+  # TLS terminates on the ALB, which never sees a private key. No self_signed
+  # or acm provider here: the listener already takes an ARN at install.
+  web_ui:
+    provider: '^(existing|byo|letsencrypt)$'
+    hostname: *str
+    listener_arn: '^arn:(aws|aws-us-gov|aws-cn):elasticloadbalancing:.*:\d{12}:listener/.+$'
+    # Written by the renewer each time it attaches a new certificate, and read
+    # back to decide replace-versus-mint on the next renewal.
+    managed_certificate_arn: '^arn:(aws|aws-us-gov|aws-cn):acm:.*:\d{12}:certificate/.+$'
+    previous_certificate_arn: '^arn:(aws|aws-us-gov|aws-cn):acm:.*:\d{12}:certificate/.+$'
 
 packages:
   controller: *immutable_key
@@ -319,8 +691,29 @@ packages:
   user_extra: '\b[\w-]+\b(?:\s+\b[\w-]+\b)*'
 
 system:
+  # System-wide crypto policy applied on every Linux node at bootstrap.
+  # A base policy plus optional ':' separated subpolicy modules, such as
+  # DEFAULT:PQ or FIPS:PQ. "unmanaged" leaves the distribution default alone.
+  # Takes effect on the next node replacement.
+  # \Z not $: this lands in a node bootstrap shell script.
+  crypto_policy: '^(unmanaged|[A-Za-z0-9]+(:[A-Za-z0-9-]+)*)\Z'
   scheduler:
     openpbs:
+      # Read by templates/linux/scheduler/openpbs/install.sh.j2, which renders them
+      # into the node bootstrap and passes repo, branch and commit_id unquoted to
+      # git: strict patterns, \Z not $. branch and commit_id are optional (empty
+      # means the default branch / its head).
+      tgz:
+        version: '^[A-Za-z0-9._-]+\Z'
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}\Z'
+      git:
+        version: '^[A-Za-z0-9._-]+\Z'
+        repo: '^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~%-]+)+\Z'
+        branch: '^([A-Za-z0-9][A-Za-z0-9._/-]*)?\Z'
+        commit_id: '^([0-9a-fA-F]{7,40})?\Z'
+      external_datastore:
+        backup_retention_days: '^([1-9]|[12][0-9]|3[0-5])\Z'
       compatibility_packages:
         automake:
           url: *url
@@ -351,6 +744,13 @@ system:
   orchestration:
     stack_grace_period_in_minutes: *int
     stack_max_retry_attempts: *int
+    capacity_reservation:
+      activation_timeout_seconds: *positive_int
+      activation_poll_interval_seconds: *positive_int
+      activation_stable_checks: *positive_int
+      # "auto" selects the partition default; an integer overrides it. Zero is a
+      # valid settle, so this cannot be positive_int.
+      activation_settle_seconds: '^(auto|0|[1-9]\d*)$'
   apptainer:
     version: *str
     url: *url
@@ -367,75 +767,346 @@ system:
   cloudwatch_agent:
     download_link_pattern: *url
   dcv:
+    session_storage: *str
+    idle_timeout: *int
+    gpg_key_url: *url
+    family_map:
+      default:
+        amazonlinux2: *str
+        amazonlinux2023: *str
+        amazonlinux2027: *str
+        centos7: *str
+        rhel7: *str
+        rhel8: *str
+        rhel9: *str
+        rhel10: *str
+        rocky8: *str
+        rocky9: *str
+        rocky10: *str
+        sles15: *str
+        ubuntu2204: *str
+        ubuntu2404: *str
+        ubuntu2604: *str
+      session_manager_agent:
+        centos7: *str
+        rhel7: *str
+    family_format:
+      al2: *str
+      al2023: *str
+      amzn2027: *str
+      el7: *str
+      el8: *str
+      el9: *str
+      el10: *str
+      sles15: *str
+      ubuntu2204: *str
+      ubuntu2404: *str
+      ubuntu2604: *str
     el7:
-      aarch64:
-        sha256: '^[a-fA-F0-9]{64}$'
-        tgz: *str
-        url: *url
-        version: *str
       x86_64:
-        sha256: '^[a-fA-F0-9]{64}$'
-        tgz: *str
-        url: *url
         version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+      aarch64:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
     al2:
-      aarch64:
-        sha256: '^[a-fA-F0-9]{64}$'
-        url: *url
-        version: *str
       x86_64:
-        sha256: '^[a-fA-F0-9]{64}$'
-        url: *url
         version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+      aarch64:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
     al2023:
-      aarch64:
-        sha256: '^[a-fA-F0-9]{64}$'
-        url: *url
-        version: *str
       x86_64:
-        sha256: '^[a-fA-F0-9]{64}$'
-        url: *url
         version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+      aarch64:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+    amzn2027:
+      x86_64:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+      aarch64:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
     el8:
-      aarch64:
-        sha256: '^[a-fA-F0-9]{64}$'
-        tgz: *str
-        url: *url
-        version: *str
       x86_64:
-        sha256: '^[a-fA-F0-9]{64}$'
-        tgz: *str
-        url: *url
         version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+      aarch64:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
     el9:
-      aarch64:
-        sha256: '^[a-fA-F0-9]{64}$'
-        tgz: *str
-        url: *url
-        version: *str
       x86_64:
-        sha256: '^[a-fA-F0-9]{64}$'
-        tgz: *str
-        url: *url
         version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+      aarch64:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+    el10:
+      x86_64:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+      aarch64:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+    sles15:
+      x86_64:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
     ubuntu2204:
-      aarch64:
-        sha256: '^[a-fA-F0-9]{64}$'
-        url: *url
-        version: *str
       x86_64:
-        sha256: '^[a-fA-F0-9]{64}$'
-        url: *url
         version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+      aarch64:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
     ubuntu2404:
-      aarch64:
-        sha256: '^[a-fA-F0-9]{64}$'
-        url: *url
-        version: *str
       x86_64:
-        sha256: '^[a-fA-F0-9]{64}$'
-        url: *url
         version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+      aarch64:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+    ubuntu2604:
+      x86_64:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+      aarch64:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+    windows:
+      version: *str
+      url: *url
+      sha256: '^[a-fA-F0-9]{64}$'
+    session_manager_broker:
+      al2:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+      al2023:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+      amzn2027:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+      el8:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+      el9:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+      el10:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+      ubuntu2204:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+      ubuntu2404:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+      ubuntu2604:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+    connection_gateway:
+      al2:
+        x86_64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+        aarch64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+      al2023:
+        x86_64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+        aarch64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+      el8:
+        x86_64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+        aarch64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+      el9:
+        x86_64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+        aarch64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+      el10:
+        x86_64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+        aarch64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+      ubuntu2204:
+        x86_64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+        aarch64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+      ubuntu2404:
+        x86_64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+        aarch64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+      ubuntu2604:
+        x86_64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+        aarch64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+    session_manager_agent:
+      al2:
+        x86_64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+        aarch64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+      al2023:
+        x86_64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+        aarch64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+      amzn2027:
+        x86_64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+        aarch64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+      el8:
+        x86_64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+        aarch64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+      el9:
+        x86_64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+        aarch64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+      el10:
+        x86_64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+        aarch64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+      sles15:
+        x86_64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+      ubuntu2204:
+        x86_64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+        aarch64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+      ubuntu2404:
+        x86_64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+        aarch64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+      ubuntu2604:
+        x86_64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+        aarch64:
+          version: *str
+          url: *url
+          sha256: '^[a-fA-F0-9]{64}$'
+      windows:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
+    session_manager_cli:
+      noarch:
+        version: *str
+        url: *url
+        sha256: '^[a-fA-F0-9]{64}$'
 
   efa:
     sha256: '^[a-fA-F0-9]{64}$'
@@ -450,6 +1121,9 @@ system:
       rpm: *str
       url: *url
     el9:
+      rpm: *str
+      url: *url
+    el10:
       rpm: *str
       url: *url
 
@@ -516,6 +1190,10 @@ system:
   nodejs:
     url: *url
     sha256: '^[a-fA-F0-9]{64}$'
+  lego:
+    version: *str
+    url: *url
+    sha256: '^[a-fA-F0-9]{64}$'
   sqlite:
     version: *str
     url: *url
@@ -537,4 +1215,5 @@ system:
       sha256: '^[a-fA-F0-9]{64}$'
     redis:
       url: *url
+      sha256: '^[a-fA-F0-9]{64}$'
 

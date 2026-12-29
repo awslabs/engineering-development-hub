@@ -88,7 +88,7 @@ def main(**launch_parameters):
         t = Template()
         t.set_version("2010-09-09")
         t.set_description(
-            f"(SOCA) - Base template to deploy Target nodes version {__version__}"
+            f"(EDH) - Base template to deploy Target nodes version {__version__}"
         )
         allow_anonymous_data_collection = launch_parameters["DefaultMetricCollection"]
         # Launch Actual Capacity

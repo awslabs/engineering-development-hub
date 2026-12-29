@@ -656,9 +656,12 @@ function exportCsv() {
 
 function escapeHtml(str) {
     if (!str) return "";
-    var div = document.createElement("div");
-    div.appendChild(document.createTextNode(str));
-    return div.innerHTML;
+    return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
 }
 
 // --- Active Tokens Management ---
@@ -712,7 +715,7 @@ function renderActiveTokens(tokens) {
         var createdDisplay = token.created_at ? formatDate(token.created_at) : "-";
         var permSummary = getPermissionsSummary(token.permissions);
 
-        var row = '<tr>' +
+        var row = $('<tr>' +
             '<td><strong>' + escapeHtml(token.user) + '</strong></td>' +
             '<td>' + escapeHtml(token.name) + '</td>' +
             '<td><code>' + escapeHtml(token.hint || "***") + '</code></td>' +
@@ -720,9 +723,14 @@ function renderActiveTokens(tokens) {
             '<td>' + escapeHtml(expiresDisplay) + '</td>' +
             '<td>' + escapeHtml(lastUsedDisplay) + '</td>' +
             '<td class="small">' + escapeHtml(createdDisplay) + '</td>' +
-            '<td><button class="btn btn-sm btn-outline-danger" onclick="adminRevokeToken(\'' + escapeHtml(token.user) + '\', ' + token.id + ', \'' + escapeHtml(token.name) + '\')">' +
-            '<i class="fas fa-ban"></i> {{ _("Revoke") }}</button></td>' +
-            '</tr>';
+            '<td class="token-revoke-cell"></td>' +
+            '</tr>');
+
+        var revokeBtn = $('<button type="button" class="btn btn-sm btn-outline-danger"><i class="fas fa-ban"></i> {{ _("Revoke") }}</button>');
+        revokeBtn.on("click", function() {
+            adminRevokeToken(token.user, token.id, token.name);
+        });
+        row.find("td.token-revoke-cell").append(revokeBtn);
 
         tbody.append(row);
     });

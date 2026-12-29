@@ -42,6 +42,7 @@ from .models import (
     FenceOperation,
     Health,
     Lifecycle,
+    MeshMeta,
     Peer,
     ProposalState,
     new_event_id,
@@ -245,7 +246,7 @@ def _run_one_cycle(args: argparse.Namespace) -> bool:
     observations: List[HealthObservation] = []
     ok = False
     try:
-        peers, _meta = ddb_client.query_mesh(args.mesh_id)
+        peers, meta = ddb_client.query_mesh(mesh_id=args.mesh_id)
         self_peer = next(
             (p for p in peers if p.cluster_id == args.cluster_id), None
         )
@@ -267,6 +268,18 @@ def _run_one_cycle(args: argparse.Namespace) -> bool:
                 args.cluster_id,
                 args.mesh_id,
             )
+        elif meta is None:
+            # The mesh metadata row is how every peer's address plan is validated
+            # on read; without it validate_peer_plan refuses every peer, so a
+            # render would produce an empty peer set and tear the overlay down.
+            # Any member can delete that row, so keep the current configuration
+            # this cycle rather than letting one missing row collapse the mesh,
+            # the same posture the self_peer-absent branch above takes.
+            logger.error(
+                "mesh %s has no readable metadata row, so the peer address plans "
+                "cannot be validated. Leaving the current configuration in place.",
+                args.mesh_id,
+            )
         else:
             # Read before rendering, so the tunnel is rendered against the health
             # the mesh currently agrees on. wg_config and hosts_writer have excluded
@@ -279,6 +292,7 @@ def _run_one_cycle(args: argparse.Namespace) -> bool:
                 args,
                 self_peer=self_peer,
                 peers=peers,
+                meta=meta,
                 health_by_cluster=health_by_cluster,
             )
             ok = True
@@ -819,6 +833,7 @@ def _apply_desired_state(
     *,
     self_peer: Peer,
     peers: List[Peer],
+    meta: Optional[MeshMeta] = None,
     health_by_cluster: Optional[dict] = None,
 ) -> None:
     """
@@ -840,10 +855,11 @@ def _apply_desired_state(
         self_peer=self_peer,
         self_privkey=privkey,
         peers=peers,
+        meta=meta,
         health_by_cluster=health_by_cluster,
         listen_port=args.listen_port,
         mtu=args.mtu,
-    )
+    ).message
     if wg_config.apply_config(rendered, dry_run=args.dry_run):
         logger.info(
             "applied a new WireGuard configuration (%d routable peers)",
@@ -856,10 +872,11 @@ def _apply_desired_state(
         if hosts_writer.write_for_peers(
             mesh_id=args.mesh_id,
             peers=peers,
+            meta=meta,
             hosts_path=args.hosts_path,
             health_by_cluster=health_by_cluster,
             dry_run=args.dry_run,
-        ):
+        ).message:
             logger.info("updated the peer hostnames in %s", args.hosts_path)
     except Exception:
         logger.exception(

@@ -31,6 +31,45 @@ client_ec2 = utils_boto3.get_boto(service_name="ec2").message
 client_ssm = utils_boto3.get_boto(service_name="ssm").message
 
 
+def _as_aware_utc(value):
+    """A stored timestamp as an AWARE UTC datetime.
+
+    session_state_latest_change_time is db.Column(db.DateTime) with no
+    timezone=True, so PostgreSQL keeps it as `timestamp without time zone` and
+    every row reads back NAIVE -- while all 38 writers pass
+    datetime.now(timezone.utc). The stored wall clock is therefore UTC, and
+    attaching UTC is the correct reading.
+
+    Exists so this conversion lives in ONE place. Three call sites in this
+    module need it and they were getting it three different ways: one rejected
+    naive values outright (killing the reaper), one localized them as if the
+    wall clock were cluster-local, and one compared them raw. A helper makes
+    the class impossible to get wrong again, which is cheaper than finding the
+    fourth instance later.
+    """
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def _as_cluster_local(value, tz):
+    """A stored timestamp as cluster-local wall clock.
+
+    Use this wherever the CALENDAR or CLOCK fields matter -- .date(), .hour,
+    .minute -- because a window is expressed in cluster-local minutes.
+    Comparisons alone need only _as_aware_utc, since two aware datetimes
+    compare correctly whatever zone each is expressed in.
+
+    NOT tz.localize(): that treats the stored UTC wall clock as already being
+    cluster-local and shifts it by the UTC offset, which on a UTC+9 cluster
+    reads a 10:00 local stop as 01:00 and makes it look overnight.
+    """
+    _aware = _as_aware_utc(value)
+    return None if _aware is None else _aware.astimezone(tz)
+
+
 def ssm_get_command_info(
     os_family: Literal["linux", "windows"],
 ) -> Union[SocaResponse, SocaError]:
@@ -40,22 +79,26 @@ def ssm_get_command_info(
 
     if os_family not in ["linux", "windows"]:
         return SocaError.GENERIC_ERROR(
-            success=False,
-            message=f"os_family must be linux or windows, detected {os_family}",
+            helper=f"os_family must be linux or windows, detected {os_family}",
         )
 
     if os_family == "windows":
         _ssm_commands = [
             # Powershell in Python - syntax highlighting may get crazy!
             """
-            $Instance_Type = (Get-EC2InstanceMetadata -Category InstanceType)
-            $GPU = (aws ec2 describe-instance-types --instance-types $Instance_Type --query 'InstanceTypes[*].GpuInfo.Gpus[*].Manufacturer' --output=text)
-            if ($GPU -eq "NVIDIA") {
-                $GPU_Usage_Level = (nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits)
-            } elseif ($GPU -eq "AMD") {
-                $GPU_Usage_Level = 0
-            } else {
-                $GPU_Usage_Level = 0
+            $GPU_Usage_Level = 0
+            try {
+                $Token = (Invoke-RestMethod -Method PUT -Uri "http://169.254.169.254/latest/api/token" -Headers @{"X-aws-ec2-metadata-token-ttl-seconds" = "300"} -TimeoutSec 5)
+                $Instance_Type = (Invoke-RestMethod -Uri "http://169.254.169.254/latest/meta-data/instance-type" -Headers @{"X-aws-ec2-metadata-token" = $Token} -TimeoutSec 5)
+                if (-not [string]::IsNullOrWhiteSpace($Instance_Type)) {
+                    $GPU = @(aws ec2 describe-instance-types --instance-types $Instance_Type --query 'InstanceTypes[*].GpuInfo.Gpus[*].Manufacturer' --output=text)
+                    if (($GPU -contains "NVIDIA") -and (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
+                        # One line per GPU; reduce to a scalar or the cast fails.
+                        $GPU_Usage_Level = [int]((nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits | ForEach-Object { [int]$_ } | Measure-Object -Maximum).Maximum)
+                    }
+                }
+            } catch {
+                # GPU_Usage_Level stays 0.
             }
             """,
             "$DCV_Sessions = Invoke-Expression \"& 'C:\\Program Files\\NICE\\DCV\\Server\\bin\\dcv' list-sessions -j\" | ConvertFrom-Json",
@@ -84,11 +127,13 @@ def ssm_get_command_info(
             TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
             INSTANCE_TYPE=$(curl -s -H "X-aws-ec2-metadata-token: ${TOKEN}" http://169.254.169.254/latest/meta-data/instance-type)
             GPU=$(aws ec2 describe-instance-types --instance-types ${INSTANCE_TYPE} --query 'InstanceTypes[*].GpuInfo.Gpus[*].Manufacturer' --output=text)
-            if [ "${GPU}" == "NVIDIA" ]; then
-                GPU_USAGE_LEVEL=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits)
+            if [ "${GPU}" == "NVIDIA" ] && command -v nvidia-smi > /dev/null 2>&1; then
+                # One line per GPU; reduce to a scalar or the cast fails.
+                GPU_USAGE_LEVEL=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits | sort -rn | head -1)
             else
                 GPU_USAGE_LEVEL=0
             fi
+            GPU_USAGE_LEVEL=${GPU_USAGE_LEVEL:-0}
             """,
             "DCV_Sessions=$(dcv list-sessions -j)",
             'echo "${DCV_Sessions:-[]}" | jq --arg GPUUsageLevel "${GPU_USAGE_LEVEL}" --arg CPUAveragePerformanceLast10Secs "$(top -d 5 -b -n2 | grep \'Cpu(s)\' | tail -n 1 | awk \'{print $2 + $4}\')" \'{"DCVSessions": ., "CPUAveragePerformanceLast10Secs": $CPUAveragePerformanceLast10Secs, "GPUUsageLevel": $GPUUsageLevel}\'',
@@ -222,7 +267,7 @@ def _handle_odcr_remediation(session, instance_id: str) -> bool:
             f"(attempt {_attempt}/{_max_odcr_attempts}): {_retarget_err}"
         )
 
-    # Fresh ODCR failed or retarget failed after retries — check ResumeODCRFallback flag
+    # Fresh ODCR failed or retarget failed after retries -- check ResumeODCRFallback flag
     _od_fallback_val = (
         SocaConfig(key="/configuration/FeatureFlags/VirtualDesktops/ResumeODCRFallback")
         .get_value(default="true", allow_unknown_key=True)
@@ -300,7 +345,7 @@ def start_instances(
                     _failed_sessions.append(_session)
                     continue
 
-                # Capacity error — attempt ODCR remediation
+                # Capacity error -- attempt ODCR remediation
                 logger.info(
                     f"Capacity error for {_instance_id}, attempting ODCR fix"
                 )
@@ -715,19 +760,26 @@ def stop_instance_if_inactive(
         )
 
         # Run it via the Casting Engine to make sure it is what we expect
-        if (
+        if not (
             _resource_value_caster := SocaCastEngine(data=_raw_resource_value).cast_as(
-                _resource_cast_as
+                expected_type=_resource_cast_as
             )
         ).get("success"):
+            _resource_value = _resource_config.get("fallback_value")
+            if _resource_value is None:
+                logger.warning(
+                    f"Unable to cast {_resource_name=} from {_raw_resource_value!r} "
+                    f"and no fallback_value is declared - skipping this resource"
+                )
+                continue
+            logger.warning(
+                f"Unable to cast {_resource_name=} from {_raw_resource_value!r} - "
+                f"using fallback_value {_resource_value}"
+            )
+        else:
             _resource_value = _resource_value_caster.get(
                 "message", _resource_config.get("fallback_value")
             )
-        else:
-            logger.error(
-                f"Unable to determine {_resource_name=} for thresholds - Casting failure"
-            )
-            return
 
         logger.info(
             f"Found resource {_resource_name=} at {_resource_key_name=} with a value of {_resource_value=}"
@@ -820,6 +872,11 @@ def stop_instance_if_inactive(
     try:
         session.session_state = "stopping"
         session.session_state_latest_change_time = datetime.now(timezone.utc)
+        # The platform stopped this one, not a person, so it stays eligible for
+        # a scheduled start. Written rather than left alone because a desktop a
+        # user stopped earlier, then started, then left to idle out must not
+        # carry that user's name into an idle stop.
+        session.stopped_by = None
         db.session.commit()
         logger.info(f"{session} stopping")
 
@@ -849,12 +906,189 @@ def _safe_get_day_schedule(session, day):
         return None
 
 
+def _stopped_inside_current_window(
+    session, schedule_start_in_minutes: int, now, tz
+) -> bool:
+    """Whether this session's last state change happened after today's window
+    opened.
+
+    A stop inside the window was somebody's decision -- the owner's, or the
+    idle-stop's -- and must not be undone by the scheduler. A stop before the
+    window opened (overnight, or on an earlier day) is what the window is for.
+
+    Returns False when the timestamp cannot be read, which starts the desktop:
+    an unreadable clock must not silently disable the schedule for a whole
+    fleet.
+    """
+    _changed_at = getattr(session, "session_state_latest_change_time", None)
+    if _changed_at is None:
+        return False
+    try:
+        # Cluster-local, because the window below is in cluster-local minutes
+        # and this reads .date(), .hour and .minute off the result. See
+        # _as_cluster_local for why tz.localize() is wrong on this column.
+        _changed_local = _as_cluster_local(_changed_at, tz)
+    except Exception as err:
+        logger.warning(
+            f"Unable to localize {_changed_at!r} for session {session.instance_id}: "
+            f"{err}; treating it as outside the current window"
+        )
+        return False
+    if _changed_local.date() != now.date():
+        return False
+    return (
+        _changed_local.hour * 60 + _changed_local.minute
+    ) >= schedule_start_in_minutes
+
+
+def _sessions_to_schedule_start(sessions, day, now, now_in_minutes: int, tz) -> list:
+    """The sessions the schedule should bring up right now.
+
+    Two things disqualify a stopped desktop, for the same underlying reason:
+    somebody decided it should be down and an unattended start overrides that.
+    For a hibernated desktop it also spends the memory image its owner was
+    preserving, which is not recoverable.
+
+    - stopped_by is set, so a person asked for the stop. Honored until they
+      start it again, whatever the schedule says. A desktop stopped at 02:00
+      against an 08:00 window would otherwise be woken at 08:00 and its image
+      discarded, which no window arithmetic can prevent.
+    - the stop happened inside today's window, so it was the idle-stop (or a
+      person, on a cluster predating stopped_by). Restarting it produces an
+      idle-stop/auto-start loop.
+
+    Only a desktop that was already down when the window opened, and was put
+    there by the platform, is started here.
+
+    The caller's two-hour grace period is not sufficient on its own: a desktop
+    hibernated at 08:51 UTC (minute 531, inside the default 480-1140 weekday
+    window) was restarted at 11:16 once its grace expired, discarding the image.
+    """
+    _selected = []
+    for session in sessions:
+        try:
+            _sched = _safe_get_day_schedule(session, day)
+            if _sched is None:
+                continue
+            _sched_start = _sched.get("start", 0)
+            _sched_stop = _sched.get("stop", 0)
+            if not (_sched_start < now_in_minutes < _sched_stop):
+                continue
+            if session.session_state == "running":
+                continue
+            _stopped_by = getattr(session, "stopped_by", None)
+            if _stopped_by:
+                logger.info(
+                    f"Session {session.instance_id} was stopped by {_stopped_by}; "
+                    f"leaving it stopped until they start it again"
+                )
+                continue
+            if _stopped_inside_current_window(
+                session=session,
+                schedule_start_in_minutes=_sched_start,
+                now=now,
+                tz=tz,
+            ):
+                logger.info(
+                    f"Session {session.instance_id} went down at "
+                    f"{session.session_state_latest_change_time}, inside today's "
+                    f"schedule window (opens at minute {_sched_start}); leaving it "
+                    f"stopped until the next schedule boundary or a manual start"
+                )
+                continue
+            _selected.append(session)
+        except Exception as err:
+            logger.error(
+                f"Error evaluating schedule start for session {session.instance_id}: {err}"
+            )
+    return _selected
+
+
+def _sessions_to_reap(sessions, now, windows_after: int, linux_after: int) -> list:
+    """The stopped desktops the reaper should permanently delete right now.
+
+    Termination deletes the CloudFormation stack and the root volume, so the
+    exemptions here are not conveniences:
+
+    - is_hibernated. A hibernated desktop reads as "stopped" -- EC2 reports a
+      hibernated instance that way and the session state enum has no separate
+      value -- and its root volume holds the RAM image the owner was told was
+      preserved. Losing that is strictly worse than losing a stopped desktop,
+      which carried no in-memory state.
+
+      The flag comes from the EC2 state transition reason, which says
+      hibernation was ASKED FOR and not refused -- not that an image was
+      written. A desktop whose image write stalled carries the same reason
+      code, so some exempted desktops hold no image at all. That is the right
+      direction to be wrong in: the cost is a stopped desktop surviving a
+      reaper cycle it could have been terminated in, against the cost of
+      discarding a session someone was promised.
+    - a per-OS hours value of 0, which is how the feature is disabled.
+
+    A timestamp that is missing, or naive and therefore not comparable against
+    an aware now, is skipped rather than reaped. That is what the enclosing
+    try/except already did by raising, and it is the right direction to fail:
+    waiting another cycle costs nothing and guessing costs a session.
+    """
+    _selected = []
+    for session in sessions:
+        try:
+            if getattr(session, "is_hibernated", False):
+                logger.info(
+                    f"Desktop {session.session_uuid} is hibernated, not "
+                    f"terminating it: its root volume holds a RAM image and "
+                    f"terminating would discard the session"
+                )
+                continue
+
+            _after = (
+                windows_after
+                if getattr(session, "os_family", None) == "windows"
+                else linux_after
+            )
+            if _after == 0:
+                logger.info("_terminate_stopped_instance_after is disabled, skipping")
+                continue
+
+            _changed_at = getattr(session, "session_state_latest_change_time", None)
+            if _changed_at is None:
+                logger.warning(
+                    f"Desktop {session.session_uuid} has no state change time; "
+                    f"not terminating it this cycle"
+                )
+                continue
+            # Naive is the NORMAL case on this column, not a fault. Rejecting
+            # naive here matched every real session and the reaper terminated
+            # nothing at all. Only awareness is needed for the comparison
+            # below, not a zone change: two aware datetimes compare correctly
+            # whichever zone each is expressed in.
+            _changed_at = _as_aware_utc(_changed_at)
+
+            if (_changed_at + timedelta(hours=_after)) < now:
+                logger.info(
+                    f"Desktop {session.session_uuid} is ready to be terminated, "
+                    f"last access time {_changed_at}, stop after idle time "
+                    f"(hours): {_after}"
+                )
+                _selected.append(session)
+        except Exception as err:
+            logger.error(
+                f"Error evaluating auto-terminate for session "
+                f"{getattr(session, 'session_uuid', None)}: {err}"
+            )
+    return _selected
+
+
 def process_chunk(vdi_sessions: list[VirtualDesktopSessions]):
     logger.info(f"Processing chunk: {vdi_sessions}")
     # Grace Period
     # - Will not stop a desktop if it was started within the grace period
     # - Will not start a desktop if it was stopped within the grace period
-    # In other words, even if your schedule is stopped all day, but you manually start your desktop, it will stays up and running for 1 hour)
+    # So a desktop you start by hand stays up for DCV_SCHEDULE_GRACE_PERIOD_IN_HOURS
+    # even where the schedule says stopped all day. The grace period is a delay,
+    # not consent: once it expires the schedule applies again, which is why the
+    # start block below also refuses to restart a desktop that went down inside
+    # the current window.
     _grace_period = config.Config.DCV_SCHEDULE_GRACE_PERIOD_IN_HOURS
 
     try:
@@ -873,15 +1107,19 @@ def process_chunk(vdi_sessions: list[VirtualDesktopSessions]):
     _sessions_outside_of_grace_period = []
     for session in vdi_sessions:
         try:
-            if _now >= _tz.localize(
-                session.session_state_latest_change_time
-            ) + timedelta(hours=_grace_period):
+            # Computed once and used for both the decision and the log line, so
+            # the message can never disagree with the comparison it explains.
+            _grace_expires = (
+                _as_cluster_local(session.session_state_latest_change_time, _tz)
+                + timedelta(hours=_grace_period)
+            )
+            if _now >= _grace_expires:
                 _sessions_outside_of_grace_period.append(session)
             else:
                 logger.info(
                     f"Session {session.instance_id} (state={session.session_state}) is within grace period "
                     f"(last change: {session.session_state_latest_change_time}, grace expires: "
-                    f"{_tz.localize(session.session_state_latest_change_time) + timedelta(hours=_grace_period)})"
+                    f"{_grace_expires})"
                 )
         except Exception as err:
             logger.error(
@@ -923,28 +1161,13 @@ def process_chunk(vdi_sessions: list[VirtualDesktopSessions]):
         logger.info(
             f"Checking sessions supposed to be running at this time but state is not running, starting them (if any)."
         )
-        # Only restart a stopped session if it was stopped BEFORE the current
-        # schedule window opened (i.e., it was off overnight and the schedule
-        # says "on" now). If it was stopped DURING the current window, it was
-        # idle-stopped and should stay stopped until the user manually starts
-        # it or the next schedule boundary.
-        _sessions_schedule_start = []
-        for session in _sessions_outside_of_grace_period:
-            try:
-                _sched = _safe_get_day_schedule(session, _day)
-                if _sched is None:
-                    continue
-                _sched_start = _sched.get("start", 0)
-                _sched_stop = _sched.get("stop", 0)
-                if not (_sched_start < _now_in_minutes < _sched_stop):
-                    continue
-                if session.session_state == "running":
-                    continue
-                _sessions_schedule_start.append(session)
-            except Exception as err:
-                logger.error(
-                    f"Error evaluating schedule start for session {session.instance_id}: {err}"
-                )
+        _sessions_schedule_start = _sessions_to_schedule_start(
+            sessions=_sessions_outside_of_grace_period,
+            day=_day,
+            now=_now,
+            now_in_minutes=_now_in_minutes,
+            tz=_tz,
+        )
 
         if _sessions_schedule_start:
             logger.info(f"List of Sessions: {_sessions_schedule_start=}")
@@ -995,7 +1218,7 @@ def process_chunk(vdi_sessions: list[VirtualDesktopSessions]):
         # Idle-stop for sessions that are currently within their scheduled
         # running window. The schedule says "on", but if the user has been
         # disconnected longer than DCV_*_STOP_IDLE_SESSION hours, stop them
-        # to save cost. A value of 0 in config disables this behaviour.
+        # to save cost. A value of 0 in config disables this behavior.
         logger.info("Checking in-schedule running sessions for idle activity")
         try:
             _idle_linux_val = int(config.Config.DCV_LINUX_STOP_IDLE_SESSION)
@@ -1119,56 +1342,31 @@ def auto_terminate_stopped_instance(app: Flask):
             _all_stopped_dcv_sessions.extend(_all_stopped_linux_dcv_sessions)
 
         if _all_stopped_dcv_sessions:
-            for session_info in _all_stopped_dcv_sessions:
+            for session_info in _sessions_to_reap(
+                sessions=_all_stopped_dcv_sessions,
+                now=datetime.now(timezone.utc),
+                windows_after=_terminate_stopped_windows_instance_after,
+                linux_after=_terminate_stopped_linux_instance_after,
+            ):
                 try:
                     logger.info(
                         f"Checking stopped session {session_info.session_name} owned by {session_info.session_owner}"
                     )
-
                     _stack_name = session_info.stack_name
-                    _os_family = session_info.os_family
-                    _session_state_latest_change_time = (
-                        session_info.session_state_latest_change_time
-                    )
 
-                    if _os_family == "windows":
-                        _terminate_stopped_instance_after = (
-                            _terminate_stopped_windows_instance_after
-                        )
-                    else:
-                        _terminate_stopped_instance_after = (
-                            _terminate_stopped_linux_instance_after
-                        )
-
-                    if _terminate_stopped_instance_after == 0:
-                        logger.info(
-                            "_terminate_stopped_instance_after is disabled, skipping"
-                        )
+                    _delete_stack = SocaCfnClient(stack_name=_stack_name).delete_stack()
+                    if _delete_stack.get("success") is False:
+                        logger.error(f"Unable to terminate instance {_stack_name}")
                         continue
 
-                    if (
-                        _session_state_latest_change_time
-                        + timedelta(hours=_terminate_stopped_instance_after)
-                    ) < datetime.now(timezone.utc):
-                        logger.info(
-                            f"Desktop {session_info.session_uuid} is ready to be terminated, last access time {_session_state_latest_change_time}, stop after idle time (hours): {_terminate_stopped_instance_after}"
-                        )
-
-                        _delete_stack = SocaCfnClient(
-                            stack_name=_stack_name
-                        ).delete_stack()
-                        if _delete_stack.get("success") is False:
-                            logger.error(f"Unable to terminate instance {_stack_name}")
-                            continue
-
-                        session_info.is_active = False
-                        session_info.deactivated_on = datetime.now(timezone.utc)
-                        session_info.deactivated_by = "auto_terminate_stopped_instance"
-                        session_info.session_state_latest_change_time = datetime.now(
-                            timezone.utc
-                        )
-                        db.session.commit()
-                        logger.info(f"Terminated {_stack_name} successfully")
+                    session_info.is_active = False
+                    session_info.deactivated_on = datetime.now(timezone.utc)
+                    session_info.deactivated_by = "auto_terminate_stopped_instance"
+                    session_info.session_state_latest_change_time = datetime.now(
+                        timezone.utc
+                    )
+                    db.session.commit()
+                    logger.info(f"Terminated {_stack_name} successfully")
 
                 except Exception as err:
                     logger.error(

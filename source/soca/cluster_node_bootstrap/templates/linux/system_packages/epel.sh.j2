@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Begin: Install EPEL repository
-{% if context.get("/job/BaseOS") in ("centos7", "centos8", "rhel7", "rhel8", "rhel9", "rocky8", "rocky9", "amazonlinux2", "amazonlinux2023") %}
+{% if context.get("/job/BaseOS") in ("centos7", "centos8", "rhel7", "rhel8", "rhel9", "rhel10", "rocky8", "rocky9", "rocky10", "amazonlinux2", "amazonlinux2023") %}
 function install_epel () {
     # Note: CRB / Powertool repo for RHEL8+ based distro are managed via system_packages.sh.j2
     # install_epel is also called at the beginning of system_packages.sh.j2
@@ -31,12 +31,14 @@ function install_epel () {
            packages_install "/apps/edh/{{ context.get("/configuration/ClusterId") }}/resources/eol_archives/epel/epel-release-latest-7.noarch.rpm"
         fi
 
-      {% elif context.get("/job/BaseOS") in ("rhel8", "rhel9", "rocky8", "rocky9") %}
+      {% elif context.get("/job/BaseOS") in ("rhel8", "rhel9", "rhel10", "rocky8", "rocky9", "rocky10") %}
 
          {% if context.get("/job/BaseOS") in ("rhel8", "rocky8") %}
            EPEL_URL="{{ context.get("/system/epel/el8/url") }}"
          {% elif context.get("/job/BaseOS") in ("rhel9", "rocky9") %}
            EPEL_URL="{{ context.get("/system/epel/el9/url") }}"
+         {% elif context.get("/job/BaseOS") in ("rhel10", "rocky10") %}
+           EPEL_URL="{{ context.get("/system/epel/el10/url") }}"
          {% endif %}
         log_info "Downloading EPEL RPM from ${EPEL_URL}"
         file_download --download-url="${EPEL_URL}" --save-as="epel-installer.rpm"

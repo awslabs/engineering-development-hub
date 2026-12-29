@@ -227,7 +227,7 @@ SPDX-License-Identifier: Apache-2.0
                                 </div>
                                 {% else %}
                                 <div class="alert alert-warning mb-0">
-                                    {{ _("No MCP servers configured. Add MCP server definitions to SSM parameter") }} <kbd>/configuration/AIAssistant/mcp_servers</kbd>.
+                                    {{ _("No MCP servers configured. Add MCP server definitions to SSM parameter") }} <kbd>/configuration/AIAssistant/allowed_mcp_servers</kbd>.
                                 </div>
                                 {% endif %}
                             </div>
@@ -278,6 +278,30 @@ SPDX-License-Identifier: Apache-2.0
 </div>
 
 <script>
+// Model output: drop anything that loads a remote resource without a click.
+var _MODEL_HTML_CONFIG = {
+    FORBID_TAGS: ['img', 'picture', 'source', 'svg', 'math', 'iframe', 'frame',
+                  'frameset', 'object', 'embed', 'video', 'audio', 'track',
+                  'form', 'input', 'button', 'textarea', 'select', 'option',
+                  'style', 'link', 'meta', 'base'],
+    FORBID_ATTR: ['style', 'srcset', 'background', 'poster', 'formaction',
+                  'ping', 'loading', 'lowsrc', 'dynsrc'],
+    ALLOW_DATA_ATTR: false
+};
+
+if (window.DOMPurify && DOMPurify.addHook) {
+    DOMPurify.addHook('afterSanitizeAttributes', function (node) {
+        if (node.tagName === 'A' && node.hasAttribute('href')) {
+            node.setAttribute('target', '_blank');
+            node.setAttribute('rel', 'noopener noreferrer nofollow');
+        }
+    });
+}
+
+function sanitizeModelHtml(rawText) {
+    return DOMPurify.sanitize(marked.parse(rawText), _MODEL_HTML_CONFIG);
+}
+
 var _chatMessages = [];
 var _systemPrompt = '';
 var _modelId = '';
@@ -471,7 +495,7 @@ function sendStreaming() {
 
                         if (data.text) {
                             rawText += data.text;
-                            assistantDiv.innerHTML = DOMPurify.sanitize(marked.parse(rawText));
+                            assistantDiv.innerHTML = sanitizeModelHtml(rawText);
                             document.getElementById('chat-container').scrollTop = document.getElementById('chat-container').scrollHeight;
                         }
 
@@ -541,7 +565,7 @@ function sendSync() {
                 var ts = Date.now();
                 _chatMessages.push({ role: 'assistant', content: text, timestamp: ts });
                 saveConversation();
-                appendChatBubble('assistant', DOMPurify.sanitize(marked.parse(text)), ts);
+                appendChatBubble('assistant', sanitizeModelHtml(text), ts);
                 showUsageInfo(resp.message.usage);
             } else {
                 showError('AI request failed: ' + (resp.message || 'Unknown error'));
@@ -735,7 +759,7 @@ function loadConversation(id) {
         if (m.role === 'user') {
             appendChatBubble('user', '<p>' + m.content.replace(/</g, '&lt;').replace(/\n/g, '<br>') + '</p>', m.timestamp);
         } else {
-            appendChatBubble('assistant', DOMPurify.sanitize(marked.parse(m.content)), m.timestamp);
+            appendChatBubble('assistant', sanitizeModelHtml(m.content), m.timestamp);
         }
     }
 

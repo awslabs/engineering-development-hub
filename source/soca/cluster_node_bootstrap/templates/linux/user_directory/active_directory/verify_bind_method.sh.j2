@@ -1,0 +1,32 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+function verify_ad_bind_method {
+  log_info "Probing which bind methods the directory accepts"
+
+  local CLUSTER_ID="{{ context.get("/configuration/ClusterId") }}"
+  local CONFIGURED_METHOD="{{ context.get("/configuration/UserDirectory/ldap_auth_method") or "auto" }}"
+  local ALLOW_PLAINTEXT=""
+
+  if [[ "${CONFIGURED_METHOD}" == "simple" ]]; then
+    ALLOW_PLAINTEXT="--allow-plaintext"
+  fi
+
+  local PROBE_OUTPUT
+  local PROBE_RC
+  PROBE_OUTPUT=$(/opt/edh/${CLUSTER_ID}/cluster_manager/edhctl ad verify bind \
+    ${ALLOW_PLAINTEXT} --output json 2>&1)
+  PROBE_RC=$?
+  printf '%s\n' "${PROBE_OUTPUT}"
+
+  if [[ ${PROBE_RC} -ne 0 ]]; then
+    log_error "No acceptable bind method for the configured directory."
+    log_error "Every method above a plaintext simple bind was refused. A directory that requires signed or encrypted binds needs ldap_auth_method gssapi, which uses no certificate, or an ldaps endpoint with ldap_tls_ca_pem."
+    log_error "To accept sending the service account password unprotected, set /configuration/UserDirectory/ldap_auth_method to simple."
+    exit_fail "Directory bind preflight failed"
+  fi
+
+  log_info "Directory bind preflight passed"
+}
+
+verify_ad_bind_method

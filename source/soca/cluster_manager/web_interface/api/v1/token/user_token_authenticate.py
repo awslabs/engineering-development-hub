@@ -9,6 +9,7 @@ from flask_restful import Resource, reqparse
 from flask_babel import gettext as _
 
 from decorators import feature_flag, validate_password
+from feature_flags import is_user_allowed
 from models import ApiTokens
 from utils.token_service import (
     create_token,
@@ -16,14 +17,33 @@ from utils.token_service import (
     load_token_policy,
     validate_permissions_structure,
 )
+from utils.error import SocaError
 from utils.response import SocaResponse
 from utils.validators import Validators
+from utils import auth_response_deadline
 
 logger = logging.getLogger("soca_logger")
 
 
+def _shed_token_authentication():
+    """
+    Refuse a token authentication without touching the directory.
+
+    Answered when the hold budget is full. It reads no username.
+    """
+    return (
+        {"success": False, "message": auth_response_deadline.SHED_MESSAGE},
+        auth_response_deadline.SHED_STATUS_CODE,
+        auth_response_deadline.shed_retry_after_header().message,
+    )
+
+
 class UserTokenAuthenticate(Resource):
-    @feature_flag(flag_name="MY_API_TOKENS", mode="api")
+    @auth_response_deadline.constant_time_auth_response(
+        endpoint="/api/user/tokens/authenticate",
+        shed_response=_shed_token_authentication,
+    )
+    @feature_flag(flag_name="MY_API_TOKENS", mode="api", pre_auth=True)
     def post(self):
         """
         Authenticate with username/password and create a scoped API token
@@ -44,7 +64,7 @@ class UserTokenAuthenticate(Resource):
             required: true
             schema:
               type: string
-            description: SOCA username (LDAP)
+            description: EDH username (LDAP)
           - name: X-EDH-PASSWORD
             in: header
             required: true
@@ -173,14 +193,44 @@ class UserTokenAuthenticate(Resource):
                           hint:
                             type: string
         """
+        from utils.oidc_provider import password_login_allowed
+
+        if password_login_allowed().get("message") is not True:
+            auth_response_deadline.release_without_hold()
+            return SocaError.SSO_REQUIRED(
+                helper="Mint a token from the web portal."
+            ).as_flask()
+
         user = request.headers.get("X-EDH-USER")
         password = request.headers.get("X-EDH-PASSWORD")
 
         if not user or not password:
             return {"success": False, "message": "X-EDH-USER and X-EDH-PASSWORD headers are required."}, 401
 
-        if not validate_password(user=user, password=password):
+        if not (_bind := validate_password(user=user, password=password)).success:
             return {"success": False, "message": "Invalid credentials."}, 401
+
+        # Every record below keys on the directory's name, not the posted one.
+        user = _bind.message
+
+        # The password is proven from here on, so every reply below is
+        # released immediately. None of them can be reached without valid
+        # credentials for this account, so none carries an existence signal,
+        # and holding them would make a real user wait the full deadline for a
+        # message about their own request.
+        auth_response_deadline.release_without_hold()
+
+        # The decorator above checked only the global switch, so the per-user
+        # and per-group rules are decided here, on the resolved name.
+        _flag = is_user_allowed(flag_name="MY_API_TOKENS", user=user)
+        if _flag.get("message") is not True:
+            logger.warning("%s is not allowed to create an API token", user)
+            return {
+                "success": False,
+                "message": _(
+                    "Feature not available for you on this EDH cluster. Please contact your Administrator to enable it."
+                ),
+            }, 400
 
         parser = reqparse.RequestParser()
         parser.add_argument("name", type=str, required=True, location="json")

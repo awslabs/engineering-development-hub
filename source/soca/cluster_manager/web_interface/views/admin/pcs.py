@@ -1086,6 +1086,7 @@ def create_launch_template_simple():
     # silently dropped.
     _block_device_mappings = []
     _default_ebs_devices = {"1": "/dev/sdb", "2": "/dev/sdc"}
+    _allowed_ebs_types = ("gp3", "gp2", "io1", "io2", "st1", "sc1")
     for _slot in ("1", "2"):
         _size_raw = (request.form.get(f"ebs_size_{_slot}") or "").strip()
         if not _size_raw:
@@ -1105,6 +1106,13 @@ def create_launch_template_simple():
             request.form.get(f"ebs_device_{_slot}") or ""
         ).strip() or _default_ebs_devices[_slot]
         _vol_type = (request.form.get(f"ebs_type_{_slot}") or "gp3").strip()
+        if _vol_type not in _allowed_ebs_types:
+            flash(
+                _("EBS volume %(slot)s type %(volume_type)s is not supported.")
+                % {"slot": _slot, "volume_type": _vol_type},
+                "error",
+            )
+            return redirect(_detail_url)
         _encrypted = (
             request.form.get(f"ebs_encrypted_{_slot}") or "on"
         ).strip().lower() in ("1", "true", "on", "yes")

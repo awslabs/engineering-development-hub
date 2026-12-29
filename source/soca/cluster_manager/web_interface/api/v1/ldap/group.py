@@ -17,6 +17,7 @@ from ldap.dn import escape_dn_chars
 from ldap.filter import escape_filter_chars
 from flask_restful import Resource, reqparse
 from requests import get, put
+from itertools import islice
 import logging
 from flask import request
 from flask_babel import gettext as _
@@ -25,13 +26,133 @@ import re
 import errors
 import os
 import sys
+from utils.directory_existence import existing_identities
 from utils.error import SocaError
-from utils.identity_provider_client import SocaIdentityProviderClient
+from utils.identity_provider_client import (
+    SocaIdentityProviderClient,
+    resolve_user_dn,
+)
 from utils.response import SocaResponse
 from utils.config import SocaConfig
 from utils.http_client import SocaHttpClient
+from utils.validators import Validators
 
 logger = logging.getLogger("soca_logger")
+
+# openldap members are resolved by uid, batched so one group never builds an
+# unbounded search filter.
+_MEMBER_RESOLVE_BATCH = 200
+
+
+def _member_details(
+    identity_client: SocaIdentityProviderClient, members: list, group_dn: str
+) -> list:
+    """Account name and display name for each entry in a group's member list.
+
+    The directory stores membership differently per provider: openldap keeps
+    user names in memberUid, Active Directory keeps DNs in member. Callers that
+    show membership need the account name, so resolve both shapes here -- one
+    search for AD via the memberOf back-link, batched uid searches for openldap.
+
+    Every member is returned. One the people search does not account for -- a
+    nested group, a computer object, or any member at all when the search
+    itself failed -- comes back with resolved=False and its leading RDN value
+    as the name, so the caller can show it rather than silently dropping it.
+    """
+    if not Validators.is_list_not_empty(value=members):
+        return []
+
+    _openldap = config.Config.DIRECTORY_AUTH_PROVIDER in [
+        "openldap",
+        "existing_openldap",
+    ]
+    _people_base = config.Config.DIRECTORY_PEOPLE_SEARCH_BASE
+    _resolved = {}
+
+    def _record(entries):
+        _name_attribute = "uid" if _openldap else "sAMAccountName"
+        for _dn, _attributes in entries or []:
+            _username = (_attributes.get(_name_attribute) or [""])[0]
+            if not Validators.is_string_not_empty(value=_username):
+                continue
+            _given_name = (_attributes.get("givenName") or [""])[0]
+            _surname = (_attributes.get("sn") or [""])[0]
+            # Both directories match these case-insensitively, so key on a
+            # case-folded uid and on a normalized DN rather than the raw value.
+            _key = (
+                _username.lower()
+                if _openldap
+                else SocaIdentityProviderClient.normalized_dn(dn=_dn)
+            )
+            _resolved[_key] = {
+                "username": _username,
+                "display_name": f"{_given_name} {_surname}".strip() or _username,
+                "resolved": True,
+            }
+
+    if _openldap:
+        _remaining = iter(members)
+        while True:
+            _batch = list(islice(_remaining, _MEMBER_RESOLVE_BATCH))
+            if not Validators.is_list_not_empty(value=_batch):
+                break
+            _clauses = "".join(
+                f"(uid={SocaIdentityProviderClient.escape_filter_value(value=_member)})"
+                for _member in _batch
+            )
+            _entries = identity_client.search(
+                base=_people_base,
+                filter=f"(&(objectClass=person)(|{_clauses}))",
+                attr_list=["uid", "givenName", "sn"],
+            )
+            if _entries.get("success") is False:
+                logger.warning(
+                    "Unable to resolve member names for %s: %s",
+                    group_dn,
+                    _entries.get("message"),
+                )
+                break
+            _record(entries=_entries.get("message"))
+    else:
+        _entries = identity_client.search(
+            base=_people_base,
+            filter=(
+                "(&(objectCategory=person)(objectClass=user)(memberOf="
+                f"{SocaIdentityProviderClient.escape_filter_value(value=group_dn)}))"
+            ),
+            attr_list=["sAMAccountName", "givenName", "sn"],
+        )
+        if _entries.get("success") is False:
+            logger.warning(
+                "Unable to resolve member names for %s: %s",
+                group_dn,
+                _entries.get("message"),
+            )
+        else:
+            _record(entries=_entries.get("message"))
+
+    _details = []
+    for _member in members:
+        _entry = _resolved.get(
+            _member.lower()
+            if _openldap
+            else SocaIdentityProviderClient.normalized_dn(dn=_member)
+        )
+        if _entry is None:
+            _fallback = (
+                _member
+                if _openldap
+                else SocaIdentityProviderClient.first_rdn_value(dn=_member)
+            )
+            _entry = {
+                "username": _fallback,
+                "display_name": _fallback,
+                "resolved": False,
+            }
+        _details.append(_entry)
+
+    _details.sort(key=lambda _detail: _detail["username"].lower())
+    return _details
 
 
 class Group(Resource):
@@ -77,13 +198,28 @@ class Group(Resource):
                           type: string
                           description: LDAP Distinguished Name of the group
                           example: "cn=developers,ou=group,dc=edh-test,dc=internal"
+                        member_details:
+                          type: array
+                          description: One entry per member, resolved to an account name. resolved is false when the member could not be resolved to a user account, in which case username carries the leading RDN value.
+                          items:
+                            type: object
+                            properties:
+                              username:
+                                type: string
+                                example: "john.doe"
+                              display_name:
+                                type: string
+                                example: "John Doe"
+                              resolved:
+                                type: boolean
+                                example: true
                         members:
                           type: array
                           items:
                             type: string
-                          description: List of group members
+                          description: Group members exactly as the directory stores them -- memberUid values on openldap, member DNs on Active Directory
                           example: ["john.doe", "jane.smith"]
-          '203':
+          '404':
             description: Group not found
             content:
               application/json:
@@ -115,12 +251,12 @@ class Group(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA username for authentication
+              description: EDH username for authentication
             socaToken:
               type: apiKey
               in: header
               name: X-EDH-TOKEN
-              description: SOCA authentication token
+              description: EDH authentication token
         """
         parser = reqparse.RequestParser()
         parser.add_argument("group", type=str, location="args")
@@ -152,27 +288,38 @@ class Group(Resource):
                 filter=_filter,
                 attr_list=_attr_list,
             )
-            if _group.success is False:
-                logger.debug(f"{group} is not a valid LDAP group")
-                return SocaResponse(
-                    success=False, message=_(f"LDAP group {group} does not exist")
+            if _group.get("success") is False:
+                return SocaError.IDENTITY_PROVIDER_ERROR(
+                    helper=f"Unable to search group {group} because of {_group.get('message')}"
                 ).as_flask()
-            else:
-                group_base = ""
-                members = []
-                for group in _group.message:
-                    group_base = group[0]
-                    if _attr_list[1] in group[1].keys():
-                        for member in group[1][_attr_list[1]]:
-                            members.append(
-                                member.decode("utf-8")
-                                if isinstance(member, bytes)
-                                else member
-                            )
 
+            _entries = _group.get("message")
+            if not Validators.is_list_not_empty(value=_entries):
+                logger.debug("%s is not a valid LDAP group", group)
                 return SocaResponse(
-                    success=True, message={"group_dn": group_base, "members": members}
+                    success=False,
+                    message=_("LDAP group %(group)s does not exist", group=group),
+                    status_code=404,
                 ).as_flask()
+
+            _group_dn = _entries[0][0]
+            _members = [
+                _member.decode("utf-8") if Validators.is_bytes(value=_member) else _member
+                for _member in _entries[0][1].get(_attr_list[1]) or []
+            ]
+
+            return SocaResponse(
+                success=True,
+                message={
+                    "group_dn": _group_dn,
+                    "member_details": _member_details(
+                        identity_client=_soca_identity_client,
+                        members=_members,
+                        group_dn=_group_dn,
+                    ),
+                    "members": _members,
+                },
+            ).as_flask()
 
         except Exception as err:
             exc_type, exc_obj, exc_tb = sys.exc_info()
@@ -317,29 +464,31 @@ class Group(Resource):
             _soca_identity_client.bind_as_service_account()
             group_members = []
             if members is not None:
-                if not isinstance(members, list):
+                if not Validators.is_list(value=members):
                     return SocaError.IDENTITY_PROVIDER_ERROR(
                         helper="members must be a valid list"
                     ).as_flask()
 
-                _get_all_users = SocaHttpClient(
+                _found = existing_identities(
                     endpoint="/api/ldap/users",
+                    names=members,
                     headers={"X-EDH-TOKEN": config.Config.API_ROOT_KEY},
-                ).get()
-                if _get_all_users.success:
-                    all_users = _get_all_users.message
-                else:
+                )
+                if not _found.success:
                     return SocaError.IDENTITY_PROVIDER_ERROR(
-                        helper=f"Unable to retrieve the list of all SOCA users because of {_get_all_users.message}"
+                        helper=f"Unable to verify the supplied EDH users because of {_found.message}"
                     ).as_flask()
+                all_users = _found.message
 
                 for member in members:
-                    if member not in all_users.keys():
+                    _member = member.strip()
+                    if not _member:
+                        continue
+                    if _member not in all_users:
                         return SocaError.IDENTITY_PROVIDER_ERROR(
-                            helper=f"Unable to create group because supplied user {member} does not exist"
+                            helper=f"Unable to create group because supplied user {_member} does not exist"
                         ).as_flask()
-                    else:
-                        group_members.append(member)
+                    group_members.append(_member)
 
             if config.Config.DIRECTORY_AUTH_PROVIDER in [
                 "openldap",
@@ -623,18 +772,30 @@ class Group(Resource):
                 helper=f"Action {action} is not supported"
             ).as_flask()
 
-        # Modifying resources on ActiveDirectory require to supply the full DN for the user
-        if config.Config.DIRECTORY_AUTH_PROVIDER in [
-            "aws_ds_managed_activedirectory",
-        ]:
-            if not config.Config.DIRECTORY_PEOPLE_SEARCH_BASE.lower() in user.lower():
-                user_dn = f"cn={escape_dn_chars(user)},{config.Config.DIRECTORY_PEOPLE_SEARCH_BASE}"
+        try:
+            # Modifying resources on ActiveDirectory require to supply the full DN for the user.
+            # BOTH AD providers, not only the managed one: existing_active_directory
+            # fell through to a bare account name, which AD refuses as a member
+            # value. resolve_user_dn returns the object's real DN and passes a value
+            # that already carries the search base straight through.
+            #
+            # Inside the try, like the equivalent calls in sudo.py: this performs
+            # LDAP I/O through resolve_login_name, so an exception here has to
+            # reach the same handler as every other directory call in this
+            # method rather than escaping as an unhandled 500.
+            if config.Config.DIRECTORY_AUTH_PROVIDER in [
+                "aws_ds_managed_activedirectory",
+                "existing_active_directory",
+            ]:
+                _resolved_dn = resolve_user_dn(user=user)
+                if not _resolved_dn.success:
+                    return SocaError.IDENTITY_PROVIDER_ERROR(
+                        helper=f"Unable to modify group membership for {user} because its directory entry could not be resolved: {_resolved_dn.message}"
+                    ).as_flask()
+                user_dn = _resolved_dn.message
             else:
                 user_dn = user
-        else:
-            user_dn = user
 
-        try:
             _soca_identity_client = SocaIdentityProviderClient()
             _soca_identity_client.initialize()
             _soca_identity_client.bind_as_service_account()

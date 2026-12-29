@@ -15,13 +15,23 @@ REMOVE_PKGS=(
   dejavu-fonts-common
   python-sssdconfig
   compat-openldap
+  authselect-compat 
+  ec2-hibinit-agent 
+  http-parser 
+  pcre 
+  pcre-devel
 )
+
+
+ 
 
 # New packages to add (specific to this distro)
 ADD_PKGS=(
   python3-libselinux
   python3-sss
-  ec2-hibinit-agent
+  authselect
+  pcre2
+  pcre2-devel
 )
 
 if grep -qE "^exclude=.*kernel" /etc/dnf/dnf.conf /etc/yum.conf 2>/dev/null; then

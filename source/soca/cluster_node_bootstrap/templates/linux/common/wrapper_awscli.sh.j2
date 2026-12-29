@@ -7,6 +7,7 @@
 #   aws_cli <aws-cli-args...>
 #   aws_cli --no-cache <aws-cli-args...>
 #   aws_cli --no-cache --quiet-error <aws-cli-args...>
+#   aws_cli --no-log-output <aws-cli-args...>
 #
 # Behaviour:
 #   - Injects --region from the Jinja context (/configuration/Region) if not supplied.
@@ -20,6 +21,10 @@
 #   --no-cache      Bypass the ElastiCache response cache and always hit
 #                   the AWS API. Required for polling loops where a stale
 #                   cached value would be wrong (e.g. wait_for_ssm_sentinel).
+#
+#   --no-log-output Do not log the successful response body. For a call whose
+#                   stdout is a credential: the secretsmanager sub-command is
+#                   suppressed automatically, nothing else is.
 #
 #   --quiet-error   Downgrade non-throttling errors from ERROR log level
 #                   to DEBUG. Intended for polling loops where "not found"
@@ -46,11 +51,13 @@ function aws_cli () {
   local LOG_OUTPUT
   local _USER_NO_CACHE="false"
   local _USER_QUIET_ERROR="false"
+  local _USER_NO_LOG_OUTPUT="false"
 
   # Parse optional flags (must be first positional args, in any order).
   # Consume them so they don't leak into the underlying aws CLI
   # invocation. Known flags:
   #   --no-cache     -- skip the ElastiCache response cache
+  #   --no-log-output -- do not log the successful response body
   #   --quiet-error  -- downgrade non-throttling errors from ERROR to
   #                     DEBUG. Intended for polling loops where a
   #                     transient "not found" is expected -- keeps
@@ -63,6 +70,10 @@ function aws_cli () {
         ;;
       --quiet-error)
         _USER_QUIET_ERROR="true"
+        shift
+        ;;
+      --no-log-output)
+        _USER_NO_LOG_OUTPUT="true"
         shift
         ;;
       *)
@@ -95,6 +106,11 @@ function aws_cli () {
   if [[ "${_USER_NO_CACHE}" == "true" ]]; then
     CHECK_CACHE="false"
     log_info "aws_cli: cache bypass requested via --no-cache"
+  fi
+
+  # Only ever tightens, so it cannot re-enable logging for secretsmanager.
+  if [[ "${_USER_NO_LOG_OUTPUT}" == "true" ]]; then
+    LOG_OUTPUT="false"
   fi
 
   run_awscli_with_retry() {

@@ -34,6 +34,86 @@ import logging
 
 logger = logging.getLogger("soca_logger")
 
+# A TLSSecurityPolicy name carrying either marker requires forward secrecy,
+# which is what brings TLS 1.3 with it.
+_PFS_MARKER = "PFS"
+_FIPS_MARKER = "FIPS"
+
+
+def _report_reused_domain_tls_policy(
+    opensearch_client,
+    endpoint: str,
+    configured_policy,
+) -> None:
+    """Log the minimum TLS policy of a domain this install is reusing.
+
+    Config.analytics.tls_security_policy reaches the Domain construct only on
+    the create path, so on reuse it has no effect at all. Saying so beats both
+    silence and reconfiguring a domain other clusters may share.
+    """
+    try:
+        _domains = opensearch_client.list_domain_names().get("DomainNames", [])
+        _match = None
+        for _entry in _domains:
+            _name = _entry.get("DomainName")
+            if not _name:
+                continue
+            # Per domain: an undescribable one must not end the search.
+            try:
+                _status = opensearch_client.describe_domain(DomainName=_name).get(
+                    "DomainStatus", {}
+                )
+            except Exception as _describe_err:
+                logger.debug(
+                    "Could not describe analytics domain %s: %s",
+                    _name,
+                    _describe_err,
+                )
+                continue
+            # Match on the endpoint the operator supplied rather than on a name
+            # parsed out of it: a VPC domain's endpoint carries a service-added
+            # prefix and suffix, so the name is not a substring of it.
+            _endpoints = list((_status.get("Endpoints") or {}).values())
+            if _status.get("Endpoint"):
+                _endpoints.append(_status.get("Endpoint"))
+            # A describe never returns a scheme, so strip one off the supplied
+            # endpoint before comparing or an https:// value matches nothing.
+            _supplied = (endpoint or "").split("://")[-1].strip("/")
+            if any(_supplied in _candidate for _candidate in _endpoints):
+                _match = _status
+                break
+    except Exception as _err:
+        logger.warning(
+            f"Could not read the TLS policy of the reused analytics domain at "
+            f"{endpoint} ({_err}). Config.analytics.tls_security_policy "
+            f"({configured_policy}) is not applied to a reused domain."
+        )
+        return
+
+    if _match is None:
+        logger.warning(
+            f"No analytics domain in this account matches the endpoint "
+            f"{endpoint}. Config.analytics.tls_security_policy "
+            f"({configured_policy}) is not applied to a reused domain."
+        )
+        return
+
+    _live = (_match.get("DomainEndpointOptions") or {}).get("TLSSecurityPolicy")
+    _message = (
+        f"Reusing analytics domain {_match.get('DomainName')} with minimum TLS "
+        f"policy {_live}. Config.analytics.tls_security_policy "
+        f"({configured_policy}) applies only to a domain this installer "
+        f"creates."
+    )
+    if _live and (_PFS_MARKER in _live or _FIPS_MARKER in _live):
+        logger.info(_message)
+        return
+    logger.warning(
+        f"{_message} It has no forward secrecy and no TLS 1.3. Raise it with "
+        f"'edhctl crypto set -s opensearch_tls_policy', which changes a domain "
+        f"other clusters may also use."
+    )
+
 
 def analytics_opensearch(
     scope,
@@ -89,6 +169,29 @@ def analytics_opensearch(
         key_name="Config.analytics.deletion_policy",
         expected_type=str,
     ).upper()
+
+    # Minimum TLS policy on the domain endpoint. The default requires forward
+    # secrecy and makes TLS 1.3 available, which is a precondition for any
+    # hybrid key exchange the service may offer later.
+    _configured_tls_policy: str = get_config_key(
+        key_name="Config.analytics.tls_security_policy",
+        required=False,
+        default="TLS_1_2_PFS",
+        expected_type=str,
+    ).upper()
+    _tls_policy_choices = {
+        "TLS_1_0": opensearch.TLSSecurityPolicy.TLS_1_0,
+        "TLS_1_2": opensearch.TLSSecurityPolicy.TLS_1_2,
+        "TLS_1_2_PFS": opensearch.TLSSecurityPolicy.TLS_1_2_PFS,
+    }
+    if _configured_tls_policy not in _tls_policy_choices:
+        logger.error(
+            "Config.analytics.tls_security_policy %s is not one of %s",
+            _configured_tls_policy,
+            sorted(_tls_policy_choices.keys()),
+        )
+        sys.exit(1)
+    _tls_security_policy = _tls_policy_choices[_configured_tls_policy]
     _desired_engine: str = get_config_key(
         key_name="Config.analytics.engine",
         required=False,
@@ -336,7 +439,7 @@ def analytics_opensearch(
             ),
             enforce_https=True,
             node_to_node_encryption=True,
-            tls_security_policy=opensearch.TLSSecurityPolicy.TLS_1_2,
+            tls_security_policy=_tls_security_policy,
             version=opensearch.EngineVersion.open_search(_desired_engine_version),
             encryption_at_rest=opensearch.EncryptionAtRestOptions(
                 enabled=True,
@@ -393,3 +496,13 @@ def analytics_opensearch(
                 service_linked_role,
                 scope.soca_resources["os_sg"],
             )
+
+    else:
+        # A reused domain is not this cluster's to reconfigure: it can serve
+        # other clusters, and raising its minimum TLS policy could drop their
+        # clients. Report the difference instead of applying or ignoring it.
+        _report_reused_domain_tls_policy(
+            opensearch_client=_opensearch_client,
+            endpoint=user_specified_variables.os_endpoint,
+            configured_policy=_configured_tls_policy,
+        )

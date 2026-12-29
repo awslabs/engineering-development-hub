@@ -12,6 +12,7 @@ s3|original pipe-string only after checksum verification passes.
 
 import base64
 import hashlib
+import json
 import logging
 import os
 import time
@@ -48,8 +49,8 @@ class _PermanentError(ValueError):
       - the per-URL loop re-raises it instead of moving to the next URL, because
         a mismatch is a property of the bytes, not of the source that served them;
       - handler() converts it into a terminal `failed_permanent` RESULT rather
-        than an exception, so the state machine's States.ALL Retry (3 attempts,
-        10s then 20s) is not spent on a condition that will never succeed.
+        than an exception, so the state machine's States.ALL Retry is not spent
+        on a condition that will never succeed.
 
     A transient failure still raises, so it still retries.
     """
@@ -80,6 +81,25 @@ class _HashingReader:
 # this Lambda, D15). Falls back to the Lambda's region if no hint supplied.
 s3 = boto3.client("s3", region_name=MIRROR_REGION) if MIRROR_REGION else boto3.client("s3")
 ssm = boto3.client("ssm")
+
+try:
+    CLUSTER_TAGS = json.loads(os.environ.get("CLUSTER_TAGS", "") or "[]")
+except ValueError:
+    logger.warning("CLUSTER_TAGS is not valid JSON; parameters will be untagged")
+    CLUSTER_TAGS = []
+
+
+def _tag_parameter(name: str):
+    """Tag a parameter this Lambda owns. Never fails the run: the value is
+    authoritative and the tag is for cost allocation and teardown."""
+    if not name or not CLUSTER_TAGS:
+        return
+    try:
+        ssm.add_tags_to_resource(
+            ResourceType="Parameter", ResourceId=name, Tags=CLUSTER_TAGS
+        )
+    except Exception as err:
+        logger.warning(f"Could not tag {name}: {err}")
 
 
 def handler(event, context):
@@ -119,6 +139,7 @@ def _mirror_item(event, context):
         # Only s3_path is emitted today; default keeps the branch tolerant if reused.
         value = f"s3://{MIRROR_BUCKET}/{event.get('s3_target', '')}"
         ssm.put_parameter(Name=ck, Value=value, Type="String", Overwrite=True)
+        _tag_parameter(ck)
         logger.info(f"REPOINT(prefix): {ck} -> {value}")
         return {"status": "repointed", "config_key": ck, "value": value}
 
@@ -341,6 +362,7 @@ def _repoint(config_key: str, s3_target: str, original_url: str):
         return
     pipe_value = f"s3://{MIRROR_BUCKET}/{s3_target}|{original_url}"
     ssm.put_parameter(Name=config_key, Value=pipe_value, Type="String", Overwrite=True)
+    _tag_parameter(config_key)
     logger.info(f"REPOINT: {config_key} -> {pipe_value}")
 
 
@@ -363,6 +385,7 @@ def _write_original_fallback(config_key: str, original_url: str):
     ssm.put_parameter(
         Name=config_key, Value=original_url, Type="String", Overwrite=True
     )
+    _tag_parameter(config_key)
     logger.warning(f"REPOINT(original-fallback): {config_key} -> {original_url}")
 
 

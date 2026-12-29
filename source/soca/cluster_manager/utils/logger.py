@@ -223,11 +223,30 @@ class SocaLogger:
         else:
             self._formatter = logging.Formatter(formatter)
 
+    def _add_handler_once(self, handler):
+        # A named logger is shared, so a caller that re-creates its handler in a
+        # long-lived process stacks a second one writing the same records to the
+        # same file, each holding its own descriptor.
+        _target = getattr(handler, "baseFilename", None) or getattr(
+            handler, "stream", None
+        )
+        for _existing in self._logger.handlers:
+            _existing_target = getattr(_existing, "baseFilename", None) or getattr(
+                _existing, "stream", None
+            )
+            if _existing_target is _target or _existing_target == _target:
+                _existing.setLevel(self._level)
+                _existing.setFormatter(self._formatter)
+                handler.close()
+                return False
+        self._logger.addHandler(handler)
+        return True
+
     def stdout_handler(self):
         _handler = logging.StreamHandler(sys.stdout)
         _handler.setLevel(self._level)
         _handler.setFormatter(self._formatter)
-        self._logger.addHandler(_handler)
+        self._add_handler_once(handler=_handler)
         return self.get_logger()
 
     def file_handler(self, file_path: str):
@@ -235,7 +254,7 @@ class SocaLogger:
         _handler = logging.FileHandler(file_path)
         _handler.setLevel(self._level)
         _handler.setFormatter(self._formatter)
-        self._logger.addHandler(_handler)
+        self._add_handler_once(handler=_handler)
         return self.get_logger()
 
     def rotating_file_handler(
@@ -247,7 +266,7 @@ class SocaLogger:
         )
         _handler.setLevel(self._level)
         _handler.setFormatter(self._formatter)
-        self._logger.addHandler(_handler)
+        self._add_handler_once(handler=_handler)
         return self.get_logger()
 
     def timed_rotating_file_handler(
@@ -263,7 +282,7 @@ class SocaLogger:
         )
         _handler.setLevel(self._level)
         _handler.setFormatter(self._formatter)
-        self._logger.addHandler(_handler)
+        self._add_handler_once(handler=_handler)
         return self.get_logger()
 
     def get_logger(self):

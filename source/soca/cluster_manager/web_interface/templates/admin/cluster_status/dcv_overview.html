@@ -676,7 +676,7 @@
                                         </button>
                                     </div>
                                     <div class="text-muted small mb-2">
-                                        {{ _("Content-addressable cache of rendered SOCA bootstrap templates. Hits eliminate the per-create Jinja render + S3 upload (~1.0-1.5s savings per VDI/HPC node create).") }}
+                                        {{ _("Content-addressable cache of rendered EDH bootstrap templates. Hits eliminate the per-create Jinja render + S3 upload (~1.0-1.5s savings per VDI/HPC node create).") }}
                                     </div>
                                     <div id="bootstrapCacheStats" class="row g-2">
                                         <div class="col-md-3"><strong>{{ _("Status") }}:</strong> <span id="bcEnabled">--</span></div>
@@ -1677,7 +1677,7 @@
 
                         // ===== Session Path drill-down =====
                         // Opens a Bootstrap modal showing the end-to-end
-                        // path for one session: SOCA UUID -> client ->
+                        // path for one session: EDH UUID -> client ->
                         // gateway fleet -> broker (Ignite node) -> DCV
                         // server (instance). Driven by the JSON
                         // endpoint at /admin/cluster_status/dcv_session_path/<id>.

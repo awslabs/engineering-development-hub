@@ -109,6 +109,18 @@
 
                                              <div class="form-group">
                                                 <label data-toggle="tooltip" data-placement="top"
+                                                       title="{{ _("What the launch form offers users for this stack.") }}"
+                                                       for="instance_type_selection">{% trans link='<a target="_blank" href="/admin/virtual_desktops/capacity_groups">manage Capacity Groups</a>'|safe %}Users may choose ({{ link }}){% endtrans %}</label>
+                                                <select class="form-control" id="instance_type_selection" name="instance_type_selection">
+                                                   <option value="both">{{ _("An instance type or a capacity group") }}</option>
+                                                   <option value="group">{{ _("Capacity groups only") }}</option>
+                                                   <option value="type">{{ _("Instance types only") }}</option>
+                                                </select>
+                                                <small class="form-text text-muted" id="instance_type_selection_help"></small>
+                                             </div>
+
+                                             <div class="form-group">
+                                                <label data-toggle="tooltip" data-placement="top"
                                                        title="{{ _("EBS fast-restore acceleration for desktops built from this stack. Inherit = use the cluster default; Off = lazy load; 100-300 MiB/s = pre-fetch the root volume on launch (faster first boot/resume, higher for larger stacks).") }}"
                                                        for="volume_acceleration">{{ _("Volume Acceleration (Fast-Restore)") }}</label>
                                                 <select class="form-control" id="volume_acceleration" name="volume_acceleration">
@@ -181,14 +193,32 @@
                             {% if software_stack_info.ami_arch %}
                             <p class="small mb-3">
                                 <span class="badge badge-dark" style="font-size:90%">{{ _("Architecture") }}: {{ software_stack_info.ami_arch }}</span>
-                                <span class="text-muted">{{ _("locked to this stack's AMI — only matching-architecture instance types are selectable.") }}</span>
+                                <span class="text-muted">{{ _("locked to this stack's AMI - only matching-architecture instance types are selectable.") }}</span>
                             </p>
                             {% endif %}
+                            <p class="small mb-3">
+                                {% if software_stack_info.ami_boot_mode %}
+                                <span class="badge badge-dark" style="font-size:90%">{{ _("Boot mode") }}: {{ software_stack_info.ami_boot_mode }}</span>
+                                {% endif %}
+                                {% if software_stack_info.ami_tpm_support %}
+                                <span class="badge badge-dark" style="font-size:90%">{{ _("TPM") }}: {{ software_stack_info.ami_tpm_support }}</span>
+                                {% endif %}
+                                {% if software_stack_info.ami_boot_mode == "uefi" or software_stack_info.ami_tpm_support %}
+                                <span class="text-muted">{{ _("read from the AMI at registration. Instance types that cannot provide these are offered grayed out with the reason; bare metal types cannot provide either.") }}</span>
+                                {% elif software_stack_info.ami_boot_mode %}
+                                <span class="text-muted">{{ _("read from the AMI at registration. uefi-preferred boots on either firmware, so no instance type is restricted.") }}</span>
+                                {% else %}
+                                <span class="badge badge-light" style="font-size:90%">{{ _("Firmware") }}: {{ _("no constraint declared") }}</span>
+                                <span class="text-muted">{{ _("this AMI declares neither a boot mode nor a TPM requirement, so no instance type is restricted.") }}</span>
+                                {% endif %}
+                            </p>
                             <form id="pool-form" action="/admin/virtual_desktops/software_stacks/edit/pool" method="post">
                                 <div class="form-group form-check">
                                     <input type="checkbox" class="form-check-input" id="pool_enabled">
                                     <label class="form-check-label" for="pool_enabled">{{ _("Enable pooling for this software stack") }}</label>
                                 </div>
+
+                                <div id="pool-auto-disabled-note" class="alert alert-info" style="display:none;">{{ _("Pooling turned off: a pool needs at least one instance type. Add one to turn it back on.") }}</div>
 
                                 <div id="pool-parked-warning" class="alert alert-warning" style="display:none;"></div>
 
@@ -233,11 +263,11 @@
                                             </div>
                                             <div class="form-group form-check">
                                                 <input type="checkbox" class="form-check-input" id="pool_allow_recycle">
-                                                <label class="form-check-label" for="pool_allow_recycle">{{ _("Allow recycle (return sanitized desktops to the pool — admin risk acceptance)") }}</label>
+                                                <label class="form-check-label" for="pool_allow_recycle">{{ _("Allow recycle (return sanitized desktops to the pool - admin risk acceptance)") }}</label>
                                             </div>
                                             <div class="form-group form-check">
                                                 <input type="checkbox" class="form-check-input" id="pool_recycle_on_lt">
-                                                <label class="form-check-label" for="pool_recycle_on_lt">{{ _("Auto-recycle pool on launch template change (uniform fleet — brief cold launches during refresh)") }}</label>
+                                                <label class="form-check-label" for="pool_recycle_on_lt">{{ _("Auto-recycle pool on launch template change (uniform fleet - brief cold launches during refresh)") }}</label>
                                             </div>
                                             <div class="form-group form-check" style="display:none">
                                                 <input type="checkbox" class="form-check-input" id="pool_hint">
@@ -291,7 +321,7 @@
                             col.innerHTML =
                                 '<div class="card shadow-sm h-100"><div class="card-body p-3">' +
                                   '<div class="d-flex align-items-center mb-1" style="gap:8px">' +
-                                    '<div class="pe-type-wrap flex-grow-1"><input class="form-control pe-type" type="text" placeholder="g6f.large" autocomplete="off"><span class="pe-ok-icon">\u2713</span></div>' +
+                                    '<div class="pe-type-wrap flex-grow-1"><input class="form-control pe-type" type="text" placeholder="g7.2xlarge" autocomplete="off"><span class="pe-ok-icon">\u2713</span></div>' +
                                     '<div class="form-check form-switch mb-0" title="{{ _("Enable / disable this instance type") }}"><input class="form-check-input pe-enabled" type="checkbox" role="switch"></div>' +
                                     '<button type="button" class="btn btn-link text-danger p-0 pe-del" title="{{ _("Remove") }}" style="font-size:18px;line-height:1;text-decoration:none">&times;</button>' +
                                   '</div>' +
@@ -358,7 +388,7 @@
                                 }
                                 var removing = col.classList.toggle('pe-removing');
                                 if (removing) {
-                                    _del.title = '{{ _("Scheduled for removal on next Save — click to undo") }}';
+                                    _del.title = '{{ _("Scheduled for removal on next Save - click to undo") }}';
                                     col.title = '{{ _("Scheduled for removal on next Save") }}';
                                 } else {
                                     _del.title = '{{ _("Remove") }}';
@@ -450,10 +480,40 @@
                                 banner.style.display = 'none';
                             }
                         }
+                        // Instance types that would reach the API: a card marked for
+                        // removal is omitted at submit, so it does not count here.
+                        function poolEffectiveEntryCount() {
+                            var _count = 0;
+                            entriesBody.querySelectorAll('.pe-card:not(.pe-removing)').forEach(function (card) {
+                                var _type = card.querySelector('.pe-type');
+                                if (_type && _type.value.trim()) _count += 1;
+                            });
+                            return _count;
+                        }
+
+                        // Removing the last instance type turns pooling off rather than
+                        // failing the save: an enabled pool with no types is refused by
+                        // the API, and winding pooling down is a normal thing to do.
+                        function syncPoolEnabledWithEntries() {
+                            var _box = document.getElementById('pool_enabled');
+                            var _note = document.getElementById('pool-auto-disabled-note');
+                            if (!_box) return;
+                            if (_box.checked && poolEffectiveEntryCount() === 0) {
+                                _box.checked = false;
+                                if (_note) _note.style.display = 'block';
+                                updateParkedWarning();
+                            } else if (_note && (_box.checked || poolEffectiveEntryCount() > 0)) {
+                                _note.style.display = 'none';
+                            }
+                        }
+
                         document.getElementById('pool_enabled').addEventListener('change', updateParkedWarning);
                         entriesBody.addEventListener('input', updateParkedWarning);
                         entriesBody.addEventListener('change', updateParkedWarning);
                         entriesBody.addEventListener('click', updateParkedWarning);
+                        entriesBody.addEventListener('input', syncPoolEnabledWithEntries);
+                        entriesBody.addEventListener('change', syncPoolEnabledWithEntries);
+                        entriesBody.addEventListener('click', syncPoolEnabledWithEntries);
                         updateParkedWarning();
 
                         document.getElementById('pool-form').addEventListener('submit', function (ev) {
@@ -492,7 +552,10 @@
                             });
                             const tz = document.getElementById('pool_timezone').value.trim();
                             const payload = {
-                                enabled: document.getElementById('pool_enabled').checked,
+                                // No instance type reaches the API, so pooling goes out
+                                // disabled whatever the checkbox says: the two cannot
+                                // disagree and the save cannot be refused for it.
+                                enabled: entries.length > 0 && document.getElementById('pool_enabled').checked,
                                 pool_state: document.getElementById('pool_state').value,
                                 allow_recycle: document.getElementById('pool_allow_recycle').checked,
                                 recycle_on_lt_change: document.getElementById('pool_recycle_on_lt').checked,
@@ -681,7 +744,7 @@
                             var w = el.closest('.pe-type-wrap'); if (w) w.classList.remove('is-ok');
                             var err = el.parentNode.querySelector('.pe-type-err');
                             if (!err) { err = document.createElement('div'); err.className = 'pe-type-err'; el.parentNode.appendChild(err); }
-                            err.textContent = '{{ _("Already added — one card per instance type") }}';
+                            err.textContent = '{{ _("Already added - one card per instance type") }}';
                             var card = el.closest('.pe-card'); if (card) card.classList.add('pe-card-invalid');
                             updatePoolSaveState();
                         }
@@ -829,7 +892,48 @@
                         <i class="fas fa-angle-up"></i>
                     </a>
 
-                {% include 'common/footer.html' %}
+                
+<script>
+// "Users may choose" is stored per stack in software_stack_launch_policy and
+// saved on change through /api/dcv/capacity_groups/launch_policy, so it does
+// not have to be threaded through the software-stack save path.
+(function () {
+    var sel = document.getElementById("instance_type_selection");
+    if (!sel) { return; }
+    var stackId = {{ software_stack_info.id | tojson }};
+    var current = {{ (software_stack_info.instance_type_selection or 'both') | tojson }};
+    var help = document.getElementById("instance_type_selection_help");
+    sel.value = current;
+    function note(msg, bad) {
+        if (!help) { return; }
+        help.textContent = msg;
+        help.className = "form-text " + (bad ? "text-danger" : "text-muted");
+    }
+    sel.addEventListener("change", function () {
+        var body = new URLSearchParams();
+        body.append("software_stack_id", stackId);
+        body.append("instance_type_selection", sel.value);
+        fetch("/api/dcv/capacity_groups/launch_policy", {method: "POST", body: body})
+            .then(function (r) { return r.json(); })
+            .then(function (d) {
+                if (d && d.success) {
+                    current = sel.value;
+                    note({{ _('Saved.')|tojson }});
+                } else {
+                    sel.value = current;
+                    note((d && d.message) ? String(d.message)
+                         : {{ _('Could not save that setting.')|tojson }}, true);
+                }
+            })
+            .catch(function () {
+                sel.value = current;
+                note({{ _('Could not save that setting (network error).')|tojson }}, true);
+            });
+    });
+})();
+</script>
+
+{% include 'common/footer.html' %}
                 <script>
                     $(document).ready(function () {
                         // enable tooltip

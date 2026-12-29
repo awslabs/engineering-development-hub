@@ -13,6 +13,14 @@
  *   data-label-field  (default "display_name")  field shown in the dropdown
  *   data-require       (optional "true")  block form submit until a pick is made
  *                                         (only meaningful with a separate sink)
+ *   data-disabled-field (optional)  result field that marks a row as not selectable
+ *   data-disabled-when  (default "true")  value of that field that disables the row
+ *   data-disabled-note  (optional)  text shown after a disabled row's label
+ *   data-multi          (optional "true")  results are checkboxes; checked values
+ *                                          collect in the data-pending container
+ *   data-pending        (required with data-multi)  id of the pending list
+ *   data-input-name     (default "user")  form field name for each pending value
+ *   Any element with data-pending-count="<pending id>" shows the pending count.
  */
 (function () {
     if (window.__socaTypeaheadLoaded) { return; }
@@ -20,6 +28,11 @@
     var css =
         ".soca-th-results,.soca-user-results{position:absolute;z-index:1050;width:100%;max-height:260px;overflow-y:auto;display:none;}" +
         ".soca-th-results .list-group-item,.soca-user-results .list-group-item{cursor:pointer;text-align:left;}" +
+        ".soca-th-note{margin-left:0.75rem;}" +
+        ".soca-th-option{display:flex;align-items:center;margin-bottom:0;cursor:pointer;}" +
+        ".soca-th-option input[type=checkbox]{margin:0 0.75rem 0 0;}" +
+        ".soca-th-option.disabled > *{opacity:0.55;}" +
+        ".soca-th-pending{margin-top:0.5rem;}" +
         // UseBootstrapTag copies the input's .form-control onto its chip box,
         // whose fixed height clips wrapped chip rows. Let it grow, keep an
         // input-height baseline, and allow vertical padding for multiple rows.
@@ -55,9 +68,69 @@
         var sink = sinkId ? document.getElementById(sinkId) : input;
         var valueField = input.getAttribute("data-value-field") || "username";
         var labelField = input.getAttribute("data-label-field") || "display_name";
+        var disabledField = input.getAttribute("data-disabled-field");
+        var disabledWhen = input.getAttribute("data-disabled-when") !== "false";
+        var disabledNote = input.getAttribute("data-disabled-note") || "";
+        var multi = input.getAttribute("data-multi") === "true";
+        var pendingId = input.getAttribute("data-pending");
+        var pendingBox = pendingId ? document.getElementById(pendingId) : null;
+        var inputName = input.getAttribute("data-input-name") || "user";
+        var pending = {};
+        if (multi && !pendingBox) { return; }
+        if (multi) { sink = input; input._socaPending = pending; }
         var separate = sink && sink !== input;
 
         function clearBox() { results.innerHTML = ""; results.style.display = "none"; }
+
+        function noteEl() {
+            var note = document.createElement("small");
+            note.className = "text-muted soca-th-note";
+            note.textContent = disabledNote;
+            return note;
+        }
+
+        function optionRow(val, label, checked, isDisabled) {
+            var el = document.createElement("label");
+            el.className = "list-group-item list-group-item-action soca-th-option" + (isDisabled ? " disabled" : "");
+            var cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.checked = checked;
+            cb.disabled = isDisabled;
+            cb.dataset.value = val;
+            el.appendChild(cb);
+            var text = document.createElement("span");
+            text.textContent = label; // textContent: no HTML injection from directory values
+            el.appendChild(text);
+            if (isDisabled) {
+                el.setAttribute("aria-disabled", "true");
+                if (disabledNote) { el.appendChild(noteEl()); }
+            }
+            return { el: el, checkbox: cb };
+        }
+
+        function renderPending() {
+            pendingBox.innerHTML = "";
+            Object.keys(pending).sort().forEach(function (val) {
+                var row = optionRow(val, pending[val], true, false);
+                row.checkbox.addEventListener("change", function () {
+                    delete pending[val];
+                    renderPending();
+                    var match = results.querySelectorAll("input[type=checkbox]");
+                    match.forEach(function (c) { if (c.dataset.value === val) { c.checked = false; } });
+                });
+                var hidden = document.createElement("input");
+                hidden.type = "hidden";
+                hidden.name = inputName;
+                hidden.value = val;
+                row.el.appendChild(hidden);
+                pendingBox.appendChild(row.el);
+            });
+            var count = Object.keys(pending).length;
+            document.querySelectorAll('[data-pending-count="' + pendingId + '"]').forEach(function (el) {
+                el.textContent = String(count);
+            });
+            if (count) { input.classList.remove("is-invalid"); }
+        }
 
         function showSpinner() {
             results.innerHTML = '<span class="list-group-item text-muted"><span class="spinner-border spinner-border-sm me-2" role="status"></span>Searching...</span>';
@@ -79,10 +152,30 @@
                 if (val === undefined || val === null || val === "") { return; }
                 var label = it[labelField] || val;
                 if (label !== val) { label = label + " (" + val + ")"; }
+                var isDisabled = Boolean(disabledField) && Boolean(it[disabledField]) === disabledWhen;
+                if (multi) {
+                    var row = optionRow(val, label, pending.hasOwnProperty(val), isDisabled);
+                    if (!isDisabled) {
+                        row.checkbox.addEventListener("change", function () {
+                            if (row.checkbox.checked) { pending[val] = label; } else { delete pending[val]; }
+                            renderPending();
+                        });
+                    }
+                    results.appendChild(row.el);
+                    return;
+                }
                 var b = document.createElement("button");
                 b.type = "button";
                 b.className = "list-group-item list-group-item-action";
                 b.textContent = label; // textContent: no HTML injection from directory values
+                if (isDisabled) {
+                    b.disabled = true;
+                    b.classList.add("disabled");
+                    b.setAttribute("aria-disabled", "true");
+                    if (disabledNote) { b.appendChild(noteEl()); }
+                    results.appendChild(b);
+                    return;
+                }
                 b.addEventListener("click", function () {
                     if (separate) { sink.value = val; input.value = label; }
                     else { input.value = val; }
@@ -126,7 +219,12 @@
     //   data-allow-star   ("true")  enforce '*' as an exclusive token
     // Backend contract (comma-separated value on the target input) is unchanged.
     function initTagSearch(target) {
-        if (typeof UseBootstrapTag !== "function") { return; }
+        // Without the library the field stays a plain text box that looks
+        // functional and searches nothing, so say which page is missing it.
+        if (typeof UseBootstrapTag !== "function") {
+            console.error("soca-tagsearch needs vendor/use-bootstrap-tag/use-bootstrap-tag.js, which this page does not load");
+            return;
+        }
         var endpoint = target.getAttribute("data-endpoint");
         if (!endpoint) { return; }
         var valueField = target.getAttribute("data-value-field") || "username";
@@ -303,6 +401,15 @@
             f.addEventListener("submit", function (e) {
                 for (var i = 0; i < requireds.length; i++) {
                     var ta = requireds[i];
+                    if (ta._socaPending) {
+                        if (!Object.keys(ta._socaPending).length) {
+                            e.preventDefault();
+                            ta.classList.add("is-invalid");
+                            ta.focus();
+                            return;
+                        }
+                        continue;
+                    }
                     var sinkId = ta.getAttribute("data-sink") || ta.getAttribute("data-hidden");
                     var sink = sinkId ? document.getElementById(sinkId) : null;
                     if (sink && !sink.value) {

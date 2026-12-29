@@ -24,12 +24,13 @@ from utils.http_client import SocaHttpClient
 from utils.error import SocaError
 from utils.response import SocaResponse
 from utils.validators import Validators
+from utils.session_naming import DISPLAY_NAME_MAX_CHARS
 from helpers.vdi_root_volume import root_size_defaults
+from helpers.vdi_hibernation import auto_enable_is_on
+from utils.datamodels.constants import WAYLAND_BASE_OS
 from utils.identity_provider_client import SocaIdentityProviderClient
 from utils.aws.boto3_wrapper import get_boto
 from models import SoftwareStacks, VirtualDesktopProfiles
-import boto3
-import botocore
 import fnmatch
 import pytz
 import json
@@ -195,6 +196,21 @@ def index():
             _m, _s = divmod(_secs, 60)
             return f"{_m}m {_s}s" if _m else f"{_s}s"
         return ""
+
+    # A nominated or publishing saved desktop stays listed, with its actions
+    # withheld until the cluster owns a copy of its image.
+    from helpers.golden_image_lock import golden_lock_states as _golden_lock_states
+    from helpers.golden_image_lock import status_text as _golden_status_text
+    _locks = _golden_lock_states(saved_images=_saved_rows)
+    _lock_by_id = _locks.get("message") if _locks.get("success") is not False else {}
+
+    def _golden_lock(r):
+        return (_lock_by_id.get(r.id) or {}).get("locked") is True
+
+    def _golden_lock_text(r):
+        _status = (_lock_by_id.get(r.id) or {}).get("status")
+        return _golden_status_text(status=_status) if _status else ""
+
     _saved_desktops = [
         {
             "id": r.id,
@@ -208,6 +224,8 @@ def index():
             "source": r.source,
             "state": r.state,
             "pinned": r.pinned,
+            "golden_locked": _golden_lock(r=r),
+            "golden_lock_text": _golden_lock_text(r=r),
         }
         for r in _saved_rows
     ]
@@ -321,9 +339,24 @@ def index():
     else:
         logger.warning(f"Unable to read VDI root volume defaults: {_root_size_defaults.message}")
 
+    # Built here, not in the template, so the form offers only what
+    # create_virtual_desktop will accept for that base OS.
+    _session_types_by_base_os = {}
+    for _base_os, _meta in config.Config.DCV_BASE_OS.items():
+        _types = list(config.Config.DCV_ALLOWED_SESSION_TYPES)
+        if _meta.get("family") == "windows":
+            _types = [_t for _t in _types if _t != "virtual"]
+        elif _base_os in WAYLAND_BASE_OS:
+            _types = [_t for _t in _types if _t != "console"]
+        _session_types_by_base_os[_base_os] = _types
+
     return render_template(
         "virtual_desktops.html",
         allow_spot=_allow_spot,
+        # Drives the launch modal's hibernation copy. With the flag on, an
+        # unticked box no longer means hibernation is off, so the form has to
+        # say so rather than leaving the user to discover it after launch.
+        auto_enable_hibernation=auto_enable_is_on(),
         allow_saved_desktops=_allow_saved_desktops,
         allow_golden_image_publish=_allow_golden_image_publish,
         saved_desktops=_saved_desktops,
@@ -331,6 +364,7 @@ def index():
         recycle_ttl_days=_ttl_days,
         quota=_quota,
         allowed_dcv_session_types=config.Config.DCV_ALLOWED_SESSION_TYPES,
+        dcv_session_types_by_base_os=_session_types_by_base_os,
         software_stacks=_software_stacks,
         vdi_root_defaults=_vdi_root_defaults,
         subnet_info=_subnet_info,
@@ -349,6 +383,10 @@ def index():
         screenshot_privacy_default=_masking_default,
         vdi_cards_per_row=_cards_per_row,
         show_session_uuid_tile=_show_session_uuid_tile,
+        # The title length the client enforces, counted in codepoints so
+        # it matches the server. Passed rather than hardcoded in the
+        # template so there is one definition of the limit.
+        vdi_title_max_chars=DISPLAY_NAME_MAX_CHARS,
         # Browser refresh interval for the screenshot thumbnail. Match the
         # broker-side Lambda polling cadence so we never refresh the URL
         # faster than the Lambda actually puts a new image -- otherwise
@@ -519,10 +557,18 @@ def resume_saved_desktop():
     _saved_image_id = request.form.get("saved_image_id", None)
     _spot = request.form.get("spot", "false")
     _instance_type = request.form.get("instance_type", "")
+    _session_name = request.form.get("session_name", "")
     _resp = SocaHttpClient(
         endpoint="/api/dcv/virtual_desktops/resume_saved_desktop",
         headers={"X-EDH-USER": session["user"], "X-EDH-TOKEN": session["api_key"]},
-    ).post(data={"saved_image_id": _saved_image_id, "spot": _spot, "instance_type": _instance_type})
+    ).post(
+        data={
+            "saved_image_id": _saved_image_id,
+            "spot": _spot,
+            "instance_type": _instance_type,
+            "session_name": _session_name,
+        }
+    )
     if _resp.get("success") is True:
         flash(_("Resuming your saved desktop - it will appear shortly as it boots and re-registers with the broker."), "success")
     else:
@@ -621,12 +667,12 @@ def saved_images_progress():
     return jsonify(success=True, message=_results)
 
 
-@virtual_desktops.route("/virtual_desktops/start", methods=["GET"])
+@virtual_desktops.route("/virtual_desktops/start", methods=["POST"])
 @login_required
 @feature_flag(flag_name="VIRTUAL_DESKTOPS", mode="view")
 def start():
-    _session_uuid = request.args.get("session_uuid", None)
-    logger.info(f"Received following parameters {request.args} to start DCV Session")
+    _session_uuid = request.form.get("session_uuid", None)
+    logger.info(f"Received following parameters {request.form} to start DCV Session")
 
     # Delete a desktop
     _start_desktop_request = SocaHttpClient(
@@ -673,6 +719,43 @@ def schedule():
         flash(
             _(
                 f"Unable to update schedule: {_update_desktop_schedule_request.get('message')} "
+            ),
+            "error",
+        )
+
+    return redirect("/virtual_desktops")
+
+
+@virtual_desktops.route("/virtual_desktops/rename", methods=["POST"])
+@login_required
+@feature_flag(flag_name="VIRTUAL_DESKTOPS", mode="view")
+def rename():
+    _session_uuid = request.form.get("session_uuid", None)
+    _session_name = request.form.get("session_name", None)
+    # The title is not logged with the rest of the form: it is the only
+    # free-text field here, and a rename is routine enough that its content
+    # does not belong in the web tier log.
+    logger.info("Received rename request for DCV session %s", _session_uuid)
+
+    _rename_request = SocaHttpClient(
+        endpoint="/api/dcv/virtual_desktops/rename",
+        headers={
+            "X-EDH-USER": session["user"],
+            "X-EDH-TOKEN": session["api_key"],
+        },
+    ).put(data={"session_uuid": _session_uuid, "session_name": _session_name})
+
+    if _rename_request.get("success") is True:
+        _stored = (_rename_request.get("message") or {}).get("session_name", "")
+        flash(
+            _("Your virtual desktop has been renamed to %(name)s", name=_stored),
+            "success",
+        )
+    else:
+        flash(
+            _(
+                "Unable to rename this virtual desktop: %(reason)s",
+                reason=_rename_request.get("message"),
             ),
             "error",
         )
@@ -817,9 +900,8 @@ def build_dcv_session_file(owner: str, session_uuid: str) -> dict:
     )
 
     if _is_high_scale:
-        _dcv_host = (
-            SocaConfig(key="/dcv/frontend_nlb_dns").get_value().get("message", "")
-        )
+        from utils.dcv_gateway_host import get_dcv_gateway_host
+        _dcv_host = get_dcv_gateway_host().get("message", "")
         # In high-scale mode, _check_session.authentication_token is the broker
         # session id (opaque UUID), not a token. The native DCV client connects
         # with sessionid=<broker session id> and a fresh JWT fetched on demand.
@@ -923,7 +1005,7 @@ def timeline_detail(session_uuid: str):
     # match, rendering every dual-written event twice. Capped at 200.
     from utils.dcv_event_store import recent_events, normalize_ts
     try:
-        _envelopes = recent_events(f"dcv#{session_uuid}", limit=200)
+        _envelopes = recent_events(scope=f"dcv#{session_uuid}", limit=200)
     except Exception as _ev_err:
         logger.warning(f"timeline DDB event read failed for {session_uuid}: {_ev_err}")
         _envelopes = []

@@ -5,6 +5,7 @@ import os
 import sys
 import logging
 import boto3
+from datetime import datetime, timezone
 from botocore.exceptions import ClientError
 
 logging.getLogger().setLevel(logging.INFO)
@@ -19,9 +20,62 @@ This function is managed by AWS StepFunction:
 ec2_client = boto3.client("ec2")
 cfn_client = boto3.client("cloudformation")
 
+# Must exceed the worst-case activation wait plus settle buffer.
+GRACE_PERIOD_SECONDS_DEFAULT = 1800
+
 
 class CleanupFailed(Exception):
     pass
+
+
+def grace_period_seconds() -> int:
+    _raw = os.environ.get("EDH_PG_GRACE_PERIOD_SECONDS")
+    if not _raw:
+        return GRACE_PERIOD_SECONDS_DEFAULT
+    try:
+        _value = int(_raw)
+    except (TypeError, ValueError):
+        logging.warning(
+            f"EDH_PG_GRACE_PERIOD_SECONDS={_raw} is not an integer, using {GRACE_PERIOD_SECONDS_DEFAULT}"
+        )
+        return GRACE_PERIOD_SECONDS_DEFAULT
+    if _value < 0:
+        logging.warning(
+            f"EDH_PG_GRACE_PERIOD_SECONDS={_raw} is negative, using {GRACE_PERIOD_SECONDS_DEFAULT}"
+        )
+        return GRACE_PERIOD_SECONDS_DEFAULT
+    return _value
+
+
+def is_within_grace_period(pg_name: str, tags: list) -> bool:
+    _created_on = next(
+        (tag["Value"] for tag in tags if tag["Key"] == "edh:CreatedOn"), None
+    )
+    if not _created_on:
+        logging.info(
+            f"Placement Group {pg_name} has no edh:CreatedOn tag, treating it as old"
+        )
+        return False
+
+    try:
+        _created_at = datetime.fromisoformat(_created_on)
+    except ValueError:
+        logging.warning(
+            f"Placement Group {pg_name} has an unparseable edh:CreatedOn={_created_on}, treating it as within the grace period"
+        )
+        return True
+
+    if _created_at.tzinfo is None:
+        _created_at = _created_at.replace(tzinfo=timezone.utc)
+
+    _grace = grace_period_seconds()
+    _age_seconds = (datetime.now(timezone.utc) - _created_at).total_seconds()
+    if _age_seconds < _grace:
+        logging.info(
+            f"Placement Group {pg_name} is {int(_age_seconds)}s old, within the {_grace}s grace period"
+        )
+        return True
+    return False
 
 
 def delete_placement_group(pg_name: str) -> bool:
@@ -137,6 +191,17 @@ def clean_orphaned_pg_on_schedule() -> bool:
                         "Associated CloudFormation stack is an active stack, skipping ..."
                     )
                     continue
+                elif stack_status.startswith("DELETE_"):
+                    logging.info(
+                        f"Associated stack is being deleted ({stack_status}), deleting Placement Group {pg_name}"
+                    )
+                    if not delete_placement_group(pg_name=pg_name):
+                        _success = False
+                elif stack_status.endswith("_IN_PROGRESS"):
+                    logging.info(
+                        f"Associated stack is mid-transition ({stack_status}), waiting ..."
+                    )
+                    continue
                 else:
                     logging.info(
                         f"Associated stack is not active ({stack_status}), deleting Placement Group"
@@ -150,6 +215,11 @@ def clean_orphaned_pg_on_schedule() -> bool:
                     error_code == "ValidationError"
                     and "does not exist" in e.response["Error"]["Message"]
                 ):
+                    if is_within_grace_period(pg_name=pg_name, tags=tags):
+                        logging.info(
+                            f"Associated stack {_found_associated_stack_id} does not exist yet, keeping Placement Group {pg_name}"
+                        )
+                        continue
                     logging.info(
                         f"Associated stack {_found_associated_stack_id} does not exist, deleting Placement Group {pg_name}"
                     )

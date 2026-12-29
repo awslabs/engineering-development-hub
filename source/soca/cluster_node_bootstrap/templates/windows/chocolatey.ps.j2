@@ -23,7 +23,7 @@ function Install-Chocolatey
         # cannot parse. Download the install script to disk via the shared helper
         # (handles the mirror format), then execute it.
         $ChocoUrl = "{{ context.get("/system/chocolatey/url") }}"
-        $ChocoInstaller = "$env:TEMP\choco-install.ps1"
+        $ChocoInstaller = "$env:EDHBootstrapAssetsFolder\choco-install.ps1"
         Invoke-SOCAFileDownload -DownloadUrl $ChocoUrl -SaveAs $ChocoInstaller
         iex (Get-Content -Raw $ChocoInstaller)
 

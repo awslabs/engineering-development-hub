@@ -207,22 +207,26 @@
                                                     <div class="form-group position-relative">
                                                         <input type="text" class="form-control soca-typeahead" autocomplete="off"
                                                                data-endpoint="/api/ldap/users" data-require="true"
-                                                               data-hidden="grant_user_hidden" data-results="grant_user_results"
+                                                               data-multi="true" data-pending="grant_pending" data-input-name="user"
+                                                               data-results="grant_user_results"
+                                                               data-disabled-field="is_admin" data-disabled-when="true"
+                                                               data-disabled-note="{{ _('Already an admin') }}"
                                                                placeholder="{{ _('Type at least 2 characters to search users') }}">
-                                                        <input type="hidden" id="grant_user_hidden" name="user">
                                                         <div id="grant_user_results" class="list-group soca-user-results"></div>
                                                     </div>
+                                                    <div id="grant_pending" class="list-group soca-th-pending"></div>
+                                                    <br>
                                                     <div class="form-group form-check">
                                                         <input type="checkbox" class="form-check-input"
-                                                               name="admin_verif" id="admin_reset_verif" required>
-                                                        <label class="form-check-label" for="admin_verif">{% trans action='<strong>grant</strong>'|safe %}I am sure I want to {{ action }} Admin permission to this user{% endtrans %}</label>
+                                                               name="admin_verif" id="admin_verif" required>
+                                                        <label class="form-check-label" for="admin_verif">{% trans action='<strong>grant</strong>'|safe %}I am sure I want to {{ action }} Admin permission to the selected users{% endtrans %}</label>
                                                     </div>
                                                     <div>
                                                         <input type="hidden" name="action" value="grant">
                                                         <input type="hidden" name="csrf_token"
                                                                value="{{ csrf_token() }}">
 
-                                                        <button type="submit" class="btn btn-success" {% if directory_read_only %}disabled{% endif %}>{{ _("Grant Admin permission") }}
+                                                        <button type="submit" class="btn btn-success" {% if directory_read_only %}disabled{% endif %}>{{ _("Grant Admin permission") }} (<span data-pending-count="grant_pending">0</span>)
                                                         </button>
                                                     </div>
                                                 </form>
@@ -238,21 +242,25 @@
                                                     <div class="form-group position-relative">
                                                         <input type="text" class="form-control soca-typeahead" autocomplete="off"
                                                                data-endpoint="/api/ldap/users" data-require="true"
-                                                               data-hidden="revoke_user_hidden" data-results="revoke_user_results"
+                                                               data-multi="true" data-pending="revoke_pending" data-input-name="user"
+                                                               data-results="revoke_user_results"
+                                                               data-disabled-field="is_admin" data-disabled-when="false"
+                                                               data-disabled-note="{{ _('Not an admin') }}"
                                                                placeholder="{{ _('Type at least 2 characters to search users') }}">
-                                                        <input type="hidden" id="revoke_user_hidden" name="user">
                                                         <div id="revoke_user_results" class="list-group soca-user-results"></div>
                                                     </div>
+                                                    <div id="revoke_pending" class="list-group soca-th-pending"></div>
+                                                    <br>
                                                     <div class="form-group form-check">
                                                         <input type="checkbox" class="form-check-input"
                                                                name="sudo_revoke_verif" id="sudo_revoke_verif" required>
-                                                        <label class="form-check-label" for="sudo_revoke_verif">{% trans action='<strong>revoke</strong>'|safe %}I am sure I want to {{ action }} Admin permission to this user{% endtrans %}</label>
+                                                        <label class="form-check-label" for="sudo_revoke_verif">{% trans action='<strong>revoke</strong>'|safe %}I am sure I want to {{ action }} Admin permission to the selected users{% endtrans %}</label>
                                                     </div>
                                                     <div>
                                                         <input type="hidden" name="action" value="revoke">
                                                         <input type="hidden" name="csrf_token"
                                                                value="{{ csrf_token() }}">
-                                                        <button type="submit" class="btn btn-danger" {% if directory_read_only %}disabled{% endif %}>{{ _("Revoke Admin permission") }}
+                                                        <button type="submit" class="btn btn-danger" {% if directory_read_only %}disabled{% endif %}>{{ _("Revoke Admin permission") }} (<span data-pending-count="revoke_pending">0</span>)
                                                         </button>
                                                     </div>
                                                 </form>
@@ -264,6 +272,22 @@
                         </div>
 
                         <script src="/static/js/soca_typeahead.js"></script>
+                        <script>
+                            document.addEventListener("DOMContentLoaded", function () {
+                                var _hash = window.location.hash;
+                                if (_hash && /^#nav-[\w-]+$/.test(_hash)) {
+                                    var _link = document.querySelector('#nav-tab [href="' + _hash + '"]');
+                                    if (_link) {
+                                        bootstrap.Tab.getOrCreateInstance(_link).show();
+                                    }
+                                }
+                                document.querySelectorAll('#nav-tab [data-bs-toggle="tab"]').forEach(function (_tab) {
+                                    _tab.addEventListener("shown.bs.tab", function () {
+                                        history.replaceState(null, "", _tab.getAttribute("href"));
+                                    });
+                                });
+                            });
+                        </script>
 
                         <a class="scroll-to-top rounded" href="#page-top">
                             <i class="fas fa-angle-up"></i>

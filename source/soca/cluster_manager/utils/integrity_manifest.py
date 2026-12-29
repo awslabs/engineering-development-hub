@@ -248,14 +248,13 @@ def compute_manifest_digest(files: dict) -> str:
 
 
 def git_identity(directory: str) -> tuple:
-    # Returns (commit, dirty). A dev install routinely runs from a worktree
-    # with uncommitted changes, so a bare commit SHA would report two
-    # materially different trees as the same build -- the dirty flag is what
-    # keeps build_id honest.
+    # Returns (commit, uncommitted). A dev install routinely runs from a
+    # worktree with uncommitted changes, so a bare commit SHA would report two
+    # materially different trees as the same build.
     #
     # Absence of git is not an error: a customer installing from an extracted
     # release tarball has no repository. Unknown provenance is reported as
-    # dirty because that is the conservative reading.
+    # uncommitted because that is the conservative reading.
     #
     # No directory at all is the same case, and is handled here rather than by
     # the except clause below: subprocess raises TypeError on a None argument,
@@ -283,6 +282,21 @@ def git_identity(directory: str) -> tuple:
         return "", True
 
 
+def provenance_fields(build_type: str, git_directory: str) -> tuple:
+    # Returns (fields, build_id_prefix). A release manifest ships to the public
+    # GitHub tarball, where an internal commit SHA resolves to nothing because
+    # publishing squashes history; manifest_digest is the identity a recipient
+    # can recompute, and the internal release ledger joins on it.
+    _commit, _uncommitted = git_identity(directory=git_directory)
+    if build_type == BUILD_TYPE_RELEASE:
+        return {}, ""
+    return (
+        {"git_commit": _commit, "uncommitted": _uncommitted},
+        f"{_commit[:7] if _commit else 'nogit'}"
+        f"{'+uncommitted' if _uncommitted else ''}-",
+    )
+
+
 def build_manifest(
     tree_root: str, version: str, build_type: str, git_directory: str
 ) -> dict:
@@ -291,21 +305,17 @@ def build_manifest(
     # generated against a populated node tree from swallowing them.
     _files = build_file_map(tree_root=tree_root, skip_runtime=True)
     _manifest_digest = compute_manifest_digest(files=_files)
-    _commit, _dirty = git_identity(directory=git_directory)
-
-    _short_commit = _commit[:7] if _commit else "nogit"
-    _build_id = (
-        f"{_short_commit}{'+dirty' if _dirty else ''}-{_manifest_digest[:6]}"
+    _provenance, _build_id_prefix = provenance_fields(
+        build_type=build_type, git_directory=git_directory
     )
 
     return {
         "version": version,
         "build_type": build_type,
         "target": "code",
-        "git_commit": _commit,
-        "git_dirty": _dirty,
+        **_provenance,
         "manifest_digest": _manifest_digest,
-        "build_id": _build_id,
+        "build_id": f"{_build_id_prefix}{_manifest_digest[:6]}",
         # timezone.utc rather than datetime.UTC: the latter is 3.11+, and this
         # module is deliberately runnable by any Python that happens to be
         # available, including a distro 3.9.
@@ -467,19 +477,17 @@ def build_installer_manifest(
         exclude_prefixes=(f"{CODE_TREE_PREFIX}/",),
     )
     _manifest_digest = compute_manifest_digest(files=_files)
-    _commit, _dirty = git_identity(directory=git_directory)
-    _short_commit = _commit[:7] if _commit else "nogit"
+    _provenance, _build_id_prefix = provenance_fields(
+        build_type=build_type, git_directory=git_directory
+    )
 
     return {
         "version": version,
         "build_type": build_type,
         "target": "installer",
-        "git_commit": _commit,
-        "git_dirty": _dirty,
+        **_provenance,
         "manifest_digest": _manifest_digest,
-        "build_id": (
-            f"{_short_commit}{'+dirty' if _dirty else ''}-{_manifest_digest[:6]}"
-        ),
+        "build_id": f"{_build_id_prefix}{_manifest_digest[:6]}",
         "built_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "files": _files,
     }

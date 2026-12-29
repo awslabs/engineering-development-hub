@@ -105,6 +105,9 @@ def get_db_cluster_identifier() -> SocaResponse:
         for _page in _paginator.paginate():
             for _cluster in _page.get("DBClusters", []):
                 _tags = {t.get("Key"): t.get("Value") for t in _cluster.get("TagList", [])}
+                # a scheduler datastore cluster is not the web app database
+                if "edh:SchedulerIdentifier" in _tags:
+                    continue
                 if _tags.get("edh:ClusterId") == _cluster_id:
                     _matches.append(
                         {

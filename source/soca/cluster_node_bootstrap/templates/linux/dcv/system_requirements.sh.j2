@@ -59,6 +59,20 @@ ResultActive=no" > /etc/polkit-1/localauthority/50-local.d/repos.pkla
        sed -i 's/#WaylandEnable=false/WaylandEnable=false/' /etc/gdm3/custom.conf
        systemctl restart gdm3
 
+    {% elif context.get("/job/BaseOS") in ("rhel10", "rocky10") %}
+      # Wayland-only: DCV serves virtual sessions here, so Wayland stays ENABLED
+      # and no Xorg/XDummy path is set up. egl-utils provides eglinfo.
+      packages_generic_command groupinstall "Server with GUI" -y --skip-broken
+      packages_install egl-utils
+      systemctl set-default graphical.target
+      systemctl restart gdm
+
+    {% elif context.get("/job/BaseOS") == "ubuntu2604" %}
+      # Wayland-only: see the rhel10/rocky10 arm above. mesa-utils provides eglinfo.
+      packages_install ubuntu-desktop gdm3 mesa-utils
+      systemctl set-default graphical.target
+      systemctl restart gdm3
+
     {% else %}
       log_info "No additional customization needed for this OS"
     {% endif %}

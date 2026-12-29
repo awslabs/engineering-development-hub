@@ -15,6 +15,7 @@
 
 # Validate umask
 {% include "templates/linux/umask.sh.j2" %}
+{% include "templates/linux/crypto_policy.sh.j2" %}
 
 # Verify previous EDH Bootstrap lock presence
 if [[ -f "/root/.edh_bootstrap_controller_{{ context.get('/configuration/ClusterId') }}_completed" ]]; then

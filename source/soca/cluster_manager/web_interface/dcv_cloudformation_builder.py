@@ -37,6 +37,7 @@ from utils.response import SocaResponse
 from utils.error import SocaError
 from utils.cast import SocaCastEngine
 from utils.aws.ec2_helper import describe_images
+from helpers.vdi_cpu_options import resolve_cpu_options
 from utils.version import __version__
 from utils.aws.cfn_tag_helper import (
     build_launch_template_tag_specifications,
@@ -108,7 +109,7 @@ def main(**launch_parameters):
         t = Template()
         t.set_version("2010-09-09")
         t.set_description(
-            f"(SOCA) - Base template to deploy DCV nodes version {__version__}"
+            f"(EDH) - Base template to deploy DCV nodes version {__version__}"
         )
         # Async placement: subnet + ODCR are chosen by the DcvPlacement Lambda
         # at stack-create time and injected as CFN parameters by CapacityExecutor,
@@ -127,14 +128,62 @@ def main(**launch_parameters):
             t.add_parameter(
                 Parameter("CapacityReservationSource", Type="String", Default="auto")
             )
+
             t.add_parameter(
                 Parameter("LaunchTemplateNameSuffix", Type="String", Default="")
             )
+            # --- Per-instance-type values, injected at stack-create time ------
+            #
+            # A capacity group makes the launched instance type a RUNTIME
+            # decision: DcvPlacement walks the admin's priority list and the
+            # winner is not known when this template is rendered. Three
+            # properties are derived from the instance type and would fail the
+            # launch outright if they stayed baked for the REQUESTED type:
+            #
+            #   InstanceType       -- the wrong instance launches
+            #   CpuOptions         -- EC2 REJECTS RunInstances when CoreCount /
+            #                         ThreadsPerCore do not match the type
+            #   HibernationOptions -- Configured=True on a type that cannot
+            #                         hibernate fails the launch
+            #
+            # CapacityExecutor supplies all four from the per-candidate map the
+            # controller parked in placement_context.
+            #
+            # CpuCoreCount / CpuThreadsPerCore are Type="Number" on purpose: a
+            # Number parameter goes into the integer CoreCount property with no
+            # string-to-integer coercion. 0 is the sentinel for "omit the
+            # property entirely", which is what resolve_cpu_options returning
+            # None means (Windows, bare metal, and any single-thread type such
+            # as Graviton). Same empty-value-plus-condition shape this template
+            # already uses for CapacityReservationId / HasOdcr.
+            t.add_parameter(Parameter("InstanceType", Type="String"))
+            t.add_parameter(Parameter("CpuCoreCount", Type="Number", Default=0))
+            t.add_parameter(Parameter("CpuThreadsPerCore", Type="Number", Default=0))
+            t.add_parameter(Parameter("Hibernate", Type="String", Default="false"))
+            # How the placed candidate is bought. A capacity group entry is a
+            # shape PLUS a lifecycle, so the same priority list can hold
+            # "c8i.2xlarge on-demand" and "c8i.2xlarge spot" -- which of the
+            # two won is a runtime fact, exactly like the instance type.
+            # Defaults to on-demand so a context parked before this parameter
+            # existed still resolves.
+            t.add_parameter(Parameter("Lifecycle", Type="String", Default="on-demand"))
             t.add_condition(
                 "HasOdcr", Not(Equals(Ref("CapacityReservationId"), ""))
             )
+            t.add_condition(
+                "HasCpuOptions", Not(Equals(Ref("CpuCoreCount"), "0"))
+            )
+            t.add_condition("HasHibernation", Equals(Ref("Hibernate"), "true"))
+            t.add_condition("IsSpot", Equals(Ref("Lifecycle"), "spot"))
         _subnet_value = (
             Ref("SubnetId") if _async_placement else launch_parameters["subnet_id"]
+        )
+        # The launched instance type: a CFN parameter on the async path (the
+        # priority walk decides it), the requested type literal otherwise.
+        _instance_type_value = (
+            Ref("InstanceType")
+            if _async_placement
+            else launch_parameters["instance_type"]
         )
         allow_anonymous_data_collection = launch_parameters["DefaultMetricCollection"]
         # Launch Actual Capacity
@@ -153,7 +202,15 @@ def main(**launch_parameters):
             "edh:JobOwner": str(launch_parameters["user"]),
             "edh:NodeType": "dcv_node",
             "edh:JobProject": str(launch_parameters["project"]),
-            "edh:DCVSupportHibernate": str(launch_parameters["hibernate"]).lower(),
+            # Per-candidate on the async path, for the same reason
+            # HibernationOptions is: the placed type may not be the requested
+            # one. A Ref as a tag Value is already proven through this same
+            # build_tag_specifications call by edh:CapacityReservationSource.
+            "edh:DCVSupportHibernate": (
+                Ref("Hibernate")
+                if launch_parameters.get("async_placement", False)
+                else str(launch_parameters["hibernate"]).lower()
+            ),
             "edh:ClusterId": str(launch_parameters["cluster_id"]),
             "edh:DCVSessionUUID": str(launch_parameters["session_uuid"]),
             "edh:DCVSystem": str(launch_parameters["base_os"]),
@@ -255,10 +312,63 @@ def main(**launch_parameters):
                 EnableResourceNameDnsAAAARecord=True,
                 EnableResourceNameDnsARecord=True,
             )
-        if launch_parameters["hibernate"] is True:
-            ltd.HibernationOptions = ec2.HibernationOptions(Configured=True)
-        ltd.InstanceType = launch_parameters["instance_type"]
-        if launch_parameters.get("spot") is True:
+        if launch_parameters["hibernate"] is True or _async_placement:
+            # On the async path hibernation is per-candidate: a priority list
+            # can hold types that cannot hibernate, and Configured=True on one
+            # of those fails the launch. The condition resolves it at
+            # stack-create from the Hibernate parameter.
+            ltd.HibernationOptions = (
+                If(
+                    "HasHibernation",
+                    ec2.HibernationOptions(Configured=True),
+                    Ref("AWS::NoValue"),
+                )
+                if _async_placement
+                else ec2.HibernationOptions(Configured=True)
+            )
+        ltd.InstanceType = _instance_type_value
+
+        # SMT control. Desktops used to launch with every thread presented and
+        # then have half of them offlined in-guest by
+        # templates/linux/disable_hyperthreading.sh.j2, which does not persist
+        # across a reboot and makes a hibernation image write stall outright.
+        # Removing SMT at the hypervisor instead means the guest never sees a
+        # sibling to offline. helpers/vdi_cpu_options.py owns the policy and
+        # returns None whenever the topology cannot be stated or the type has
+        # no SMT to control, in which case EC2 launches the type's default.
+        _cpu_options = resolve_cpu_options(
+            launch_parameters["instance_type"], launch_parameters.get("base_os")
+        )
+        if _async_placement:
+            # Per-candidate on the async path: CoreCount / ThreadsPerCore come
+            # from the two Number parameters, and the whole property is omitted
+            # when CpuCoreCount is 0 (what resolve_cpu_options returning None
+            # means for the placed type). _cpu_options above is still computed
+            # because the nested-virt custom resource below consumes it.
+            ltd.CpuOptions = If(
+                "HasCpuOptions",
+                ec2.CpuOptions(
+                    CoreCount=Ref("CpuCoreCount"),
+                    ThreadsPerCore=Ref("CpuThreadsPerCore"),
+                ),
+                Ref("AWS::NoValue"),
+            )
+        elif _cpu_options is not None:
+            ltd.CpuOptions = ec2.CpuOptions(
+                CoreCount=_cpu_options.core_count,
+                ThreadsPerCore=_cpu_options.threads_per_core,
+            )
+        if _async_placement:
+            # Per-candidate on the async path: a priority list can mix
+            # on-demand and spot entries, and which one the walk reached is
+            # not known when this template is rendered. The condition resolves
+            # it at stack-create from the Lifecycle parameter.
+            ltd.InstanceMarketOptions = If(
+                "IsSpot",
+                ec2.InstanceMarketOptions(MarketType="spot"),
+                Ref("AWS::NoValue"),
+            )
+        elif launch_parameters.get("spot") is True:
             ltd.InstanceMarketOptions = ec2.InstanceMarketOptions(MarketType="spot")
         ltd.IamInstanceProfile = IamInstanceProfile(
             Arn=launch_parameters["VdiNodeInstanceProfileArn"]
@@ -303,10 +413,16 @@ def main(**launch_parameters):
             else "default"
         )
 
-        if _async_placement and not launch_parameters.get("spot"):
+        if _async_placement:
             # ODCR id is supplied at stack-create time via the
             # CapacityReservationId parameter. If/NoValue omits the spec
-            # entirely when the Lambda reserved no ODCR (empty string).
+            # entirely when the Lambda reserved no ODCR (empty string), which
+            # is also what a spot candidate looks like: capacity reservations
+            # are on-demand capacity, so the walk reserves nothing for spot
+            # and passes "" through. HasOdcr therefore covers both cases and
+            # this branch no longer needs its own spot test.
+            # A launch template refuses a target alongside any other
+            # preference, so overflow is decided in the walk.
             ltd.CapacityReservationSpecification = If(
                 "HasOdcr",
                 CapacityReservationSpecification(
@@ -370,6 +486,15 @@ def main(**launch_parameters):
             _nested_virt_cr.NodeCount = "1"
             _nested_virt_cr.InstanceTypes = [launch_parameters["instance_type"]]
             _nested_virt_cr.StackName = lt.LaunchTemplateName
+            # This path does not launch from the template directly: the Lambda
+            # calls RunInstances, because CpuOptions.NestedVirtualization
+            # cannot be expressed in CloudFormation. So the topology has to be
+            # handed over separately or a nested-virt desktop would come up on
+            # the type's default thread count. Same handoff the HPC
+            # orchestrator does (orchestrator/cloudformation_builder.py).
+            if _cpu_options is not None:
+                _nested_virt_cr.CoreCount = str(_cpu_options.core_count)
+                _nested_virt_cr.ThreadsPerCore = str(_cpu_options.threads_per_core)
             t.add_resource(_nested_virt_cr)
         else:
             instance = ec2.Instance("VirtualDesktopInstance")
@@ -388,7 +513,11 @@ def main(**launch_parameters):
             metrics = CustomResourceSendAnonymousMetrics("SendAnonymousData")
             metrics.ServiceToken = launch_parameters["SolutionMetricsLambda"]
             metrics.DesiredCapacity = "1"
-            metrics.InstanceType = str(launch_parameters["instance_type"])
+            metrics.InstanceType = (
+                _instance_type_value
+                if _async_placement
+                else str(launch_parameters["instance_type"])
+            )
             metrics.Efa = "false"
             metrics.ScratchSize = "0"
             metrics.RootSize = str(launch_parameters["disk_size"])

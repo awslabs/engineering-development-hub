@@ -7,7 +7,7 @@ function disable_nvidia_nouveau () {
   
   {% if context.get("/job/BaseOS") in ["amazonlinux2", "amazonlinux2023", "amazonlinux2027"] %}
     log_info "NVIDIA installer automatically disable NOUVEAU driver, no extra configuration is needed"
-  {% elif context.get("/job/BaseOS") == "rocky9" %}
+  {% elif context.get("/job/BaseOS") in ("rocky9", "rocky10") %}
    rm -rf /etc/modprobe.d/blacklist-nouveau.conf
    echo "blacklist nouveau" > /etc/modprobe.d/blacklist-nouveau.conf
    echo "options nouveau modeset=0" >> /etc/modprobe.d/blacklist-nouveau.conf
@@ -26,7 +26,7 @@ blacklist nvidiafb
 blacklist rivatv
 EOF
     sed -i "s/^GRUB_CMDLINE_LINUX=\"/&rdblacklist=nouveau/" /etc/default/grub
-    {% if context.get("/job/BaseOS") in ["ubuntu2204", "ubuntu2404"] %}
+    {% if context.get("/job/BaseOS") in ["ubuntu2204", "ubuntu2404", "ubuntu2604"] %}
         update-grub
     {% else %}
         grub2-mkconfig -o /boot/grub2/grub.cfg

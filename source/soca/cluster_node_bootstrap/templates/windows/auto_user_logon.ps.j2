@@ -5,13 +5,28 @@
 function Configure-Logon {
     {% if context.get('/configuration/UserDirectory/provider') in ("openldap", "existing_openldap") %}
         {% if context.get('/dcv/WindowsAutoLogon') == "true" %}
-            Log-Info -Message "Configuring AutoLogon"
-            New-ItemProperty -Path "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" -Name "AutoAdminLogon" -PropertyType "DWord" -Value 1 -Force
-            New-ItemProperty -Path "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" -Name "DefaultUserName" -PropertyType "String" -Value "$env:EDH_DCV_SESSION_OWNER" -Force
-            New-ItemProperty -Path "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" -Name "DefaultPassword" -PropertyType "String" -Value "{{ context.get('/dcv/LocalAdminPassword') }}" -Force
+            # No delivered password: auto-logon stays disarmed.
+            if ([string]::IsNullOrEmpty($env:EDH_DCV_LOCAL_ADMIN_PASSWORD)) {
+                Log-Info -Message "No local admin password delivered for this instance; skipping AutoLogon"
+            }
+            else {
+                Log-Info -Message "Configuring AutoLogon"
+                New-ItemProperty -Path "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" -Name "AutoAdminLogon" -PropertyType "DWord" -Value 1 -Force
+                New-ItemProperty -Path "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" -Name "DefaultUserName" -PropertyType "String" -Value "$env:EDH_DCV_SESSION_OWNER" -Force
+                New-ItemProperty -Path "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" -Name "DefaultPassword" -PropertyType "String" -Value $env:EDH_DCV_LOCAL_ADMIN_PASSWORD -Force
+            }
         {% endif %}
     {% elif context.get('/configuration/UserDirectory/provider') in ("aws_ds_managed_activedirectory", "existing_active_directory") %}
         $ShortName = "$env:EDH_AD_SHORT_NAME"
+        # Fall back to the rendered cluster value when the env var is not in
+        # this process. EDH_AD_SHORT_NAME is set in PROCESS scope by
+        # 00_session_env.ps1, so it is not guaranteed in every bootstrap stage
+        # that includes this file -- 02_setup.ps1.j2 reads the short name
+        # straight from the Jinja context for exactly this reason. Without the
+        # fallback the pre-reboot include below silently skips the seed.
+        if ([string]::IsNullOrEmpty($ShortName)) {
+            $ShortName = "{{ context.get('/configuration/UserDirectory/short_name', '') }}"
+        }
         Log-Info -Message "Pre-filling AD login fields: DefaultUserName=$env:EDH_DCV_SESSION_OWNER (no auto-logon for AD)"
         New-ItemProperty -Path "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" -Name "DefaultUserName" -PropertyType "String" -Value "$env:EDH_DCV_SESSION_OWNER" -Force
         if (-not [string]::IsNullOrEmpty($ShortName)) {
@@ -19,6 +34,36 @@ function Configure-Logon {
             New-ItemProperty -Path "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" -Name "DefaultDomainName" -PropertyType "String" -Value $ShortName -Force
         } else {
             Log-Info -Message "EDH_AD_SHORT_NAME not set in per-session env; skipping DefaultDomainName pre-fill"
+        }
+
+        # The Winlogon values above are NOT what the Windows 10/11 logon screen
+        # pre-fills from. The modern credential provider reads LastLoggedOnUser /
+        # LastLoggedOnSAMUser under Authentication\LogonUI; Winlogon's
+        # DefaultUserName and DefaultDomainName are consulted for AUTO-logon.
+        # On a fresh desktop nobody has signed in yet, so those LogonUI values do
+        # not exist and the user is handed an empty username field and has to
+        # type DOMAIN\user -- even though the pre-fill above ran minutes earlier.
+        # Measured on a Windows 11 Enterprise desktop: Winlogon written 18:18:12,
+        # first interactive logon 18:23:12, and the LogonUI key did not appear
+        # until that logon created it.
+        #
+        # Seeding them here gives the owner a ready user tile with only a
+        # password prompt. No credential is stored: these are display hints, not
+        # secrets, which is the whole point of doing it this way rather than
+        # setting AutoAdminLogon with a DefaultPassword.
+        if (-not [string]::IsNullOrEmpty($ShortName)) {
+            $_logonUi = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI"
+            $_qualified = "$ShortName\$env:EDH_DCV_SESSION_OWNER"
+            if (-not (Test-Path $_logonUi)) { New-Item -Path $_logonUi -Force | Out-Null }
+            Log-Info -Message "Seeding logon screen user tile: $_qualified"
+            New-ItemProperty -Path $_logonUi -Name "LastLoggedOnUser" -PropertyType "String" -Value $_qualified -Force
+            New-ItemProperty -Path $_logonUi -Name "LastLoggedOnSAMUser" -PropertyType "String" -Value $_qualified -Force
+            New-ItemProperty -Path $_logonUi -Name "LastLoggedOnDisplayName" -PropertyType "String" -Value "$env:EDH_DCV_SESSION_OWNER" -Force
+            # Password credential provider, so the tile opens on a password box
+            # rather than defaulting to another provider.
+            New-ItemProperty -Path $_logonUi -Name "LastLoggedOnProvider" -PropertyType "String" -Value "{60B78E88-EAD8-445C-9CFD-0B87F74EA6CD}" -Force
+        } else {
+            Log-Info -Message "EDH_AD_SHORT_NAME not set; skipping logon screen user tile seed"
         }
     {% endif %}
 }

@@ -46,6 +46,11 @@ function Configure-DCVSession {
     Log-Info -Message "Enable DCV disable-display-sleep"
     New-ItemProperty -Path "${dcvPath}\security" -Name "disable-display-sleep" -PropertyType "DWord" -Value 1 -Force
 
+    {% if context.get("/job/BaseOS") == "windows2028" %}
+    Log-Info -Message "Forcing the software-cursor assumption to avoid a duplicate pointer"
+    New-ItemProperty -Path "${dcvPath}\input" -Name "pointer-size-hardware-limit" -PropertyType "DWord" -Value 1 -Force
+    {% endif %}
+
     Log-Info -Message "Enable Session storage"
     $storageRootPath = "C:\{{ context.get('/system/dcv/session_storage') }}"
     if (!(Test-Path -Path $storageRootPath)) {

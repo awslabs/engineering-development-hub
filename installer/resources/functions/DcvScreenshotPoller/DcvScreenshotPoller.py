@@ -20,7 +20,7 @@ Bucket layout: keys are flat at the bucket root, "<session_id>.jpg".
 The cluster id is no longer encoded in the path because the bucket itself
 is per-cluster (named "<cluster>-dcv-screenshots-<account>").
 
-Broker API contract (NICE DCV Session Manager Broker 2025.0):
+Broker API contract (Amazon DCV Session Manager Broker):
 - POST /describeSessions  body {} -> {RequestId, Sessions:[{Id, Owner, Type,
   State, Server:{...}, ...}]}
 - POST /getSessionScreenshots  body [{SessionId, MaxWidth, MaxHeight}] ->
@@ -29,7 +29,7 @@ Broker API contract (NICE DCV Session Manager Broker 2025.0):
 
 Authorization is disabled at the broker (enable-authorization=false), so no
 bearer/JWT is required. The broker validates that the requesting principal
-matches the DCV server permission grant — see dcv_server.sh.j2 which writes
+matches the DCV server permission grant -- see dcv_server.sh.j2 which writes
 a default.perm granting `screenshot` to %any%.
 """
 
@@ -397,13 +397,6 @@ def lambda_handler(event, context):
         # visual feedback that "the VDI booted, just nobody's logged in yet".
         BLANK_IMAGE_BYTES_THRESHOLD = 1024
 
-        # Sessions that already have a stored screenshot. The blank/small
-        # suppression below only applies once a session has a prior shot --
-        # the FIRST screenshot is always allowed through (even if tiny) so a
-        # freshly-booted VDI shows something live instead of the default OS
-        # icon placeholder.
-        existing_ids = set(list_existing_screenshots().keys())
-
         for sid, meta in session_meta.items():
             s3_key = _key_for(sid)
             state = meta["state"]
@@ -411,15 +404,14 @@ def lambda_handler(event, context):
                 entry = screenshots.get(sid)
                 if entry:
                     data, content_type = entry
-                    if len(data) < BLANK_IMAGE_BYTES_THRESHOLD and sid in existing_ids:
+                    if len(data) < BLANK_IMAGE_BYTES_THRESHOLD:
                         logger.info(
                             "Suppressing likely-blank screenshot for %s: %d bytes < threshold %d (lock screen / screensaver / no display)",
                             sid,
                             len(data),
                             BLANK_IMAGE_BYTES_THRESHOLD,
                         )
-                        # Refresh the tag so the dashboard knows the session
-                        # is still alive even though we kept the previous shot.
+                        # Tag refresh is a no-op when nothing is stored yet.
                         tag_s3_object(s3_key, "READY_BLANK_SUPPRESSED")
                         suppressed_blank += 1
                     else:
@@ -441,11 +433,11 @@ def lambda_handler(event, context):
                         tag_s3_object(s3_key, "READY")
                         updated += 1
                 else:
-                    # Broker reported READY but no image — likely permission issue
+                    # Broker reported READY but no image -- likely permission issue
                     # on the DCV server, network blip, or transient mid-launch.
                     skipped += 1
             elif state in ("UNAVAILABLE",):
-                # READY but no agent — keep prior shot, just refresh the tag.
+                # READY but no agent -- keep prior shot, just refresh the tag.
                 tag_s3_object(s3_key, "UNAVAILABLE")
                 skipped += 1
             else:

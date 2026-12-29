@@ -23,13 +23,72 @@ from utils.config import SocaConfig
 from utils.error import SocaError
 from botocore.exceptions import ClientError
 from decorators import admin_api, private_api
-from flask import request
+from extensions import db
+from flask import request, g
+from utils.group_resolver import is_sudoer
+import grp
+import os
+import pwd
 
 logger = logging.getLogger("soca_logger")
 
 
 budgets_client = utils_boto3.get_boto(service_name="budgets").message
 sts_client = utils_boto3.get_boto(service_name="sts").message
+
+
+def _caller_groups(username: str) -> list:
+    """POSIX group names for a directory user, [] when the user is unresolvable."""
+    _groups = []
+    try:
+        _pw = pwd.getpwnam(username)
+        for _gid in os.getgrouplist(username, _pw.pw_gid):
+            try:
+                _groups.append(grp.getgrgid(_gid).gr_name)
+            except KeyError:
+                continue
+    except KeyError:
+        logger.warning("User %s is not resolvable, no groups", username)
+    return _groups
+
+
+def _authorize_project_read(project_name: str, project_id: int):
+    """Admins and internal callers read any project, everyone else only their own."""
+    _caller = getattr(g, "authenticated_user", None)
+    if _caller == "_root":
+        return SocaResponse(success=True, message="internal caller")
+
+    if not _caller:
+        return SocaError.GENERIC_ERROR(
+            helper="Unable to determine the caller identity", status_code=401
+        )
+
+    if is_sudoer(login=_caller):
+        return SocaResponse(success=True, message="admin caller")
+
+    try:
+        _allowed_project_ids = Projects.get_allowed_projects_for_user(
+            db_session=db.session,
+            user_name=_caller,
+            groups=_caller_groups(username=_caller),
+        )
+    except Exception as err:
+        logger.error("Unable to resolve projects for %s due to %s", _caller, err)
+        return SocaError.GENERIC_ERROR(
+            helper="Unable to verify your project membership", status_code=403
+        )
+
+    if project_id not in _allowed_project_ids:
+        logger.warning(
+            "Refusing budget read of project %s for %s, not a member",
+            project_name,
+            _caller,
+        )
+        return SocaError.GENERIC_ERROR(
+            helper=f"You are not a member of project {project_name}", status_code=403
+        )
+
+    return SocaResponse(success=True, message="project member")
 
 
 class AwsBudgetInfo(Resource):
@@ -54,7 +113,7 @@ class AwsBudgetInfo(Resource):
               minLength: 1
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: "john.doe"
           - name: X-EDH-TOKEN
             in: header
@@ -63,7 +122,7 @@ class AwsBudgetInfo(Resource):
               type: string
               minLength: 1
               maxLength: 256
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "abc123token456"
           - name: project_name
             in: query
@@ -204,6 +263,12 @@ class AwsBudgetInfo(Resource):
                     helper=f"Project  {_project_name} not found or deactivated",
                 ).as_flask()
             else:
+                _authorized = _authorize_project_read(
+                    project_name=_project_name, project_id=_project_info.id
+                )
+                if _authorized.get("success") is False:
+                    return _authorized.as_flask()
+
                 _aws_budget = _project_info.aws_budget
                 logger.info(f"AWS Budget for project {_project_name}: {_aws_budget}")
                 if not _aws_budget:

@@ -71,6 +71,12 @@ FAILURE_MODE = os.environ.get("FAILURE_MODE", "hard")
 MIRRORING_METHOD = os.environ.get("MIRRORING_METHOD", "cloud-no-vpc")
 RUN_RECORD_KEY = os.environ.get("RUN_RECORD_KEY", "")
 
+try:
+    CLUSTER_TAGS = json.loads(os.environ.get("CLUSTER_TAGS", "") or "[]")
+except ValueError:
+    logger.warning("CLUSTER_TAGS is not valid JSON; the run record will be untagged")
+    CLUSTER_TAGS = []
+
 
 def handler(event, context):
     """Dispatch on invocation shape. A CFN custom-resource event always carries
@@ -526,6 +532,15 @@ def _write_run_record(record):
             Type="String",
             Overwrite=True,
         )
+        if CLUSTER_TAGS:
+            try:
+                ssm.add_tags_to_resource(
+                    ResourceType="Parameter",
+                    ResourceId=RUN_RECORD_KEY,
+                    Tags=CLUSTER_TAGS,
+                )
+            except Exception as tag_err:
+                logger.warning(f"Could not tag {RUN_RECORD_KEY}: {tag_err}")
         logger.info(f"RUN RECORD: {RUN_RECORD_KEY} status={record.get('status')} "
                     f"failed={record.get('failed_count')}")
     except Exception as err:

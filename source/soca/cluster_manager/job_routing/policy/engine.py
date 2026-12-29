@@ -201,6 +201,17 @@ _CEL_LITERALS = {"true": True, "false": False, "null": None}
 # `resources.*` because `as_cel_dict` lifts them into that map.
 _SETTABLE_BARE_FIELDS = frozenset({"queue", "project"})
 
+# The columns `JobContext.as_cel_dict` lifts INTO `resources`, where the column wins
+# over a same-named map entry. A rule reaches them as `resources.*` and only as that,
+# so read and write have to follow the same precedence or a rule's effect disagrees
+# with what the next rule and the submission both see.
+#
+# Mirrors the tuple in models.JobContext.as_cel_dict. Guarded against drift by
+# tests/mesh_dispatch/test_policy_lifted_fields.py.
+_LIFTED_RESOURCE_FIELDS = frozenset(
+    {"ncpus", "mem_gb", "walltime", "instance_type", "base_os"}
+)
+
 
 def compile_predicate(predicate: str) -> _ast.Expression:
     """
@@ -806,11 +817,22 @@ def _resolve(specification: Any, context: Dict[str, Any], registry: FunctionRegi
 
 
 def _read_field(job: JobContext, field: str) -> Any:
-    """Read a dotted field: a column of JobContext, or an entry of resources or tags."""
+    """
+    Read a dotted field: a column of JobContext, or an entry of resources or tags.
+
+    A lifted column is read from the COLUMN first, which is the precedence
+    `as_cel_dict` renders with. Reading only the map reported the field as unset
+    whenever the submission supplied it, so a default fired over a value the user had
+    chosen and an override recorded an old_value of None.
+    """
     if "." not in field:
         return getattr(job, field, None)
     head, rest = field.split(".", 1)
     if head == "resources":
+        if rest in _LIFTED_RESOURCE_FIELDS:
+            column = getattr(job, rest, None)
+            if column is not None:
+                return column
         return job.resources.get(rest)
     if head == "tags":
         return job.tags.get(rest)
@@ -855,5 +877,10 @@ def _write_field(job: JobContext, field: str, value: Any) -> None:
     head, rest = field.split(".", 1)
     if head == "resources":
         job.resources[rest] = value
+        if rest in _LIFTED_RESOURCE_FIELDS:
+            # Both places, because `as_cel_dict` lifts the column OVER the map: writing
+            # the map alone left every later rule, and the submission itself, reading
+            # the value the rule had just replaced.
+            setattr(job, rest, value)
         return
     job.tags[rest] = value

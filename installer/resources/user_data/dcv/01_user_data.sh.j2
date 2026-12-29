@@ -26,6 +26,12 @@
 {% include "templates/linux/common/wrapper_awscli.sh.j2" %}
 {% include "templates/linux/common/wrapper_imds.sh.j2" %}
 
+# Set before awscli.sh.j2, which stages its download here
+EDH_BOOTSTRAP_ASSETS_FOLDER="/root/edh_bootstrap_$(instance_id)"
+EDH_BOOTSTRAP_LOGS_FOLDER="${EDH_BOOTSTRAP_ASSETS_FOLDER}/logs"
+# First boot: tested now because awscli.sh.j2 creates the folder
+if [[ -d "${EDH_BOOTSTRAP_ASSETS_FOLDER}" ]]; then EDH_BOOTSTRAP_FIRST_RUN="false"; else EDH_BOOTSTRAP_FIRST_RUN="true"; fi
+
 # Load packages management functions
 {% include "templates/linux/system_packages/packages_management.sh.j2" %}
 
@@ -41,11 +47,7 @@ sed -i '/SOCA_\|EDH_/d' /etc/environment
 log_info "Running Kernel $(uname -r)"
 unset_reboot_required
 
-# Create SOCA Bootstrap structure
-EDH_BOOTSTRAP_ASSETS_FOLDER="/root/edh_bootstrap_$(instance_id)"
-EDH_BOOTSTRAP_LOGS_FOLDER="${EDH_BOOTSTRAP_ASSETS_FOLDER}/logs"
-
-if [[ ! -d "${EDH_BOOTSTRAP_ASSETS_FOLDER}" ]]; then
+if [[ "${EDH_BOOTSTRAP_FIRST_RUN}" == "true" ]]; then
     log_info "First user data execution, downloading bootstrap sequence"
     # Retrieve Boostrap sequence from S3
     {% if context.get("/configuration/Region").startswith("us-gov-")  %}

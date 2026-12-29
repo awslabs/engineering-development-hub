@@ -18,22 +18,10 @@ function install_dcv_server () {
   local SERVER_HOSTNAME_ALT=$(echo $SERVER_HOSTNAME | cut -d. -f1)
   local DCV_START_COMMAND
 
-  {% if context.get("/job/BaseOS") == "amazonlinux2" %}
-    {% set DCV_VERSION_FAMILY = "al2" %}
-  {% elif context.get("/job/BaseOS") == "amazonlinux2023" %}
-    {% set DCV_VERSION_FAMILY = "al2023" %}
-  {% elif context.get("/job/BaseOS") in ("rhel7", "centos7") %}
-    {% set DCV_VERSION_FAMILY = "el7" %}
-  {% elif context.get("/job/BaseOS") in ("rhel8", "rocky8") %}
-    {% set DCV_VERSION_FAMILY = "el8" %}
-  {% elif context.get("/job/BaseOS") in ("rhel9", "rocky9") %}
-    {% set DCV_VERSION_FAMILY = "el9" %}
-  {% elif context.get("/job/BaseOS") == "ubuntu2204" %}
-    {% set DCV_VERSION_FAMILY = "ubuntu2204" %}
-  {% elif context.get("/job/BaseOS") == "ubuntu2404" %}
-    {% set DCV_VERSION_FAMILY = "ubuntu2404" %}
-  {% else %}
-    exit_fail "Unrecognized Base OS for DCV Server"
+  {% set _dcv_base_os = context.get("/job/BaseOS") %}
+  {% set DCV_VERSION_FAMILY = context.get("/system/dcv/family_map/default/" ~ _dcv_base_os) %}
+  {% if not DCV_VERSION_FAMILY %}
+    exit_fail "No DCV package family mapped for base OS {{ _dcv_base_os }}. Add it under system.dcv.family_map.default in default_config.yml"
   {% endif %}
 
   if [[ ${MACHINE} == "x86_64" ]]; then
@@ -46,6 +34,10 @@ function install_dcv_server () {
     local DCV_VERSION="{{ context.get("/system/dcv/" ~ DCV_VERSION_FAMILY ~ "/aarch64/version") }}"
   else
     exit_fail "Unrecognized machine type. Virtual Machine must be either x86_64 or aarch64, detected ${MACHINE}"
+  fi
+
+  if [[ -z "${DCV_URL}" ]]; then
+    exit_fail "No DCV Server artifact configured at system.dcv.{{ DCV_VERSION_FAMILY }}.${MACHINE} (base OS {{ _dcv_base_os }})"
   fi
 
   log_info "Detected following DCV download information:"
@@ -66,40 +58,62 @@ function install_dcv_server () {
     tar zxvf "dcv_installer_${DCV_VERSION}.tgz" --strip-components=1 -C .
 
     log_info "Installing DCV ..."
-    {% if context.get("/job/BaseOS") in ("centos7", "rhel7", "rhel8", "rhel9", "rocky8", "rocky9", "amazonlinux2", "amazonlinux2023")  %}
+    {% set _dcv_format = context.get("/system/dcv/family_format/" ~ DCV_VERSION_FAMILY) %}
+
+    # Optional packages differ by family: the Wayland families ship no nice-xdcv
+    # or nice-dcv-gl and add a gnome-shell-extension, so install what is there.
+    dcv_install_optional () {
+      local _glob="${1}"
+      # Unquoted so the glob expands, and every match installs: the GL archive
+      # ships a 64-bit and a 32-bit package and both are wanted.
+      local _matches=( ${_glob} )
+      if [[ ! -e "${_matches[0]}" ]]; then
+        log_info "${_glob} is not in this DCV package set, skipping"
+        return 0
+      fi
+      packages_install "${_matches[@]}"
+    }
+
+    {% if _dcv_format == "rpm" %}
 
       packages_install ./nice-dcv-server-*.${MACHINE}.rpm
       packages_install ./nice-dcv-web-viewer-*.${MACHINE}.rpm
 
+      # Wayland virtual sessions render through the GNOME shell extension.
+      dcv_install_optional "./nice-dcv-gnome-shell-extension-*.rpm"
+
       if [[ ${DCV_SESSION_TYPE} == "virtual" ]]; then
-        # not needed with console
-        packages_install ./nice-xdcv-*.${MACHINE}.rpm
+        # not needed with console, absent on Wayland
+        dcv_install_optional "./nice-xdcv-*.${MACHINE}.rpm"
       fi
 
       # Enable GPU Sharing support
       if [[ -n ${GPU_DETECTED} && ${DCV_SESSION_TYPE} == "virtual" ]]; then
         log_info "Detected GPU instance and virtual dcv session, adding support for nice-dcv-gl"
-        packages_install ./nice-dcv-gl*.rpm
+        dcv_install_optional "./nice-dcv-gl*.rpm"
       fi
 
-    {% elif context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404")  %}
+    {% elif _dcv_format == "deb" %}
 
       packages_install ./nice-dcv-server_*.deb
       packages_install ./nice-dcv-web-viewer_*.deb
 
+      # Wayland virtual sessions render through the GNOME shell extension.
+      dcv_install_optional "./nice-dcv-gnome-shell-extension_*.deb"
+
       if [[ ${DCV_SESSION_TYPE} == "virtual" ]]; then
-        # not needed with console
-        packages_install ./nice-xdcv_*.deb
+        # not needed with console, absent on Wayland
+        dcv_install_optional "./nice-xdcv_*.deb"
       fi
 
       # Enable GPU Sharing support
       if [[ -n ${GPU_DETECTED} && ${DCV_SESSION_TYPE} == "virtual" ]]; then
         log_info "Detected GPU instance and virtual dcv session, adding support for nice-dcv-gl"
-        packages_install ./nice-dcv-gl_*.deb
+        dcv_install_optional "./nice-dcv-gl_*.deb"
       fi
 
     {% else %}
-      exit_fail "{{ context.get("/job/BaseOS") }} not supported for DCV Server on SOCA"
+      exit_fail "No packaging format for DCV family {{ DCV_VERSION_FAMILY }}. Add it under system.dcv.family_format in default_config.yml"
     {% endif %}
 
     log_info "Enable DCV support for USB remotization .. "
@@ -118,12 +132,39 @@ function install_dcv_server () {
   fi
 
   local IDLE_TIMEOUT={{ context.get("/system/dcv/idle_timeout") }}
-  local USER_HOME=$(eval echo ~${DCV_SESSION_OWNER})
-  local DCV_STORAGE_ROOT="$USER_HOME/{{ context.get("/system/dcv/session_storage") }}" # Create the storage root location if needed
+  local _dcv_passwd_entry
+  _dcv_passwd_entry=$(getent passwd "${DCV_SESSION_OWNER}")
+  local USER_HOME DCV_SESSION_GID
+  USER_HOME=$(echo "${_dcv_passwd_entry}" | cut -d: -f6)
+  # Numeric gid, not a trailing-colon chown: uutils coreutils, which Ubuntu
+  # 26.04 ships, accepts "user:" and leaves the group untouched with rc=0.
+  DCV_SESSION_GID=$(echo "${_dcv_passwd_entry}" | cut -d: -f4)
+  if [[ -z "${USER_HOME}" ]]; then
+    exit_fail "No home directory for ${DCV_SESSION_OWNER} in the directory service"
+  fi
+  if [[ -z "${DCV_SESSION_GID}" ]]; then
+    exit_fail "No primary group for ${DCV_SESSION_OWNER} in the directory service"
+  fi
+  local DCV_STORAGE_ROOT="${USER_HOME}/{{ context.get("/system/dcv/session_storage") }}"
+
+  local _dcv_storage_path
+  for _dcv_storage_path in "${USER_HOME}" "${DCV_STORAGE_ROOT}"; do
+    if [[ -L "${_dcv_storage_path}" ]]; then
+      exit_fail "Refusing to provision: ${_dcv_storage_path} is a symlink"
+    elif [[ -e "${_dcv_storage_path}" && ! -d "${_dcv_storage_path}" ]]; then
+      exit_fail "Refusing to provision: ${_dcv_storage_path} is not a directory"
+    fi
+  done
 
   log_info "Creating DCV Session Storage if needed ${DCV_STORAGE_ROOT} and applying permissions"
-  mkdir -p ${DCV_STORAGE_ROOT}
-  chown ${DCV_SESSION_OWNER} ${DCV_STORAGE_ROOT}
+  if [[ ! -d "${USER_HOME}" ]]; then
+    # Not -p: a missing home root means the shared filesystem is not mounted,
+    # and mkdir -p below would otherwise recreate the whole chain as root.
+    mkdir -m 0750 "${USER_HOME}" || exit_fail "Unable to create ${USER_HOME} for ${DCV_SESSION_OWNER}"
+    chown -h "${DCV_SESSION_OWNER}:${DCV_SESSION_GID}" "${USER_HOME}" || exit_fail "Unable to chown ${USER_HOME} to ${DCV_SESSION_OWNER}"
+  fi
+  mkdir -p "${DCV_STORAGE_ROOT}" || exit_fail "Unable to create ${DCV_STORAGE_ROOT}"
+  chown -h "${DCV_SESSION_OWNER}:${DCV_SESSION_GID}" "${DCV_STORAGE_ROOT}" || exit_fail "Unable to chown ${DCV_STORAGE_ROOT} to ${DCV_SESSION_OWNER}"
 
   mv /etc/dcv/dcv.conf /etc/dcv/dcv.conf.original.$(date +%s)
 

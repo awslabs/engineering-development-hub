@@ -39,6 +39,13 @@
                                     
                                         <form action="/reset_password" method="post"
                                               oninput='password_verif.setCustomValidity(password_verif.value != password.value ? "Passwords do not match." : "")'>
+                                            {% if password_login_session %}
+                                            <div class="form-group">
+                                                <input id="current_password" placeholder="{{ _("Current Password") }}" class="form-control"
+                                                       type="password" required name="current_password"
+                                                       autocomplete="current-password">
+                                            </div>
+                                            {% endif %}
                                             <div class="form-group">
                                                 <input id="password" placeholder="{{ _("New Password") }}" class="form-control"
                                                        type="password" required name="password">
@@ -70,13 +77,42 @@
 
                                         <h4>{{ _("User(s) in your group:") }}</h4>
                                         {% if not group_members %}
-                                         No user added to your group yet
+                                            <p class="text-muted mb-0">{{ _("No user added to your group yet.") }}</p>
                                         {% else %}
-                                            {% for member in group_members %}
-                                                {% if member !=  user %}
-                                                    <li>{{ member }}</li>
-                                                {% endif %}
-                                            {% endfor %}
+                                            <div class="table-responsive">
+                                                <table class="table table-sm table-hover align-middle mb-0">
+                                                    <thead class="table-light">
+                                                        <tr>
+                                                            <th scope="col">{{ _("User") }}</th>
+                                                            <th scope="col">{{ _("Name") }}</th>
+                                                            <th scope="col" class="text-end">{{ _("Action") }}</th>
+                                                        </tr>
+                                                    </thead>
+                                                    <tbody>
+                                                    {% for member in group_members %}
+                                                        <tr>
+                                                            <td><code>{{ member.username }}</code></td>
+                                                            <td>{{ member.display_name }}</td>
+                                                            <td class="text-end">
+                                                                {% if member.resolved %}
+                                                                    <form action="/manage_group" method="post" class="d-inline"
+                                                                          data-confirm="{{ _('Remove %(user)s from your group?', user=member.username) }}">
+                                                                        <input type="hidden" name="user" value="{{ member.username }}">
+                                                                        <input type="hidden" name="action" value="remove">
+                                                                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                                                        <button type="submit" class="btn btn-sm btn-outline-danger">{{ _("Remove") }}
+                                                                        </button>
+                                                                    </form>
+                                                                {% else %}
+                                                                    <span class="badge bg-warning text-dark"
+                                                                          title="{{ _('Not resolved to a user account') }}">{{ _("unresolved") }}</span>
+                                                                {% endif %}
+                                                            </td>
+                                                        </tr>
+                                                    {% endfor %}
+                                                    </tbody>
+                                                </table>
+                                            </div>
                                         {% endif %}
                                     </div>
                                     <hr>
@@ -93,6 +129,7 @@
                                                 <div id="ma_add_results" class="list-group soca-th-results"></div>
                                             </div>
                                             <script src="/static/js/soca_typeahead.js"></script>
+                                            <script src="/static/js/edh_confirm_submit.js"></script>
 
                                             <div class="form-group form-check">
                                                 <input type="checkbox" class="form-check-input" name="add_user_verif"
@@ -108,35 +145,6 @@
                                             </div>
                                         </form>
                                     </div>
-                                    <hr>
-                                    <div class="card-body">
-                                        <h4>{{ _("Remove a user from your group") }}</h4>
-                                        <form action="/manage_group" method="post">
-                                            <div class="form-group">
-                                                <select class="form-control" id="user" name="user">
-                                                    {% for member in group_members %}
-                                                        {% if member !=  user %}
-                                                            <option value="{{ member }}">{{ member }}</option>
-                                                        {% endif %}
-                                                    {% endfor %}
-                                                </select>
-                                            </div>
-
-                                            <div class="form-group form-check">
-                                                <input type="checkbox" class="form-check-input" name="sudo_revoke_verif"
-                                                       id="remove_user_verif" required>
-                                                <label class="form-check-label" for="remove_user_verif">{% trans verb='<strong>REMOVE</strong>'|safe %}I am sure I want to {{ verb }} this user from my group{% endtrans %}</label>
-                                            </div>
-                                            <div>
-                                                <input type="hidden" name="action" value="remove">
-                                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                                                <button type="submit" class="btn btn-danger">{{ _("Remove user to your group") }}
-                                                </button>
-                                            </div>
-                                        </form>
-                                    </div>
-
-
                                 </div>
                             </div>
 

@@ -6,7 +6,6 @@ import shlex
 import ast
 import pwd
 import logging
-import grp
 import os
 from typing import Optional, Callable
 import base64
@@ -61,14 +60,11 @@ class SocaSubprocessClient:
         pw = pwd.getpwnam(self._run_as)
         target_uid = pw.pw_uid
         target_gid = pw.pw_gid
-        groups = [g.gr_gid for g in grp.getgrall() if self._run_as in g.gr_mem]
+        target_user = self._run_as
 
         def demote():
-            try:
-                if groups:
-                    os.setgroups(groups)
-            except Exception as e:
-                logger.debug(f"setgroups failed for {self._run_as}: {e}")
+            # Raises on failure so the command never runs half-demoted.
+            os.initgroups(target_user, target_gid)
             # Use atomic calls if available
             if hasattr(os, "setresgid"):
                 os.setresgid(target_gid, target_gid, target_gid)
@@ -94,6 +90,7 @@ class SocaSubprocessClient:
         stderr: Optional[int] = None,  # subprocess.STDOUT is an int sentinel
         env: Optional[dict] = None,
         non_fatal_rcs: Optional[list[int]] = None,
+        input: Optional[bytes | str] = None,
     ) -> dict:
         """
         Execute the shell command.
@@ -110,6 +107,9 @@ class SocaSubprocessClient:
             stderr (subprocess.STDOUT): The error stream.
             env (str): The environment variables.
             non_fatal_rcs(list of ints): non-zero return codes that are considered non-fatal.
+            input (bytes or str): written to the process's stdin and closed. Never
+                logged, so a secret reaches the command without passing through a
+                log record or the argument vector. Cannot be set with stdin.
 
         Returns:
             dict: The result of the command.
@@ -120,14 +120,26 @@ class SocaSubprocessClient:
         logger.info(
             f"Running Subprocess command {self._command}, capture_output: {capture_output}, text: {text}, shell: {shell}"
         )
-        logger.debug(f"Subprocess Command info: {locals()}")
+        # locals() carries input, which holds a secret on the paths that use it.
+        _logged_locals = {k: v for k, v in locals().items() if k != "input"}
+        if input is not None:
+            _logged_locals["input"] = "REDACTED"
+        logger.debug("Subprocess Command info: %s", _logged_locals)
+
+        # A demoted child must not inherit the web tier's SOCA_/EDH_ secrets.
+        _child_env = env
+        if self._run_as:
+            _child_env = (os.environ if env is None else env).copy()
+            for _key in list(_child_env.keys()):
+                if _key.startswith("SOCA_") or _key.startswith("EDH_"):
+                    _child_env.pop(_key)
 
         # sanitize log for output and pass them as base64 hash
         # encode _env in base64 to avoid breaking sequences such as 'BASH_FUNC_which%%': f'() {  ( alias;\n eval ${which_declare} ) | /usr/bin/which --tty-only --read-alias --read-functions --show-tilde --show-dot "$@"\n}
 
         _env_log = {
-            k: ("REDACTED" if k.startswith("SOCA_") else v)
-            for k, v in (env or {}).items()
+            k: ("REDACTED" if k.startswith(("SOCA_", "EDH_")) else v)
+            for k, v in (_child_env or {}).items()
         }
         _encoded_env_log = base64.b64encode(str(_env_log).encode("utf-8")).decode(
             "utf-8"
@@ -141,6 +153,16 @@ class SocaSubprocessClient:
                 env=_encoded_env_log,
                 returncode=-1,
                 helper=f"You cannot set both text and universal_newlines as they are mutually exclusive",
+            )
+
+        if input is not None and stdin is not None:
+            return SocaError.SUBPROCESS_ERROR(
+                command=self._command,
+                stdout="",
+                stderr="",
+                env=_encoded_env_log,
+                returncode=-1,
+                helper=f"You cannot set both input and stdin as they are mutually exclusive",
             )
 
         try:
@@ -199,11 +221,11 @@ class SocaSubprocessClient:
             try:
                 _process = subprocess.run(
                     _run_cmd,
-                    stdin=stdin,
+                    **({"input": input} if input is not None else {"stdin": stdin}),
                     stdout=_stdout_arg,
                     stderr=_stderr_arg,
                     text=text,
-                    env=env,
+                    env=_child_env,
                     shell=shell,
                     cwd=cwd,
                     timeout=timeout,

@@ -1,0 +1,23 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+{% include "templates/linux/system_packages/os/base_packages/debian_based_distributions.sh.j2" %}
+
+# pcre1 is gone from the 26.04 archive; pcre2 replaces it (and yeah, PCR1 is shipped via libpcre3)
+REMOVE_PKGS=(
+  libpcre3
+  libpcre3-dev
+)
+
+ADD_PKGS=(
+  libpcre2-8-0
+  libpcre2-dev
+)
+
+if apt-mark showhold | grep -qE "^linux-(image|aws|headers)"; then
+    log_warning "Kernel packages are pinned (apt-mark hold detected). Removing linux-aws and linux-headers meta-packages to preserve pinned kernel version"
+    REMOVE_PKGS+=(linux-aws linux-headers-$(uname -r) linux-image-$(uname -r))
+fi
+
+log_info "Removing packages for Ubuntu 26.04: ${REMOVE_PKGS[*]}"
+log_info "Adding extra packages for Ubuntu 26.04: ${ADD_PKGS[*]}"

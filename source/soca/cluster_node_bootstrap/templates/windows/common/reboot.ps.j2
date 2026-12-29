@@ -1,0 +1,29 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Restart-Computer resolves the local host by name; a staged ODJ rename leaves
+# that name unresolvable, so it fails before issuing the reboot.
+function Invoke-EdhReboot {
+    param ([string]$Reason = "EDH bootstrap")
+    Log-Info -Message "Rebooting to continue bootstrap: $Reason"
+    try {
+        & "$env:SystemRoot\System32\shutdown.exe" /r /t 5 /f /c "EDH bootstrap reboot" | Out-Null
+        # 1115 = a shutdown is already pending.
+        if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 1115) { return }
+        Log-Warning -Message "shutdown.exe /r exited $LASTEXITCODE; falling back to Restart-Computer"
+    } catch {
+        Log-Warning -Message "shutdown.exe /r could not be run ($($_.Exception.Message)); falling back to Restart-Computer"
+    }
+    # Must not throw: 02_setup calls this from a finally block.
+    try {
+        Restart-Computer -Force -ErrorAction Stop
+    } catch {
+        # AggregateException.Message is only "One or more errors occurred."
+        $rcDetail = $_.Exception.Message
+        if ($_.Exception -is [System.AggregateException]) {
+            $rcInner = (($_.Exception.Flatten().InnerExceptions | ForEach-Object { $_.GetType().FullName + ': ' + $_.Message }) -join ' | ')
+            if (-not [string]::IsNullOrWhiteSpace($rcInner)) { $rcDetail = $rcInner }
+        }
+        Log-Error -Message "shutdown.exe and Restart-Computer both failed ($($_.Exception.GetType().Name): $rcDetail); the host will not reboot and the post-reboot stage cannot run."
+    }
+}

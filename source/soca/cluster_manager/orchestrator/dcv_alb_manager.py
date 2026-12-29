@@ -53,7 +53,7 @@ def get_ec2_dcv_instances(cluster_id: str) -> SocaResponse | SocaError:
 
     if _get_dcv_ec2_instances.get("success") is False:
         return SocaError.GENERIC_ERROR(
-            error_message=f"Unable to describe DCV EC2 instances with error: {_get_dcv_ec2_instances.get('message')}"
+            helper=f"Unable to describe DCV EC2 instances with error: {_get_dcv_ec2_instances.get('message')}"
         )
 
     else:
@@ -172,7 +172,7 @@ def create_new_alb_rule(
     )
     if not available_rules:
         return SocaError.GENERIC_ERROR(
-            error_message="No more available priority rules. You may need to clean up your ALB rules."
+            helper="No more available priority rules. You may need to clean up your ALB rules."
         )
 
     priority = random.choice(available_rules)
@@ -222,7 +222,7 @@ def get_current_listener_rules(listener_arn: str) -> SocaResponse | SocaError:
         all_rules = elbv2_client.describe_rules(ListenerArn=listener_arn)["Rules"]
     except Exception as err:
         return SocaError.GENERIC_ERROR(
-            error_message=f"Unable to describe rules from listener {listener_arn} with error: {err}"
+            helper=f"Unable to describe rules from listener {listener_arn} with error: {err}"
         )
 
     # Collect priorities first (regardless of ownership) so we don't race
@@ -264,7 +264,7 @@ def get_current_listener_rules(listener_arn: str) -> SocaResponse | SocaError:
             # rules survive untouched). Operator can investigate and the
             # next cycle will retry once permissions / network recover.
             return SocaError.GENERIC_ERROR(
-                error_message=(
+                helper=(
                     f"Unable to describe_tags for {len(candidate_arns)} ALB "
                     f"rules on {listener_arn}: {err}. Refusing to reconcile "
                     f"because we cannot distinguish DCV-owned rules from "
@@ -308,7 +308,7 @@ def get_current_target_groups(alb_arn: str) -> SocaResponse | SocaError:
                     _target_groups[_tg["TargetGroupName"]] = _tg["TargetGroupArn"]
     except Exception as err:
         return SocaError.GENERIC_ERROR(
-            error_message=f"Unable to retrieve target groups from ELB {alb_arn} with error: {err}"
+            helper=f"Unable to retrieve target groups from ELB {alb_arn} with error: {err}"
         )
 
     logger.info(f"Found {len(_target_groups)} target groups assigned to {alb_arn}")
@@ -356,7 +356,7 @@ def return_alb_https_listener(alb_arn: str) -> SocaResponse | SocaError:
             )
     except Exception as err:
         return SocaError.GENERIC_ERROR(
-            error_message=f"Unable to get listener ARN from ALB {alb_arn} with error: {err}"
+            helper=f"Unable to get listener ARN from ALB {alb_arn} with error: {err}"
         )
 
 
@@ -502,7 +502,7 @@ if __name__ == "__main__":
     # Then, let's do some cleaning
     logger.info("Cleaning old rules start ...")
     for current_rule in alb_rules_dns:
-        # transform /ip-180-0-172-39/* in ip-180-0-172-39
+        # transform /ip-10-0-172-39/* in ip-10-0-172-39
         instance_dns = current_rule.replace("/", "").replace("*", "")
         if not any(i.private_dns == instance_dns for i in dcv_instances):
             logger.info(

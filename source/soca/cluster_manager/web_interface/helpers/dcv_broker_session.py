@@ -14,8 +14,9 @@ This is the single place that turns a booted high-scale VDI instance into a
   3. stamp the EC2 identity columns (instance_id / private_ip / private_dns).
 
 It is idempotent and safe to call repeatedly: it recovers an already-created
-broker session via find_session_by_name and no-ops the create/stamp once the
-columns are populated.
+broker session via find_session_for_desktop -- which accepts a record only on
+this desktop's own DCV server and under its own owner -- and no-ops the
+create/stamp once the columns are populated.
 
 Callers:
   * api/v1/dcv/session_event.py  -- PRIMARY, event-driven on `session-ready`
@@ -164,7 +165,11 @@ def ensure_broker_session(session, instance_id, db_scoped_session, broker=None) 
             # Recover an already-registered session (idempotent across retries
             # / a uwsgi restart between create + commit). Ignore terminal-state
             # records lingering in describeSessions after teardown.
-            _existing = _broker.find_session_by_name(session.session_uuid)
+            _existing = _broker.find_session_for_desktop(
+                name=session.session_uuid,
+                owner=session.session_owner,
+                instance_id=instance_id,
+            )
             _state = ((_existing or {}).get("State") or "").upper()
             if _existing and _state in _TERMINAL_BROKER_STATES:
                 _existing = None

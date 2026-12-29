@@ -38,6 +38,15 @@ class SocaNode(BaseModel):
     scheduler_info: Optional[SocaHpcScheduler] = None
     keep_forever: Optional[bool] = False
     terminate_when_idle: Optional[int] = 0
+    # Value this node registers as resources_available.compute_node, when it is
+    # not the job id. Shared capacity for a multiple_jobs queue registers a key
+    # several jobs request, which is what lets them pack onto it. None means the
+    # node is pinned to the job named by job_id.
+    compute_node_key: Optional[str] = None
+    # Operator-assigned labels this node registers as
+    # resources_available.node_label, for a property the instance-type catalog
+    # does not report.
+    node_labels: Optional[List[str]] = None
 
     # Some Attributes from AWS response
     architecture: Literal["i386", "x86_64", "arm64", "x86_64_mac", "arm64_mac"]
@@ -100,6 +109,8 @@ class SocaNode(BaseModel):
             "edh:ClusterId",
             "edh:KeepForever",
             "edh:TerminateWhenIdle",
+            "edh:ComputeNodeKey",
+            "edh:NodeLabel",
         ]
         for tag in instance.get("Tags", []):
             if tag.get("Key") in _tags_to_retrieve:
@@ -136,6 +147,18 @@ class SocaNode(BaseModel):
             terminate_when_idle=_soca_specific_attributes.get(
                 "edh:TerminateWhenIdle", 0
             ),
+            compute_node_key=_soca_specific_attributes.get(
+                "edh:ComputeNodeKey", None
+            ),
+            # One tag, comma-separated, because a tag value is a single string
+            node_labels=[
+                _label
+                for _label in _soca_specific_attributes.get("edh:NodeLabel", "").split(
+                    ","
+                )
+                if _label
+            ]
+            or None,
             architecture=instance.get("Architecture"),
             availability_zone=instance.get("Placement", {}).get("AvailabilityZone"),
             iam_instance_profile_arn=instance.get("IamInstanceProfile", {}).get("Arn"),

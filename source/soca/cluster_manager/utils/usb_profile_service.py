@@ -281,7 +281,8 @@ def create_usb_profile(
     except Exception as err:
         db.session.rollback()
         return SocaError.DB_ERROR(
-            helper=f"Failed to create UsbProfile due to {err}"
+            query="INSERT usb_profiles",
+            helper=f"Failed to create UsbProfile due to {err}",
         )
     return SocaResponse(success=True, message=_profile_as_dict(profile))
 
@@ -325,7 +326,8 @@ def update_usb_profile(profile_id: int, updated_by: str, **fields) -> SocaRespon
     except Exception as err:
         db.session.rollback()
         return SocaError.DB_ERROR(
-            helper=f"Failed to update UsbProfile {profile_id} due to {err}"
+            query="UPDATE usb_profiles",
+            helper=f"Failed to update UsbProfile {profile_id} due to {err}",
         )
     return SocaResponse(success=True, message=_profile_as_dict(profile))
 
@@ -345,7 +347,8 @@ def deactivate_usb_profile(profile_id: int, deactivated_by: str) -> SocaResponse
     except Exception as err:
         db.session.rollback()
         return SocaError.DB_ERROR(
-            helper=f"Failed to deactivate UsbProfile {profile_id} due to {err}"
+            query="UPDATE usb_profiles SET is_active=false",
+            helper=f"Failed to deactivate UsbProfile {profile_id} due to {err}",
         )
     return SocaResponse(success=True, message="Deactivated")
 
@@ -393,7 +396,8 @@ def add_entry(profile_id: int, created_by: str, **fields) -> SocaResponse:
     except Exception as err:
         db.session.rollback()
         return SocaError.DB_ERROR(
-            helper=f"Failed to add entry to UsbProfile {profile_id} due to {err}"
+            query="INSERT usb_profile_entries",
+            helper=f"Failed to add entry to UsbProfile {profile_id} due to {err}",
         )
     return SocaResponse(success=True, message=entry.as_dict())
 
@@ -411,7 +415,8 @@ def remove_entry(entry_id: int) -> SocaResponse:
     except Exception as err:
         db.session.rollback()
         return SocaError.DB_ERROR(
-            helper=f"Failed to remove entry {entry_id} due to {err}"
+            query="DELETE usb_profile_entries",
+            helper=f"Failed to remove entry {entry_id} due to {err}",
         )
     return SocaResponse(success=True, message="Deleted")
 
@@ -513,7 +518,8 @@ def set_entries(profile_id: int, actor: str, desired) -> SocaResponse:
     except Exception as err:
         db.session.rollback()
         return SocaError.DB_ERROR(
-            helper=f"Failed to apply entries to UsbProfile {profile_id} due to {err}"
+            query="REPLACE usb_profile_entries",
+            helper=f"Failed to apply entries to UsbProfile {profile_id} due to {err}",
         )
     db.session.refresh(profile)
     return SocaResponse(success=True, message=_profile_as_dict(profile))

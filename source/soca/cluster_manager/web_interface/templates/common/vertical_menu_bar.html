@@ -236,6 +236,7 @@
                 <a class="collapse-item" href="/admin/virtual_desktops/session_sharing">{{ _("DCV Session Sharing") }}</a>
                 <a class="collapse-item" href="/admin/virtual_desktops/list_all">{{ _("List all VDI") }}</a>
                 <a class="collapse-item" href="/admin/virtual_desktops/hardware_profiles">{{ _("Hardware Profiles") }}</a>
+                <a class="collapse-item" href="/admin/virtual_desktops/capacity_groups">{{ _("Capacity Groups") }}</a>
 
             </div>
         </div>
@@ -248,7 +249,15 @@
                          <i class="fa-solid fa-angles-down" style="position:absolute; right:1rem; top:50%; transform:translateY(-50%);"></i></a>
         <div id="collapseClusterStatus" class="collapse">
             <div class="bg-white py-2 collapse-inner rounded">
+                <a class="collapse-item" href="/admin/cluster_status/operations">{{ _("Operations") }}</a>
                 <a class="collapse-item" href="/admin/cluster_status/dcv_overview">{{ _("Fleet Overview") }}</a>
+                {% set sq_flag = feature_flags.get("SERVICE_QUOTAS", {}) %}
+                {% set sq_allowed = sq_flag.get("allowed_users", []) %}
+                {% set sq_denied = sq_flag.get("denied_users", []) %}
+                {% set sq_show = sq_flag.get("enabled", False) and (sq_allowed == [] or user in sq_allowed) and user not in sq_denied %}
+                {% if sq_show %}
+                <a class="collapse-item" href="/admin/service_quotas">{{ _("Service Quotas") }}</a>
+                {% endif %}
             </div>
         </div>
     </li>

@@ -12,8 +12,8 @@ from models import ApplicationProfiles
 logger = logging.getLogger("soca_logger")
 
 class ListApplications(Resource):
-    @feature_flag(flag_name="HPC", mode="api")
     @admin_api
+    @feature_flag(flag_name="HPC", mode="api")
     def get(self):
         """
         Get application profiles
@@ -33,7 +33,7 @@ class ListApplications(Resource):
               minLength: 1
               maxLength: 100
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication (must be admin)
+            description: EDH username for authentication (must be admin)
             example: "admin.user"
           - in: header
             name: X-EDH-TOKEN
@@ -42,7 +42,7 @@ class ListApplications(Resource):
               type: string
               minLength: 10
               maxLength: 1000
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
           - in: query
             name: application_id

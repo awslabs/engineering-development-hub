@@ -6,6 +6,15 @@ Config:
   version: "" # populated at load from source/soca/cluster_manager/utils/version.py -- do not edit
   termination_protection: true # Enable (recommended) or Disable Cloudformation Stack termination protection
   admin_user_name: "edhadmin" # The name of the default admin username that will be created.
+  # Global cluster contact email address(es), as a LIST. Used for cluster
+  # notification/alert SNS subscriptions AND as the default ACME/Let's Encrypt
+  # contact (tls_certs.acme.email inherits email[0] unless set
+  # explicitly). Leave COMMENTED to have the interactive installer prompt for it.
+  # Populate it here (for CI/CD, unattended installs) or pass --email on the CLI
+  # to skip the prompt. Explicit --email / CLI values take precedence over this.
+  # email:
+  #   - "admin@example.com"
+  #   - "oncall@example.com"
   metadata_http_tokens: "required" # Supported values are "required" (recommended) for IMDSv2 or "optional" for IMDSv1 (https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-properties-ec2-launchtemplate-launchtemplatedata-metadataoptions.html#cfn-ec2-launchtemplate-launchtemplatedata-metadataoptions-httptokens)
 
   # A Global KMS KeyID (Arn) for any encrypted operations.
@@ -251,6 +260,7 @@ Config:
 
     notification:
       enabled: true # Enable (true) or Disable (false) the cluster notification SNS topic and its CloudWatch alarm actions
+      email_subscriptions: true # Subscribe --email-address to the topic. Set false where SNS has no email protocol; the topic and alarm actions stay.
       # The cluster notification topic MUST be encrypted with a CUSTOMER MANAGED key.
       # The AWS managed key alias/aws/sns does NOT work here: its key policy does not
       # allow CloudWatch alarms to call kms:Decrypt or kms:GenerateDataKey, and an AWS
@@ -421,7 +431,36 @@ Config:
 
   # Configure your Network parameters below (CIDR range is configured interactively --vpc-cidr
   network:
-    alb_tls_policy: "ELBSecurityPolicy-TLS13-1-2-2021-06" # See https://docs.aws.amazon.com/elasticloadbalancing/latest/application/describe-ssl-policies.html
+    # TLS security policy on the HTTPS listener of the viewer ALB.
+    #
+    # The default negotiates a hybrid post-quantum key exchange (ML-KEM, per
+    # FIPS 203) alongside the classical groups, on TLS 1.3 only. A client that
+    # does not offer ML-KEM still connects, and a TLS 1.2 client still connects,
+    # so the default is backward compatible. AWS recommends this policy as the
+    # landing spot for exactly that reason.
+    #
+    # Rollback, if a client or an inspection appliance cannot cope with the
+    # larger handshake: the previous default was
+    # "ELBSecurityPolicy-TLS13-1-2-2021-06". On a running cluster:
+    #   edhctl crypto set -s alb_tls_policy -v <policy>
+    # which records the value and applies it to the live listener.
+    #
+    # In GovCloud or under a FIPS obligation, use
+    # "ELBSecurityPolicy-TLS13-1-2-Res-FIPS-PQ-2025-09" instead.
+    #
+    # Available policy names, which differ by region, are listed by
+    # `aws elbv2 describe-ssl-policies` and documented at
+    # https://docs.aws.amazon.com/elasticloadbalancing/latest/application/describe-ssl-policies.html
+    alb_tls_policy: "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"
+    # Web ALB access logs in S3. Manage them with `edhctl logs alb`.
+    alb_access_logs:
+      enabled: true
+      # "dedicated": EDH creates an SSE-S3 bucket with a lifecycle rule.
+      # "existing": use existing_bucket. ALB logs require SSE-S3, and its bucket policy must allow ELB log delivery.
+      bucket_mode: "dedicated"
+      existing_bucket: ~
+      bucket_prefix: "alb"
+      retention_days: 90 # "dedicated" only: days before log objects expire
     nat_gateways: 1 # Number of NAT gateways to create. Must be equal or lower to the numbers of public subnets
     max_azs: 3 # Number of AZs to use. We will deploy the same number of private and public subnets. Must be greater than 2
     cross_zone_enabled: true # Enable NLB cross-zone access
@@ -430,6 +469,7 @@ Config:
       - s3
     use_vpc_endpoints: false # Enable / Disable (default) creation of VPC endpoints for various services (listed under vpc_interface_endpoints).
     vpc_interface_endpoints: # use_vpc_endpoints must be set to True. For list of services:  https://docs.aws.amazon.com/cdk/api/latest/python/aws_cdk.aws_ec2/InterfaceVpcEndpointAwsService.html
+      - acm
       - cloudformation
       - ec2
       - ec2messages
@@ -513,19 +553,36 @@ Config:
         performance_mode: "generalPurpose" # https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-resource-efs-filesystem.html#cfn-efs-filesystem-performancemode
         deletion_policy: "NO_RETAIN" # RETAIN will preserve the EFS even if you delete the stack. Any other value will delete EFS if you delete the CFN stack
       fsx_ontap:
-        deployment_type: "MULTI_AZ_2"
+        deployment_type: "AUTO"
         automatic_backup_retention_days: 7
         daily_automatic_backup_start_time: "03:00"
-        throughput_capacity: 384
+        throughput_capacity: ~
         storage_capacity: 1024
+        # IPv4 range for the Multi-AZ endpoints, which sit outside every subnet.
+        # Unset places a /26 inside the VPC CIDR -- that is what DirectConnect and
+        # VPN advertise, so a range outside the VPC cannot be reached from a peered
+        # or on-premises network. Set a CIDR of your own, or aws_default to let FSx
+        # pick a floating range from 198.19.0.0/16. FSx does not allow this to
+        # change after the filesystem is created.
+        endpoint_ip_address_range: ~
         junction_path: "/apps"
-        netbios_name: "EDHAPPSSVM" # 15 Chars Max, must be unique to your AD
+        # Unset: derived as <cluster-id without edh-><filesystem key>, upper
+        # case, which is unique per cluster and within the 15-char NetBIOS
+        # limit. Set a value only to override. Must be unique in your AD.
+        netbios_name: ~
         # No drive letter by default: /apps holds UNIX/HPC software, which is
         # of limited use from Windows. Set one if your site installs Windows
         # applications here.
         # mount_drive_letter: "Y:"
-        file_system_administrators_group: ~ # Leave default if using AWS DS (will use AWS Delegated FSx Administrators)
+        file_system_administrators_group: ~ # Default: AWS Delegated FSx Administrators on AWS Managed AD, Domain Admins on any other directory. Set a dedicated group to narrow it; the group MUST already exist.
         organizational_unit_distinguished_name: ~ # Leave default if using AWS DS (OU=Computers, <BASE_DOMAIN>)
+      fsx_openzfs:
+        deployment_type: "SINGLE_AZ_1"
+        throughput_capacity: ~
+        storage_capacity: 64
+        automatic_backup_retention_days: 7
+        daily_automatic_backup_start_time: "03:00"
+        endpoint_ip_address_range: ~
       fsx_lustre:
         deployment_type: "PERSISTENT_2" # Allowed values: PERSISTENT_1 | PERSISTENT_2 | SCRATCH_1 | SCRATCH_2. Region availability information  https://docs.aws.amazon.com/fsx/latest/LustreGuide/using-fsx-lustre.html
         drive_cache_type: "READ" # Allowed values: NONE | READ. Required when storage_type is HDD. https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-properties-fsx-filesystem-lustreconfiguration.html#cfn-fsx-filesystem-lustreconfiguration-drivecachetype
@@ -554,18 +611,35 @@ Config:
         transition_to_ia: "AFTER_30_DAYS" # https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-properties-efs-filesystem-lifecyclepolicy.html
         deletion_policy: "NO_RETAIN" # RETAIN will preserve the EFS even if you delete the stack. Any other value will delete EFS if you delete the CFN stack
       fsx_ontap:
-        deployment_type: "MULTI_AZ_2"
+        deployment_type: "AUTO"
         automatic_backup_retention_days: 7
         daily_automatic_backup_start_time: "03:00"
-        throughput_capacity: 384
+        throughput_capacity: ~
         storage_capacity: 1024
+        # IPv4 range for the Multi-AZ endpoints, which sit outside every subnet.
+        # Unset places a /26 inside the VPC CIDR -- that is what DirectConnect and
+        # VPN advertise, so a range outside the VPC cannot be reached from a peered
+        # or on-premises network. Set a CIDR of your own, or aws_default to let FSx
+        # pick a floating range from 198.19.0.0/16. FSx does not allow this to
+        # change after the filesystem is created.
+        endpoint_ip_address_range: ~
         junction_path: "/data"
-        netbios_name: "EDHDATASVM" # 15 Chars Max, must be unique to your AD.
+        # Unset: derived as <cluster-id without edh-><filesystem key>, upper
+        # case, which is unique per cluster and within the 15-char NetBIOS
+        # limit. Set a value only to override. Must be unique in your AD.
+        netbios_name: ~
         # Drive letter Windows VDIs map this share to at user logon. Windows
         # only; ignored by Linux nodes. Unset means no automatic mapping.
         mount_drive_letter: "Z:"
-        file_system_administrators_group: ~ # Leave default if using AWS DS (will use AWS Delegated FSx Administrators)
+        file_system_administrators_group: ~ # Default: AWS Delegated FSx Administrators on AWS Managed AD, Domain Admins on any other directory. Set a dedicated group to narrow it; the group MUST already exist.
         organizational_unit_distinguished_name: ~ # Leave default if using AWS DS (OU=Computers, <BASE_DOMAIN>)
+      fsx_openzfs:
+        deployment_type: "SINGLE_AZ_1"
+        throughput_capacity: ~
+        storage_capacity: 64
+        automatic_backup_retention_days: 7
+        daily_automatic_backup_start_time: "03:00"
+        endpoint_ip_address_range: ~
       fsx_lustre:
         deployment_type: "PERSISTENT_2" # Allowed values: PERSISTENT_1 | PERSISTENT_2 | SCRATCH_1 | SCRATCH_2. Region availability information  https://docs.aws.amazon.com/fsx/latest/LustreGuide/using-fsx-lustre.html
         drive_cache_type: "READ" # Allowed values: NONE | READ. Required when storage_type is HDD. https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-properties-fsx-filesystem-lustreconfiguration.html#cfn-fsx-filesystem-lustreconfiguration-drivecachetype
@@ -624,8 +698,8 @@ Config:
   # Also adds an ALB listener rule forwarding /web_terminal/endpoint* to the Login Nodes
   # on the configured port. Set enabled: false to disable entirely.
   webshell:
-    port: 7681 # TCP port the edh-webshell service listens on (no TLS, ALB terminates TLS)
-    health_port: 7682 # TCP port for the HTTP /healthz endpoint (separate from WS port - the WS port can't serve plain HTTP)
+    port: 918 # TCP port the edh-webshell service listens on, privileged so no local user can bind it (no TLS, ALB terminates TLS)
+    health_port: 919 # TCP port for the HTTP /healthz endpoint (separate from WS port - the WS port can't serve plain HTTP)
 
   # Configure your EC2 instance used as controller host below
   # Make sure to adjust the size depending on the number of schedulers you are planning to host
@@ -661,6 +735,12 @@ Config:
   # Configure your AWS OpenSearch
   analytics:
     enabled: true
+    # Minimum TLS policy on the OpenSearch domain endpoint.
+    # TLS_1_2_PFS renders Policy-Min-TLS-1-2-PFS-2023-10: forward secrecy
+    # required and TLS 1.3 available, which is the precondition for any hybrid
+    # key exchange the service may offer later.
+    # Choices: TLS_1_2_PFS, TLS_1_2, TLS_1_0.
+    tls_security_policy: "TLS_1_2_PFS"
     # engine choices:
     #   "opensearch"            -> managed Amazon OpenSearch Service domain. Exposes an
     #                              in-VPC OpenSearch Dashboards UI that the "My Activity"
@@ -700,10 +780,134 @@ Config:
         "m7g.medium.search",
         "m6g.large.search",
         "t3.medium.search",
+        "m7i.large.search",
       ] # instance type for analytics data nodes - automatically selected from the list based on regional availability
     data_nodes: ~ # number of data nodes for analytics (default is automatic based on the private AZ/subnet count).
     ebs_volume_size: 100 # EBS volume size attached to data nodes in GB
     deletion_policy: "NO_RETAIN" # RETAIN will preserve the OpenSearch even if you delete the stack. Any other value will delete OS if you delete the CFN stack
+
+  # Operator-provided TLS certificates for the cluster's browser-facing
+  # endpoints. OFF by default: a target with no cert configured falls back to a
+  # self-signed one and browsers show a warning.
+  #
+  # The cluster stack NEVER creates an ACM cert. A DNS-validated cert resource
+  # could block or roll back the deploy, and teardown would delete a long-lived
+  # cert. The stack owns only the consume + renewal-automation side, and only
+  # when a target is configured. See the design doc
+  # (edh-dcv-gateway-real-cert-design.md).
+  tls_certs:
+    # Shared ACME settings, read for any target whose provider is letsencrypt
+    # or acm_acme. Every cluster gets the renewer and every provider's grants,
+    # so a provider can be changed after install with
+    #   edhctl config set --key /tls_certs/<target>/provider --value <provider>
+    #
+    # There is deliberately no domain here: each target's ACME domain is its own
+    # `hostname` below. The served cert has to match the name the browser
+    # connects to, so a separately settable domain could only ever be set wrong.
+    acme:
+      email: ""             # ACME contact; empty -> inherits global Config.email[0]. Set here to override.
+      hosted_zone_id: ""    # Route53 zone id; pins the zone, skips public SOA auto-discovery
+      dns_provider: "route53" # lego DNS-01 provider; only route53 is supported (fails fast otherwise)
+      dns_resolvers: ""     # DNS-01 propagation checks, comma-separated host:port; empty -> 8.8.8.8:53,1.1.1.1:53
+      renew_days: 30        # renew when the cert in the secret has fewer than this many days left
+      # Key the ACME path asks for, and the only algorithm its ACM endpoint
+      # allows. ACM ACME rejects ec256 from 2027-01-06, renewals included.
+      # ec384 | ec256 | rsa2048
+      key_type: "ec384"
+      # ACM's ACME endpoint (provider: acm_acme) issues 45-day certs, so it uses
+      # its own threshold; 30 would renew one every 15 days.
+      aws_renew_days: 10
+      # ACME directory. Used by lego AND the ARI (RFC 9773) early-renewal check.
+      # Point at LE staging for testing: https://acme-staging-v02.api.letsencrypt.org/directory
+      directory_url: "https://acme-v02.api.letsencrypt.org/directory"
+      # HOW MANY certs are issued when more than one target uses letsencrypt,
+      # and what names each one carries.
+      #   discrete (default) -- one cert per target, each covering only that
+      #                         target's hostname. The private key for one
+      #                         endpoint cannot authenticate another, so a
+      #                         compromised host costs you that host only.
+      #   shared             -- ONE cert whose SAN list covers every
+      #                         letsencrypt target. One issuance instead of
+      #                         several, at the cost of the same private key
+      #                         existing everywhere it is served.
+      #   wildcard           -- ONE cert for "*.<parent of the hostnames>".
+      #                         Also covers names that have nothing to do with
+      #                         this cluster, so a leaked key reaches further
+      #                         than the cluster does. Choose it deliberately.
+      # discrete is the default because it is the only one of the three that
+      # keeps a key compromise contained to the endpoint that leaked it.
+      mode: "discrete"
+
+    # Target: the browser-facing DCV streaming gateway.
+    dcv_gateway:
+      # WHERE this target's cert comes from. The gateway ALWAYS serves TLS;
+      # this does NOT toggle TLS on/off.
+      #   self_signed -- gateway self-signs (untrusted, browser warning). Default.
+      #   acm         -- AWS-native: ACM renews it and AWS supports it. Hands-off
+      #                  renewal (ACM event -> renewal Lambda -> secret -> gateway
+      #                  hot reload). Needs an exportable cert.
+      #   acm_acme    -- AWS-native, and the private key never leaves the gateway:
+      #                  ACM's managed ACME endpoint issues a public cert to the
+      #                  on-host client, so there is no export grant. 45-day certs,
+      #                  renewed on acme.aws_renew_days.
+      #   byo         -- your cert from any CA, applied with `edhctl cert set
+      #                  --cert-file/--key-file`. Manual renewal.
+      #   letsencrypt -- external-CA exception: on-controller lego auto-renewer
+      #                  (DNS-01 via Route53). Use only where ACM is unavailable
+      #                  or policy requires another CA; see the shared acme block
+      #                  above.
+      provider: "self_signed"
+      # Custom domain the browser connects to (Route53 alias -> frontend NLB).
+      # REQUIRED for any provider other than self_signed: the served cert's SAN
+      # must cover this name, and a public CA cannot issue for the raw
+      # *.elb.amazonaws.com NLB DNS. Leave EMPTY to have the interactive installer
+      # prompt for it, or pass --dcv-stream-hostname.
+      hostname: "" # e.g. "dcv.mycluster.example.com"
+      # In-account ACM EXPORTABLE cert ARN. Only read when provider: acm.
+      # OPTIONAL / DEFERRABLE: leave empty to avoid hard-coding an ARN here and
+      # set it after deploy with
+      #   edhctl cert set --target dcv-gateway --from-acm <arn> --now
+      # which persists the ARN to SSM so renewals keep firing. When deferred,
+      # the cert MUST be tagged edh:ClusterId=<cluster_id> to authorize this
+      # cluster to export it (the IAM grant is tag-scoped, since there is no
+      # ARN to scope to at deploy time).
+      acm_certificate_arn: ""
+      # Behavior when a provided cert fails validation at gateway boot
+      # (missing/malformed/expired/key-mismatch/SAN-mismatch). false =
+      # warn loudly + fall back to self-signed (streaming stays up). true =
+      # hard-fail the bootstrap (for operators who mandate the trusted cert).
+      # byo is exempt at first boot: its cert arrives later via edhctl cert set.
+      strict: false
+
+    # Target: the cluster web UI, served by the ALB.
+    #
+    # Different from the gateway in one way that matters: the ALB references an
+    # ACM certificate and NEVER sees a private key. So there is no "exportable"
+    # requirement here, and no secret -- a certificate is imported into ACM (or
+    # an existing ACM ARN is used as-is) and attached to the HTTPS listener.
+    #
+    # The listener's own default certificate, set by --tls-certificate at
+    # install, is never modified. A certificate for `hostname` is attached to the
+    # listener's SNI list, which is what a browser gets, while the default stays
+    # as the catch-all for clients that send no SNI.
+    web_ui:
+      #   existing (default) -- whatever --tls-certificate set at install. With an
+      #                         ACM ARN that is the AWS-native path and the cheapest
+      #                         to run: ACM renews it in place, AWS supports it, and
+      #                         EDH does nothing. With 'auto' it is a 10-year
+      #                         self-signed cert and browsers warn.
+      #   byo                -- your cert from any CA, applied with
+      #                         `edhctl cert set --target web-ui
+      #                         --cert-file/--key-file`. Manual renewal.
+      #   letsencrypt        -- external-CA exception, for where an ACM cert cannot
+      #                         be put on the listener at install: on-controller
+      #                         lego auto-renewer, same shared acme block above.
+      provider: "existing"
+      # Public name browsers use to reach the web UI. REQUIRED for any provider
+      # other than existing: the attached certificate's SAN must cover it, and a
+      # public CA cannot issue for the raw *.elb.amazonaws.com ALB DNS name.
+      # Point this name at the cluster ALB.
+      hostname: "" # e.g. "edh.mycluster.example.com"
 
   dcv:
     # EBS PRVI (volume initialization rate) in MiB/s applied to VDI root volumes at launch/resume;
@@ -744,17 +948,15 @@ Config:
         "g7e.*",
         "g7.*",
         "g6.*",
-        "g6f.*",
         "g6e.*",
         "gr6.*",
-        "gr6f.*",
         "g5.*",
         "g5g.*",
         "g4dn.*",
         "g4ad.*",
       ]
-    allow_metal_instances: true # Should the user be presented with metal instances?
-    version: "2025.0.20103"
+    allow_metal_instances: false # Should the user be presented with metal instances? Installed as /configuration/DCVAllowBareMetal and editable post-deployment
+    version: "2026.0.25174"
     high_scale: true # Should DCV be configured to support HA and high scale?
     pool:
       # VDI pooling: pre-provisioned DCV desktops for faster time-to-desktop
@@ -814,9 +1016,16 @@ Config:
       # read-only before first start, falling back to the DCV self-signed CA if
       # absent. When shared_ca is false, no secret/generator is created and
       # brokers use the DCV self-signed CA.
-      shared_ca: true # Mint + use an operator-controlled shared broker CA (consistency + 10y validity). Clustering does not require it.
-      ca_validity_days: 3650
-      ca_key_size: 2048 # RSA key size for the shared broker CA
+      shared_ca: true # Mint + use an operator-controlled shared broker CA. Clustering does not require it.
+      # 5 years rather than 10: a long-lived classical CA key is the asset the
+      # 2030 deprecation and 2035 disallowance of quantum-vulnerable public-key
+      # algorithms target, and this CA is re-minted on a fresh install anyway.
+      ca_validity_days: 1825
+      # RSA key size for the shared broker CA. A post-quantum signature
+      # algorithm is not an option here: the DCV broker runs on Java 11 and
+      # Java gains ML-DSA in JDK 27, so 4096-bit RSA is the strongest key this
+      # consumer accepts.
+      ca_key_size: 4096
     # DCV Session Sharing: lets a session owner grant another cluster user
     # time-boxed access to their running VDI via admin-defined permission
     # profiles. Requires dcv.high_scale (broker UpdateSessionPermissions +
@@ -909,6 +1118,36 @@ Config:
     # Set it when homes live on storage EDH did not provision.
     # windows_home_unc_template: "\\\\fileserver.example.com\\home\\{username}"
     #
+    # Root of the UNIX home tree.
+    # Changing it later needs `edhctl config set`, then
+    # `edhctl login-nodes rebuild-bootstrap`, then a node replacement.
+    unix_home_root: "/data/home"
+    #
+    # Where a user's UNIX home comes from.
+    #   cluster   (default) unix_home_root/<user>, which is the path the web
+    #             interface, job submission and the storage quota already use
+    #   directory the unixHomeDirectory the directory returns, unchanged
+    # An existing AD usually populates unixHomeDirectory with a path that does
+    # not exist on a cluster node, which leaves the user with no home, so
+    # cluster is the default. Set directory when the directory is the authority
+    # for home paths across the whole Linux estate.
+    unix_home_source: "cluster"
+    #
+    # SSSD override_homedir: the home path to enforce when unix_home_source is
+    # cluster. Unset derives unix_home_root/%u. Set it for a layout that is not
+    # one directory per user under the home root. Cannot be combined with
+    # unix_home_source directory.
+    # Changing it later needs `edhctl config set`, then
+    # `edhctl login-nodes rebuild-bootstrap`, then a node replacement.
+    # unix_home_override: "/data/home/%u"
+    #
+    # SSSD ad_site: holds nodes to this Active Directory site instead of the one
+    # CLDAP infers. Set it when the cluster VPC CIDR is not registered as a
+    # subnet object in Sites and Services, which otherwise places nodes in the
+    # forest default site and discovers domain controllers the VPC cannot reach.
+    # Unset keeps full auto-discovery.
+    # ad_site: "us-east-2"
+    #
     # How the directory stores POSIX identity for the ONTAP SVM's LDAP client.
     # MS-AD-BIS is NetApp's preferred schema for Windows 2012 and later and is
     # applied as the default when this key is absent.
@@ -932,12 +1171,146 @@ Config:
     # mDNS, systemd-resolved refuses it by policy, and the Active Directory join fails as a result.
     domain_name: ~
 
+    # Which directory attributes a user may type at the EDH login prompt.
+    #
+    # EDH resolves whatever is typed to the directory's own canonical name --
+    # sAMAccountName for Active Directory, uid for OpenLDAP -- and uses ONLY
+    # that name afterwards: every LDAP filter, the object DN, the POSIX user,
+    # the home directory and the database key. The canonical name is not
+    # configurable, because SSSD and the filesystem decide it, not EDH.
+    #
+    # Default is the account name alone, which is how EDH has always behaved.
+    #
+    # Add userPrincipalName for a directory where the UPN prefix differs from
+    # the account name (sAMAccountName "squaint" with UPN
+    # "sean.quaint@corp.example.com" is a common corporate pattern). Active
+    # Directory accepts BOTH forms on a simple bind, so without this the user
+    # authenticates with their UPN and is then invisible to every lookup, which
+    # surfaces as "User does not seems to exist" on pages such as Virtual
+    # Desktops. A bare name is also tried with the realm appended, so the user
+    # does not have to type one.
+    #
+    # Runtime-flippable. The value is a LIST LITERAL, not a space-separated
+    # string: config_checks.verify_list_of_type runs ast.literal_eval on it and
+    # refuses anything that does not parse as a list.
+    #   edhctl config set --key '/configuration/UserDirectory/login_attributes' \
+    #                     --value '["sAMAccountName","userPrincipalName"]'
+    #
+    # login_attributes:
+    # - "sAMAccountName"
+    # - "userPrincipalName"
+    login_attributes:
+      - "sAMAccountName"
+
+    # Account names EDH refuses to create and refuses to log in.
+    # Both keys are runtime-flippable.
+    #
+    #   edhctl config set --key '/configuration/UserDirectory/block_reserved_usernames' \
+    #                     --value 'false'
+    #
+    # The names are a LIST LITERAL.
+    #   edhctl config set --key '/configuration/UserDirectory/reserved_usernames' \
+    #                     --value '["root","administrator"]'
+    block_reserved_usernames: true
+    reserved_usernames:
+      - "adm"
+      - "administrator"
+      - "almalinux"
+      - "anonymous"
+      - "apache"
+      - "backup"
+      - "bin"
+      - "centos"
+      - "chrony"
+      - "cloud-user"
+      - "daemon"
+      - "dbus"
+      - "dcv"
+      - "dcvsmagent"
+      - "defaultaccount"
+      - "dnsmasq"
+      - "ec2-instance-connect"
+      - "ec2-user"
+      - "fedora"
+      - "ftp"
+      - "games"
+      - "gnats"
+      - "guest"
+      - "halt"
+      - "irc"
+      - "list"
+      - "localservice"
+      - "localsystem"
+      - "lp"
+      - "mail"
+      - "man"
+      - "messagebus"
+      - "munge"
+      - "mysql"
+      - "networkservice"
+      - "news"
+      - "nfsnobody"
+      - "nginx"
+      - "nobody"
+      - "ntp"
+      - "operator"
+      - "polkitd"
+      - "postfix"
+      - "proxy"
+      - "rocky"
+      - "root"
+      - "rpc"
+      - "rpcuser"
+      - "saslauth"
+      - "shutdown"
+      - "slurm"
+      - "sshd"
+      - "ssm-user"
+      - "sssd"
+      - "sync"
+      - "sys"
+      - "syslog"
+      - "system"
+      - "systemd-coredump"
+      - "systemd-network"
+      - "systemd-oom"
+      - "systemd-resolve"
+      - "systemd-timesync"
+      - "tcpdump"
+      - "tss"
+      - "ubuntu"
+      - "unbound"
+      - "uucp"
+      - "uuidd"
+      - "wdagutilityaccount"
+      - "www-data"
+
     # Based on your domain name unless specified here (e.g: DC=edh-test,DC=internal)
     base_dn: ~
 
     # NetBIOS name (AD only) Automatically populated as the first part of directoryservice.domain_name (e.g. EDH-TEST if edh-test.internal) unless specified here
     # Limit to 15 chars
     short_name: ~
+
+    # How nodes join Active Directory. INSTALL-TIME ONLY: this selects the IAM
+    # grants the node roles receive at install and cannot be changed after.
+    #   odj       - nodes get a single-use credential from the OTP/ODJ
+    #               authority and never read the service-account secret.
+    #               Required for Windows Server 2025.
+    #   self_join - every node reads the service-account secret and creates
+    #               its own computer account.
+    # The controller self-joins under both.
+    join_method: odj
+
+    # OTP/ODJ authority timing in seconds, 300 to 3600. Seeded into SSM and read
+    # at runtime; change via `edhctl config set
+    # /edh/<cluster>/configuration/UserDirectory/ad_otp_join/<key> <seconds>`.
+    #   otp_ttl_seconds     - lifetime of a minted credential's response row
+    #   mint_window_seconds - how long after a launch's first mint a repeat
+    #                         request is still served
+    ad_otp_join:
+      otp_ttl_seconds: 900
+      mint_window_seconds: 900
 
     # Where EDH creates computer objects, per class of node.
     # Unset uses the directory default container.
@@ -1074,9 +1447,13 @@ Config:
       #  2. Verify the different Search Base above and ensure they match your environment
       #  3. You MUST set existing_directory_service_account_secret_name below
       #  4. Verify the provider (above) is the correct one based on your Directory platform
-      endpoint: ~ # ex: ldaps://10.5.5.10, ldap://myad.mycompany.com ... must start with ldap:// or ldaps://
+      # Prefer the domain name: it resolves across every domain controller, so
+      # one unreachable controller does not take identity operations with it.
+      # A single address reaches that one controller and nothing else.
+      endpoint: ~ # ex: ldap://myad.mycompany.com, ldaps://myad.mycompany.com ... must start with ldap:// or ldaps://
 
       #  List Domain Controller IPs, only needed if you are planning to use FSx for NetApp ONTAP
+      #  Set, they also pin identity operations to these controllers, tried in order.
       # dc_ips:
       # - ip1
       # - ip2
@@ -1099,8 +1476,10 @@ Config:
 
   # Lambda Layer configuration
   lambda_layers:
-    Boto3Version: "1.43.68" # boto3 version to bundle as a Lambda layer for all functions
-    CryptographyVersion: "48.0.0" # cryptography version for the shared crypto Lambda layer (X.509/CA generation; e.g. DcvBrokerCaGenerator). Compiled wheels are built arch-aware for the Lambda runtime. Empty disables the layer.
+    architecture: "x86_64" # CPU arch (arm64|x86_64) for architecture-selectable Lambdas and their compiled layers. x86_64 is the validated default. arm64 (Graviton, ~20% cheaper GB-s) is pending arm64 layer-build validation (aarch64 native crypto .so must load at runtime). Applies only to Lambdas explicitly wired to honor it; currently AdOtpAuthority. An unrecognized value fails synth.
+    Boto3Version: "1.44.19" # boto3 version to bundle as a Lambda layer for all functions
+    CryptographyVersion: "51.0.1" # cryptography version for the shared crypto Lambda layer (X.509/CA generation; e.g. DcvBrokerCaGenerator). Compiled wheels are built arch-aware for the Lambda runtime. Empty disables the layer.
+    AdOtpMsldapVersion: "0.5.15" # msldap version for the AD OTP-join authority layer (msldap + minikerberos + dnspython; pure-python sealed LDAP). Arch comes from lambda_layers.architecture above. Built only when directoryservice.join_method is odj, which requires it: the authority imports msldap at module scope, so an empty value fails synth rather than shipping a Lambda that raises ImportError on every invocation.
 
   # File transfer engine version. v1 = Dropzone upload + native browser download.
   # v2 = Uppy/tus resumable upload + parallel ranged download (early access; slated
@@ -1146,25 +1525,23 @@ Config:
       arm64:
         - amazonlinux2023
 
+  # Owners whose AMIs HPC jobs and software stacks may use, besides this account and the
+  # CustomAMIMap defaults. 12-digit account IDs, or the aliases amazon and aws-marketplace.
+  # Change via `edhctl config set /edh/<cluster>/configuration/Images/AllowedAmiOwners '[...]'`.
+  images:
+    AllowedAmiOwners:
+      - amazon
+      - aws-marketplace
+
   # Enable/Disable specific FF
   # NOTE: Web API Feature Flag can be found under cluster_manager/web_interface/feature_flags
   # Feature can be enabled/disabled post-deployment via `edhctl`
   # List of allowed/denied users can also be managed post-deployment via `edhctl`
   feature_flags:
     RunRemoteCommand: false # When true, /api/user/run_command will be enabled and end user will have the ability to run remote command on the controller.
-    AsyncPlacement: false # When true, VDI creates are routed through the async serverless placement pipeline (SQS -> DcvPlacement -> CapacityExecutor): the create API skips the synchronous ODCR probe and returns fast (~0.9s). Set false to use the synchronous create path.
+    AsyncPlacement: true # When true, VDI creates are routed through the async serverless placement pipeline (SQS -> DcvPlacement -> CapacityExecutor): the create API skips the synchronous ODCR probe and returns fast (~0.9s). Set false to use the synchronous create path.
     EnableCapacityReservation: true # When false, SOCA will try to provision EC2 capacity and ignore capacity reservation request.
     EnforceStrictCapacityReservation: false # When enabled, SOCA enforces strict capacity reservation rules and blocks requests that include multiple subnet IDs or instance types without guaranteed capacity. Because capacity reservations are limited to a single subnet and instance type, SOCA attempts to enforce a 1:1 mapping. Disabling this option allows EC2 Fleet to provision capacity across multiple subnets or instance types for greater flexibility, but you may run into situation where the EC2Fleet cannot provision all capacity due to InsufficientInstanceCapacity. This setting is ignored if EnableCapacityReservation is not True
-
-    CapacityReservation:
-      # Readiness gate applied after an On-Demand Capacity Reservation (ODCR) is created,
-      # before its id is handed to a consumer (EC2Fleet via CapacityReservationTarget,
-      # provisioned through CloudFormation). Guards against the reservation being consumed
-      # while its pending->active transition
-      ActivationTimeoutSeconds: 120 # Max seconds to wait for a stable 'active' state before giving up.
-      ActivationPollIntervalSeconds: 2 # Seconds between reservation-state polls.
-      ActivationStableChecks: 1 # Consecutive 'active' reads required.
-      ActivationSettleSeconds: auto # Extra dwell after 'active' is confirmed stable.
 
     InternalApi:
       # Shared IAM-auth HTTP API (API Gateway v2)
@@ -1178,6 +1555,7 @@ Config:
       EnableDryRun: true # Enforce EC2 DryRun prior to provisioning capacity
       EnableQuotasCheck: true # Query AWS Service Quotas before trying to provision capacity
       EnableNestedVirtualization: true # When true, users can request nested virtualization for HPC jobs via nested_virtualization=True resource directive
+      ExternalDatastore: false # [PREVIEW FEATURE] When true, the OpenPBS datastore moves to a dedicated Aurora PostgreSQL cluster at install. Post-install: set /configuration/FeatureFlags/Hpc/ExternalDatastore to true, then run `edhctl schedulers datastore enable`
       JoinEphemeralNodesToAD: false # Decide whether you want to join ephemeral HPC nodes to your Active Directory. Ignored if using OpenLDAP. If false, a local dump of your users it deployed as local users on each nodes
       JoinAlwaysOnNodesToAD: true # Decide whether you want to join alwayson HPC nodes to your Active Directory. Ignored if using OpenLDAP. Defaults to true because the local user dump is append-only (a user removed from AD or from a group is never removed from the node), which accumulates on a long-lived node
 
@@ -1187,8 +1565,10 @@ Config:
 
     VirtualDesktops:
       AllowCustomTags: true
-      AllowSavedDesktops: false # When true, enables Saved Desktops: Save & Shut Down capture, Resume-from-saved-image, and Spot interruption auto-capture. Ships dark.
+      AllowSavedDesktops: false # Unused. Saved Desktops is gated by the SAVED_DESKTOPS feature flag; set /configuration/FeatureFlags/SAVED_DESKTOPS/Enabled to change it.
       AllowSpot: false # When true, users can request Spot capacity for virtual desktops (advanced launch option). Spot desktops may be interrupted and cannot be stopped/resumed.
+      AutoEnableHibernation: false # When true, every desktop launch that qualifies gets EC2 hibernation without the user ticking the launch option, and every stop of that desktop hibernates instead of shutting down. A qualifying launch reserves root volume space equal to the instance RAM. Launches that do not qualify are launched without hibernation rather than rejected.
+      AutoEnableHyperThreading: false # When true, EC2 presents both hardware threads per core to a virtual desktop at launch through CpuOptions. False is what desktops have always effectively run with: the bootstrap offlined every thread sibling in-guest, which did not survive a reboot and made a hibernation image write stall. Ignored for Windows desktops, bare metal types, and types that already run one thread per core.
       EnableNestedVirtualization: true # When true, users can enable nested virtualization for virtual desktops development
 
     TargetNodes:
@@ -1261,28 +1641,71 @@ Config:
     # csrf_token_follows_session is false. Must be >= 1. Default 3600 (1h) =
     # Flask-WTF native default.
     csrf_token_lifetime_seconds: 3600
+    # Every authentication FAILURE answers this many milliseconds after the
+    # request arrived, whatever the directory did, so the reply's duration
+    # carries no information about whether the account exists. Closes a
+    # username-enumeration timing oracle in the directory bind that EDH cannot
+    # remove: on AWS Managed AD a bind against a real account takes ~3.7ms
+    # against ~0.8ms for one that does not. Must clear the slowest directory
+    # the cluster talks to -- an on-premises or VPN-reached controller is the
+    # case that sets it. A bind that overruns the deadline is answered late
+    # and logged. A SUCCESS is never held. 0 disables.
+    auth_response_deadline_ms: 2500
+    # Held failures in flight per web worker before further attempts are
+    # refused without contacting the directory. A hold occupies a worker slot
+    # for the whole deadline, and that slot pool is shared with the desktop
+    # event stream, so this bounds what failed logins can take from it. The
+    # refusal reads this counter and never the username, so it is identical
+    # for an account that exists and one that does not.
+    auth_response_max_concurrent_holds: 128
 
 # Parameters below will be stored on AWS Parameter Store via /edh/<cluster_id/<root>/<key>
 # ex: /edh/edh-mycluster/system/awscliv2/x86_64
 Parameters:
   system:
+    # System-wide cryptographic policy applied on every Linux node at
+    # bootstrap, so the posture survives an Auto Scaling group replacement.
+    #
+    # DEFAULT:PQ adds hybrid ML-KEM key exchange and ML-DSA signatures on top
+    # of the existing algorithms; nothing is removed, so classical clients keep
+    # working. It is what makes the AWS CLI, boto3, curl and python-ldap on a
+    # node negotiate post-quantum key exchange to AWS endpoints.
+    #
+    # Use "FIPS:PQ" where a FIPS posture is required, "DEFAULT" to roll back,
+    # or "unmanaged" to leave the distribution default untouched.
+    #
+    # Amazon Linux 2 has no update-crypto-policies and its OpenSSL 1.1.1 cannot
+    # reach ML-KEM, so a node on that base OS logs a warning and continues.
+    #
+    # Reaches nodes as /system/crypto_policy. Settable at runtime with:
+    #   edhctl crypto set -s system_crypto_policy -v DEFAULT
+    # which takes effect on the next node replacement, or with --now to also
+    # push it to the nodes already running.
+    crypto_policy: "DEFAULT:PQ"
     base_os:
       supported:
         - "amazonlinux2"
         - "amazonlinux2023"
-        # Public preview. HPC / compute nodes only for now: AL2027 is deliberately
-        # NOT offered for VDI, because Amazon DCV publishes no al2027 package family.
-        # See the AL2027 base-OS support item for the phase-2 gating condition.
+        # Public preview. HPC / compute nodes only: Amazon DCV publishes no
+        # amzn2027 connection gateway, so the DCV gateway tier cannot install on
+        # an AL2027 cluster. Server, broker and agent are published.
         - "amazonlinux2027"
         - "rhel8"
         - "rhel9"
+        # VDI on these three runs Amazon DCV 2026.0 (el10 / ubuntu2604 families),
+        # which supports virtual sessions only because they are Wayland.
+        - "rhel10"
         - "rocky8"
         - "rocky9"
+        - "rocky10"
         - "ubuntu2204"
         - "ubuntu2404"
+        - "ubuntu2604"
         - "windows2019"
         - "windows2022"
         - "windows2025"
+        - "windows2028"
+        - "windows11"
 
       # OS supported on previous SOCA versions but removed as they reached End-Of-Life and no further support is provided
       # Historical code may continue to work.
@@ -1364,6 +1787,9 @@ Parameters:
 
         job_history_duration: "336:00:00" # How long qstat -x keeps a finished job, HH:MM:SS. Upstream PBS default is two weeks. Applied at controller build only
 
+        external_datastore: # [PREVIEW] Used by `edhctl schedulers datastore enable` when it creates the Aurora cluster
+          backup_retention_days: 14 # Range 1-35
+
         deployment_type: "git" # tgz or git
         tgz: # Download OpenPBS tgz from the URL listed below
           version: "23.06.06"
@@ -1373,7 +1799,7 @@ Parameters:
           version: "23.06.06" # Version to install (this can be anything, it's just used to avoid re-installation if the same version is already detected)
           repo: "https://github.com/openpbs/openpbs.git" # Repo to clone from, e.g https://github.com/openpbs/openpbs.git
           branch: "master" # (Optional: Specify the branch if you do not want to use the default)
-          commit_id: "2bf8f31fbd5bbd7fff4b1c620c625d2944b422b1" # (Optional: Specify the commit id if you do not want to use the default)
+          commit_id: "cd7ab5edaf03dcac2f1cb9e2f42d75eb117d468a" # (Optional: Specify the commit id if you do not want to use the default)
 
         compatibility_packages:
           # Package installed/replaced on older distro (RHEL8, Rocky8 ..) to enable OpenPBS compilation for python3.13
@@ -1423,17 +1849,23 @@ Parameters:
         pbspro_license_server: ~ # e.g: 6200@mylicense.com
 
         x86:
+          pbspro_installer_rhel10_filename: ~ # e.g: PBSPro_2026.0.0-RHEL10_x86_64.tar.gz
           pbspro_installer_rhel9_filename: ~ # e.g: PBSPro_2026.0.0-RHEL9_x86_64.tar.gz
           pbspro_installer_rhel8_filename: ~ # e.g: PBSPro_2026.0.0-RHEL8_x86_64.tar.gz
+          pbspro_installer_rocky10_filename: ~ # e.g: PBSPro_2026.0.0-Rocky10_x86_64.tar.gz
           pbspro_installer_rocky9_filename: ~ # e.g: PBSPro_2026.0.0-Rocky9_x86_64.tar.gz
           pbspro_installer_rocky8_filename: ~ # e.g: PBSPro_2026.0.0-Rocky8_x86_64.tar.gz
+          pbspro_installer_ubuntu2604_filename: ~ # e.g: PBSPro_2026.0.0-Ubuntu26_x86_64.tar.gz
           pbspro_installer_ubuntu2404_filename: ~ # e.g: PBSPro_2026.0.0-Ubuntu24_x86_64.tar.gz
           pbspro_installer_ubuntu2204_filename: ~ # e.g: PBSPro_2026.0.0-Ubuntu22_x86_64.tar.gz
         aarch64:
+          pbspro_installer_rhel10_filename: ~ # e.g: PBSPro_2026.0.0-RHEL10_aarch64.tar.gz
           pbspro_installer_rhel9_filename: ~ # e.g: PBSPro_2026.0.0-RHEL9_aarch64.tar.gz
           pbspro_installer_rhel8_filename: ~ # e.g: PBSPro_2026.0.0-RHEL8_aarch64.tar.gz
+          pbspro_installer_rocky10_filename: ~ # e.g: PBSPro_2026.0.0-Rocky10_aarch64.tar.gz
           pbspro_installer_rocky9_filename: ~ # e.g: PBSPro_2026.0.0-Rocky9_aarch64.tar.gz
           pbspro_installer_rocky8_filename: ~ # e.g: PBSPro_2026.0.0-Rocky8_aarch64.tar.gz
+          pbspro_installer_ubuntu2604_filename: ~ # e.g: PBSPro_2026.0.0-Ubuntu26_aarch64.tar.gz
           pbspro_installer_ubuntu2404_filename: ~ # e.g: PBSPro_2026.0.0-Ubuntu24_aarch64.tar.gz
           pbspro_installer_ubuntu2204_filename: ~ # e.g: PBSPro_2026.0.0-Ubuntu22_aarch64.tar.gz
 
@@ -1442,7 +1874,8 @@ Parameters:
         url: "https://github.com/valkey-io/valkey/archive/refs/tags/8.0.2.tar.gz"
         sha256: "e052c45b3cbe512e24fdfdc3fd337f9f5e4b8f8b8713f349ba867b829c8ff11a"
       redis:
-        url: "http://download.redis.io/redis-stable.tar.gz"
+        url: "https://download.redis.io/releases/redis-7.4.12.tar.gz"
+        sha256: "56588ee1648539556f2b6cf4e873e3734afbbe40fa952fec2fcd6b6d7dae2924"
 
     munge:
       version: "0.5.18"
@@ -1477,15 +1910,55 @@ Parameters:
         sha256: "5c13de3fa0a8fd884444c5bf149cc4c3967aadad5c6fc4925df2529d4a83a5dd"
 
     nodejs:
-      url: "https://nodejs.org/dist/v24.15.0/node-v24.15.0-linux-x64.tar.xz"
-      sha256: "472655581fb851559730c48763e0c9d3bc25975c59d518003fc0849d3e4ba0f6"
+      x86_64:
+        url: "https://nodejs.org/dist/v24.15.0/node-v24.15.0-linux-x64.tar.xz"
+        sha256: "472655581fb851559730c48763e0c9d3bc25975c59d518003fc0849d3e4ba0f6"
+      aarch64:
+        url: "https://nodejs.org/dist/v24.15.0/node-v24.15.0-linux-arm64.tar.xz"
+        sha256: "f3d5a797b5d210ce8e2cb265544c8e482eaedcb8aa409a8b46da7e8595d0dda0"
+
+    # ACME client for the on-controller certificate renewer.
+    lego:
+      version: "5.4.0"
+      x86_64:
+        url: "https://github.com/go-acme/lego/releases/download/v5.4.0/lego_v5.4.0_linux_amd64.tar.gz"
+        sha256: "d3adf89392d606ce84d485c1cc20832edd42ace6ff9ced9dd3670d9d8b8aca38"
+      aarch64:
+        url: "https://github.com/go-acme/lego/releases/download/v5.4.0/lego_v5.4.0_linux_arm64.tar.gz"
+        sha256: "a86e946e0415e14e28d6dfe3c95914b088b3f5f6e13209e07e2e8c3a64d7280b"
 
     # EFA Drivers installed on all HPC Compute node when efa_support=True is specified
     # https://aws.amazon.com/hpc/efa/
+    #
+    # The installer tarball carries packages only for the base OS families AWS
+    # builds it for, and that set changes between releases, so one pin cannot
+    # cover every base OS EDH supports. A node whose family is absent from the
+    # tarball fails efa_installer.sh and then fails its bootstrap.
+    #
+    # A base_os group below overrides all three values for that base OS. Set one
+    # on a live cluster with:
+    #   edhctl config set --key "/system/efa/<base_os>/version" --value "<version>"
+    # and the matching url and sha256 keys.
+    #
+    #   amazonlinux2 -- last covered by 1.49.0; RPMS/ALINUX2 was dropped in 1.50.0.
+    #
+    # unsupported_platforms lists base OSes no pin can serve, as a comma-separated
+    # list of a bare <base_os> or a <base_os>:<architecture> pair. A node matching
+    # an entry fails its bootstrap immediately with the reason, rather than after
+    # five install attempts. It fails rather than skipping because a node that
+    # comes up without EFA still runs the job, over TCP, with no further signal.
+    #
+    #   rocky10 -- the installer's package-path dispatch routes Rocky Linux only
+    #     at 8 and 9; version 10 reaches its unsupported-OS branch and exits.
     efa:
-      version: "1.48.0"
-      url: "https://efa-installer.amazonaws.com/aws-efa-installer-1.48.0.tar.gz"
-      sha256: "f3a8aadc2b94288694a9b9375bcad84a82f0f843e0eefafda7b158b2200549cc"
+      version: "1.52.1"
+      url: "https://efa-installer.amazonaws.com/aws-efa-installer-1.52.1.tar.gz"
+      sha256: "06c2a2d29bdbb565d82b324018ffc726539f363d742d2efbbaee3f4068f79c72"
+      unsupported_platforms: "rocky10"
+      amazonlinux2:
+        version: "1.49.0"
+        url: "https://efa-installer.amazonaws.com/aws-efa-installer-1.49.0.tar.gz"
+        sha256: "cf2e9281a2328a243c76f911a490faed43ca0fecfe4733c25e34b2e92a32c309"
 
     # Apptainer container runtime, installed when
     # /configuration/HPC/containers/apptainer/enabled is true.
@@ -1533,6 +2006,8 @@ Parameters:
         url: "https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm"
       el9:
         url: "https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm"
+      el10:
+        url: "https://dl.fedoraproject.org/pub/epel/epel-release-latest-10.noarch.rpm"
 
     # Chocolatey package manager installed on DCV Windows. You can disable it via cluster_node_boostrap/templates/windows/
     chocolatey:
@@ -1611,12 +2086,60 @@ Parameters:
       # If stack_grace_period_in_minutes is 45 and stack_max_retry_attempts = 3, SOCA will then try to re-provision the stack every 45 minutes 3 times (total of 3 attempts, original + 2 retries)
       stack_max_retry_attempts: 3
 
+      # Readiness gate applied after an On-Demand Capacity Reservation (ODCR) is created,
+      # before its id is handed to a consumer (EC2Fleet via CapacityReservationTarget,
+      # provisioned through CloudFormation). Guards against the reservation being consumed
+      # while its pending->active transition
+      capacity_reservation:
+        activation_timeout_seconds: 120 # Max seconds to wait for a stable 'active' state before giving up.
+        activation_poll_interval_seconds: 2 # Seconds between reservation-state polls.
+        activation_stable_checks: 1 # Consecutive 'active' reads required.
+        activation_settle_seconds: auto # Extra dwell after 'active' is confirmed stable.
+
     # Amazon DCV Settings
     # https://aws.amazon.com/hpc/dcv/
     dcv:
       session_storage: "dcv_session_storage"
       idle_timeout: 1440
       gpg_key_url: "https://d1uj6qtbmh3dt5.cloudfront.net/NICE-GPG-KEY"
+
+      # Amazon DCV package family per base OS. Component maps list only the base OSes that differ from default.
+      family_map:
+        default:
+          amazonlinux2: "al2"
+          amazonlinux2023: "al2023"
+          amazonlinux2027: "amzn2027"
+          centos7: "el7"
+          rhel7: "el7"
+          rhel8: "el8"
+          rhel9: "el9"
+          rhel10: "el10"
+          rocky8: "el8"
+          rocky9: "el9"
+          rocky10: "el10"
+          sles15: "sles15"
+          ubuntu2204: "ubuntu2204"
+          ubuntu2404: "ubuntu2404"
+          ubuntu2604: "ubuntu2604"
+        # No el7 Agent is published; EL7 installs the el7-built RPMs under al2.
+        session_manager_agent:
+          centos7: "al2"
+          rhel7: "al2"
+
+      # Packaging format per family.
+      family_format:
+        al2: "rpm"
+        al2023: "rpm"
+        amzn2027: "rpm"
+        el7: "rpm"
+        el8: "rpm"
+        el9: "rpm"
+        el10: "rpm"
+        sles15: "rpm"
+        ubuntu2204: "deb"
+        ubuntu2404: "deb"
+        ubuntu2604: "deb"
+
       el7: ## Centos7/RHEL7 [IMPORTANT: Latest supported is 2023.1]
         x86_64:
           version: "2023.1-17701-el7-x86_64"
@@ -1639,58 +2162,94 @@ Parameters:
 
       al2023: # Amazon Linux 2023
         x86_64:
-          version: "nice-dcv-2025.0-20103-amzn2023-x86_64"
-          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Servers/nice-dcv-2025.0-20103-amzn2023-x86_64.tgz"
-          sha256: "d98eb986f3b547af22a7732ca26cb6541c3842b9ed57218f503c9acc3b29e7e2"
+          version: "nice-dcv-2026.0-25174-amzn2023-x86_64"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Servers/nice-dcv-2026.0-25174-amzn2023-x86_64.tgz"
+          sha256: "2e698abfd3b207b41dbfbbe3dc9512abac338b8ecf227bb01d53aafcd62ea855"
         aarch64:
-          version: "nice-dcv-2025.0-20103-amzn2023-aarch64"
-          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Servers/nice-dcv-2025.0-20103-amzn2023-aarch64.tgz"
-          sha256: "8c9d29b41ee5f9fdfced4ae257c8e6444298a61da62beb2a38add1783c2e3858"
+          version: "nice-dcv-2026.0-25174-amzn2023-aarch64"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Servers/nice-dcv-2026.0-25174-amzn2023-aarch64.tgz"
+          sha256: "f32d25efc9e15249f2f19622d381d579c15c6fe70cffc437d91b64fc72927065"
+
+      amzn2027: # Amazon Linux 2027
+        x86_64:
+          version: "nice-dcv-2026.0-25174-amzn2027-x86_64"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Servers/nice-dcv-2026.0-25174-amzn2027-x86_64.tgz"
+          sha256: "ce32aea080c79394c8537e837fa800fdb5a17318a9f188962e7281a2902e6339"
+        aarch64:
+          version: "nice-dcv-2026.0-25174-amzn2027-aarch64"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Servers/nice-dcv-2026.0-25174-amzn2027-aarch64.tgz"
+          sha256: "48e1197f0f1e2545a797969b56366a98533c473a33016e75f0c3763f288857f0"
 
       el8: # Rocky8 / RHEL8
         x86_64:
-          version: "nice-dcv-2025.0-20103-el8-x86_64"
-          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Servers/nice-dcv-2025.0-20103-el8-x86_64.tgz"
-          sha256: "a3038cb0119c9e287c08afb84c687e48896cb4e7af2f9c8a7724b5ae9226e718"
+          version: "nice-dcv-2026.0-25174-el8-x86_64"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Servers/nice-dcv-2026.0-25174-el8-x86_64.tgz"
+          sha256: "2e09c2126d77b9726f02abb4655dce982c6ef29089de4f488e939747645ddf16"
         aarch64:
-          version: "nice-dcv-2025.0-20103-el8-aarch64"
-          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Servers/nice-dcv-2025.0-20103-el8-aarch64.tgz"
-          sha256: "89fcb456ee47464ff1fd4657e50814e6a9b18dd7a1fc29ba89b6649239103eda"
+          version: "nice-dcv-2026.0-25174-el8-aarch64"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Servers/nice-dcv-2026.0-25174-el8-aarch64.tgz"
+          sha256: "1cba868399eb072b5c4b38dc6280ec81bad7b5cee064a65d45375e336a985138"
 
       el9: # Rocky9 / RHEL9
         x86_64:
-          version: "nice-dcv-2025.0-20103-el9-x86_64"
-          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Servers/nice-dcv-2025.0-20103-el9-x86_64.tgz"
-          sha256: "830e8113d63c11ae663886b4f85f55fc5ae7b64bc24ec485cba71fa304d87ddf"
+          version: "nice-dcv-2026.0-25174-el9-x86_64"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Servers/nice-dcv-2026.0-25174-el9-x86_64.tgz"
+          sha256: "8429668d63dc86f668c8f53f8b681c381e9948ec0dd067a29d3dd843576cc593"
         aarch64:
-          version: "nice-dcv-2025.0-20103-el9-aarch64"
-          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Servers/nice-dcv-2025.0-20103-el9-aarch64.tgz"
-          sha256: "90b33e27e149ad3ca2ebaf8b562c86ba9115c8c282e5d87bd75cfb8ba3054419"
+          version: "nice-dcv-2026.0-25174-el9-aarch64"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Servers/nice-dcv-2026.0-25174-el9-aarch64.tgz"
+          sha256: "29876a1df890cded7fe25bc9cf71709013c8d7952b8cf918485f92152110bd86"
+
+      sles15: # SUSE Linux Enterprise Server 15, x86_64 only
+        x86_64:
+          version: "nice-dcv-2026.0-25174-sles15-x86_64"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Servers/nice-dcv-2026.0-25174-sles15-x86_64.tgz"
+          sha256: "1ebe8c6320530d028689d4c1a6b92dbfa27ae497530113f5f75b7a81cc81b890"
+
+      el10: # Rocky10 / RHEL10 [Wayland: virtual sessions only, needs DCV 2026.0+]
+        x86_64:
+          version: "nice-dcv-2026.0-25174-el10-x86_64"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Servers/nice-dcv-2026.0-25174-el10-x86_64.tgz"
+          sha256: "dd8db0dc51d44a78b644381462e8d0137d8023fb74d2412de876af61ef63d147"
+        aarch64:
+          version: "nice-dcv-2026.0-25174-el10-aarch64"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Servers/nice-dcv-2026.0-25174-el10-aarch64.tgz"
+          sha256: "177e4d1da80f86ac97b9a2b0f3a935721f6c28ce7c769c6b65a1bebf6c26a725"
 
       ubuntu2204: # Ubuntu 22.04
         x86_64:
-          version: "nice-dcv-2025.0-20103-ubuntu2204-x86_64"
-          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Servers/nice-dcv-2025.0-20103-ubuntu2204-x86_64.tgz"
-          sha256: "acfc339c9e57be9800f25734cb18dec87da2b0457b3cfd2582fc57f05de7c792"
+          version: "nice-dcv-2026.0-25174-ubuntu2204-x86_64"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Servers/nice-dcv-2026.0-25174-ubuntu2204-x86_64.tgz"
+          sha256: "5eff9d47a964e8cd412572ba486f3f38321a1e23943ed0817f5303b285cce00e"
         aarch64:
-          version: "nice-dcv-2025.0-20103-ubuntu2204-aarch64"
-          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Servers/nice-dcv-2025.0-20103-ubuntu2204-aarch64.tgz"
-          sha256: "770058467e36686e77b4cd6a3d9a953f6714862182e2c9ccd72958d59f35df5b"
+          version: "nice-dcv-2026.0-25174-ubuntu2204-aarch64"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Servers/nice-dcv-2026.0-25174-ubuntu2204-aarch64.tgz"
+          sha256: "91d089e803b64def80c634eb19fe9d54daa3280cfaa7757ca1cb520d468da680"
 
       ubuntu2404: # Ubuntu 24.04
         x86_64:
-          version: "nice-dcv-2025.0-20103-ubuntu2404-x86_64"
-          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Servers/nice-dcv-2025.0-20103-ubuntu2404-x86_64.tgz"
-          sha256: "a39374d39f2d849bd13ee101970bb9eea15a8c5ec743799b7cbb7f562ece9e17"
+          version: "nice-dcv-2026.0-25174-ubuntu2404-x86_64"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Servers/nice-dcv-2026.0-25174-ubuntu2404-x86_64.tgz"
+          sha256: "4694071af44270952e375aceeddf402e90aaa110b2c586ae973aa3e503d907e7"
         aarch64:
-          version: "nice-dcv-2025.0-20103-ubuntu2404-aarch64"
-          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Servers/nice-dcv-2025.0-20103-ubuntu2404-aarch64.tgz"
-          sha256: "47205acfab5d35a7f6fe18f9311295aee51189636a2a76d14e0eca39f780192d"
+          version: "nice-dcv-2026.0-25174-ubuntu2404-aarch64"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Servers/nice-dcv-2026.0-25174-ubuntu2404-aarch64.tgz"
+          sha256: "8010ea95cfa6b11c2904e37ad50bd1d7d19040f2631eca9099a023e65aa7c65e"
+
+      ubuntu2604: # Ubuntu 26.04 [Wayland: virtual sessions only, needs DCV 2026.0+]
+        x86_64:
+          version: "nice-dcv-2026.0-25174-ubuntu2604-x86_64"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Servers/nice-dcv-2026.0-25174-ubuntu2604-x86_64.tgz"
+          sha256: "92765147dc09f1b2a6c08c7d35fc81f7cad810dcd43d0a5fb6c8cc244094afde"
+        aarch64:
+          version: "nice-dcv-2026.0-25174-ubuntu2604-aarch64"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Servers/nice-dcv-2026.0-25174-ubuntu2604-aarch64.tgz"
+          sha256: "589431ebd3818ec7b14a8c61e6cf18caf1fe4af34fa60993f6f80059d082be17"
 
       windows: # Windows Server 2019/2022/2025
-        version: "2025.0-20103"
-        url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Servers/nice-dcv-server-x64-Release-2025.0-20103.msi"
-        sha256: "593e2b78cd41b64fac255f303e48b1e7f73129969279ba2eae067e519f962067"
+        version: "2026.0-25174"
+        url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Servers/nice-dcv-server-x64-Release-2026.0-25174.msi"
+        sha256: "d11c5370d2066d5028c5597f83fd40a494770b03157a4810bfe063e926f638d9"
 
       # DCV Session Manager Broker (noarch -- Java-based, one RPM per OS family)
       session_manager_broker:
@@ -1699,25 +2258,37 @@ Parameters:
           url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/SessionManagerBrokers/nice-dcv-session-manager-broker-2025.0.561-1.el7.noarch.rpm"
           sha256: "6a2af8f32bf1dbe674ae3873c1dcc7d1a129d020cfda41781ded2a1568b650ce"
         al2023:
-          version: "2025.0.561-1"
-          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/SessionManagerBrokers/nice-dcv-session-manager-broker-2025.0.561-1.amzn2023.noarch.rpm"
-          sha256: "6a84c08dc75188a35d44d92f5ccd865f889188498ab812124437944d1ff202a8"
+          version: "2026.0.577-1"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerBrokers/nice-dcv-session-manager-broker-2026.0.577-1.amzn2023.noarch.rpm"
+          sha256: "9cf3dc21ae4801175c7080aeeab7b5ed377a9da868eeda315309420fa20e565a"
+        amzn2027:
+          version: "2026.0.577-1"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerBrokers/nice-dcv-session-manager-broker-2026.0.577-1.amzn2027.noarch.rpm"
+          sha256: "ac94079929fea51f18fe82cbe43ee3820d23a570f29a58e9b3a1a77b09c87ffc"
         el8:
-          version: "2025.0.561-1"
-          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/SessionManagerBrokers/nice-dcv-session-manager-broker-2025.0.561-1.el8.noarch.rpm"
-          sha256: "2dbfa169d8801ff1f141f7e3fb653f7630b9fc2eeae75d918cd9d50754e94d04"
+          version: "2026.0.577-1"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerBrokers/nice-dcv-session-manager-broker-2026.0.577-1.el8.noarch.rpm"
+          sha256: "ad81b9fdac53a73de3539fe3a3ea4551725978aa09314af2b8672a9fcc0ce5b8"
         el9:
-          version: "2025.0.561-1"
-          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/SessionManagerBrokers/nice-dcv-session-manager-broker-2025.0.561-1.el9.noarch.rpm"
-          sha256: "0a9e7003c139b6ee19aa92212724064696f01ea03c9124a82ea599c22f18fc30"
+          version: "2026.0.577-1"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerBrokers/nice-dcv-session-manager-broker-2026.0.577-1.el9.noarch.rpm"
+          sha256: "894578e2846f5f446b02bb33a29518876a9f878f627faefa98d8bf3c834d8180"
         ubuntu2204:
-          version: "2025.0.561-1"
-          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/SessionManagerBrokers/nice-dcv-session-manager-broker_2025.0.561-1_all.ubuntu2204.deb"
-          sha256: "c6e312063e5a2d66d55001d9db853ff254a2efeb88ba29bef6cabfe68f5e066b"
+          version: "2026.0.577-1"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerBrokers/nice-dcv-session-manager-broker_2026.0.577-1_all.ubuntu2204.deb"
+          sha256: "937a58ff2214762824c828e464ae58915b7acaf6cc5aaa418be998d49b7f414f"
         ubuntu2404:
-          version: "2025.0.561-1"
-          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/SessionManagerBrokers/nice-dcv-session-manager-broker_2025.0.561-1_all.ubuntu2404.deb"
-          sha256: "cd22b9f0726d2fc7afe1c2bcb6c4ddef17f1146ae1008e697c4585655f6b17dc"
+          version: "2026.0.577-1"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerBrokers/nice-dcv-session-manager-broker_2026.0.577-1_all.ubuntu2404.deb"
+          sha256: "ac96f162a11df4de90243335642a28d4163f2b24a3bebe3aab2c67eb68ead759"
+        el10:
+          version: "2026.0.577-1"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerBrokers/nice-dcv-session-manager-broker-2026.0.577-1.el10.noarch.rpm"
+          sha256: "98b0d5963035bccddd1c831b464fad11cc94615678f9e33e6cfcc5a6ca01cc34"
+        ubuntu2604:
+          version: "2026.0.577-1"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerBrokers/nice-dcv-session-manager-broker_2026.0.577-1_all.ubuntu2604.deb"
+          sha256: "021c85b31a9cdb8bac65ad11c5c85824320bbd1b26d91aa762ceeabb4c8eead3"
 
       # DCV Connection Gateway (arch-specific)
       connection_gateway:
@@ -1732,49 +2303,67 @@ Parameters:
             sha256: "4126e1967325e09e0fc405aeb18f459620db9e6af9e44db8386c26c9f8c38dc5"
         al2023:
           x86_64:
-            version: "2025.0.886-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Gateway/nice-dcv-connection-gateway-2025.0.886-1.amzn2023.x86_64.rpm"
-            sha256: "ba91a79b24f7b702ee7fb80d3878e4e9e8bc64a0694cd2a4da84ff4c69317f99"
+            version: "2026.0.936-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Gateway/nice-dcv-connection-gateway-2026.0.936-1.amzn2023.x86_64.rpm"
+            sha256: "a88d7b21fd8cbb55db72950357242b08c6e937adbef7ff3db7a4d87b7344c70f"
           aarch64:
-            version: "2025.0.886-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Gateway/nice-dcv-connection-gateway-2025.0.886-1.amzn2023.aarch64.rpm"
-            sha256: "2e7c84b41fb2359e4ffb59de6b9c29fc906e972f9fccabe4d182bb43bf9c45a6"
+            version: "2026.0.936-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Gateway/nice-dcv-connection-gateway-2026.0.936-1.amzn2023.aarch64.rpm"
+            sha256: "d16fb66ca7dcf1d741f4a88220828c555a4f1f7de0e52cf1c3a311bf85d3f298"
         el8:
           x86_64:
-            version: "2025.0.886-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Gateway/nice-dcv-connection-gateway-2025.0.886-1.el8.x86_64.rpm"
-            sha256: "ac725c783de4823c7681c9296ed0e67d4caa1e5ba5956c8fd39799a089140276"
+            version: "2026.0.936-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Gateway/nice-dcv-connection-gateway-2026.0.936-1.el8.x86_64.rpm"
+            sha256: "6b4f08f2ff1b361f000cb5e8ebc0686ccf8f0bda0258fb219a4fa23cd5411173"
           aarch64:
-            version: "2025.0.886-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Gateway/nice-dcv-connection-gateway-2025.0.886-1.el8.aarch64.rpm"
-            sha256: "59efebcf2b9e3a564b61e5852480a9f8e3e87f689b623e10cda917816e88ba16"
+            version: "2026.0.936-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Gateway/nice-dcv-connection-gateway-2026.0.936-1.el8.aarch64.rpm"
+            sha256: "9f87077012c495b67c89b47031830116e565aab020bbfb17926e28e1d1765a0d"
         el9:
           x86_64:
-            version: "2025.0.886-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Gateway/nice-dcv-connection-gateway-2025.0.886-1.el9.x86_64.rpm"
-            sha256: "962a059175b2ca1290baed0bf82a42dbc78f806fb867905169023b9f2d9a55e5"
+            version: "2026.0.936-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Gateway/nice-dcv-connection-gateway-2026.0.936-1.el9.x86_64.rpm"
+            sha256: "c5e455cef7d6e2afafa6cd40c06d9c5a6a26718d949dab20948cef87e1111806"
           aarch64:
-            version: "2025.0.886-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Gateway/nice-dcv-connection-gateway-2025.0.886-1.el9.aarch64.rpm"
-            sha256: "985fcf7f9919ea2ba167647388c6d93a454de2edc4d974ac8729c609043ea410"
+            version: "2026.0.936-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Gateway/nice-dcv-connection-gateway-2026.0.936-1.el9.aarch64.rpm"
+            sha256: "bd63796520f0ecb1c44e3444e4282a8537a368c6bb9cc2eb089dbf2552604a06"
         ubuntu2204:
           x86_64:
-            version: "2025.0.886-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Gateway/nice-dcv-connection-gateway_2025.0.886-1_amd64.ubuntu2204.deb"
-            sha256: "2fef89633c8b7262086030cb79250289c957182b00117854e9ea77bed42f6c40"
+            version: "2026.0.936-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Gateway/nice-dcv-connection-gateway_2026.0.936-1_amd64.ubuntu2204.deb"
+            sha256: "e14fdc3a0cb1a7540cee8370e105e1ba60909cf70f7387471fc16d27ebdd5eff"
           aarch64:
-            version: "2025.0.886-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Gateway/nice-dcv-connection-gateway_2025.0.886-1_arm64.ubuntu2204.deb"
-            sha256: "40f44e25863a3e5ca0a341491b03b83b2b7cb6c05102df731be846d3aaaafb56"
+            version: "2026.0.936-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Gateway/nice-dcv-connection-gateway_2026.0.936-1_arm64.ubuntu2204.deb"
+            sha256: "04e242d814bf9f5e9912af65c6185aa7e71c88b8f614a75f408790582f0b640c"
         ubuntu2404:
           x86_64:
-            version: "2025.0.886-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Gateway/nice-dcv-connection-gateway_2025.0.886-1_amd64.ubuntu2404.deb"
-            sha256: "d660557b4d4ed52aa24e95a1be4531ff9dcd3e71e5d787af2425fba3a3de704a"
+            version: "2026.0.936-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Gateway/nice-dcv-connection-gateway_2026.0.936-1_amd64.ubuntu2404.deb"
+            sha256: "6bf0c3061e27056743f4509823aaeb813f5d70026b697ae0a7bbcdb39b5aca30"
           aarch64:
-            version: "2025.0.886-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/Gateway/nice-dcv-connection-gateway_2025.0.886-1_arm64.ubuntu2404.deb"
-            sha256: "363f85dba4a06b66b6682547adc971b0cf7037022c715162a2e2d0b52a26779d"
+            version: "2026.0.936-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Gateway/nice-dcv-connection-gateway_2026.0.936-1_arm64.ubuntu2404.deb"
+            sha256: "941bfa88311e782609fb4734f387de7fbe3f770c1a3a17978ac4aaff4b3cb8a1"
+        el10:
+          x86_64:
+            version: "2026.0.936-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Gateway/nice-dcv-connection-gateway-2026.0.936-1.el10.x86_64.rpm"
+            sha256: "aac7f907c964a0ebfbdd6062139bf9cd42879b70e8c2b55469a2d75df9cca115"
+          aarch64:
+            version: "2026.0.936-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Gateway/nice-dcv-connection-gateway-2026.0.936-1.el10.aarch64.rpm"
+            sha256: "ee08ecc325987d977b68e7779606b2c6838f852e2babb33d1fae1fabe7878882"
+        ubuntu2604:
+          x86_64:
+            version: "2026.0.936-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Gateway/nice-dcv-connection-gateway_2026.0.936-1_amd64.ubuntu2604.deb"
+            sha256: "b716b2395d724c52abb5217195e455231154d4c0c732b6837e85b20f886fed9a"
+          aarch64:
+            version: "2026.0.936-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/Gateway/nice-dcv-connection-gateway_2026.0.936-1_arm64.ubuntu2604.deb"
+            sha256: "1df41a69421142fc17ccc47de1549f1d46a8b1969dd14b4c8003a50438f3f757"
 
       # DCV Session Manager Agent (arch-specific, installed on VDI hosts)
       session_manager_agent:
@@ -1789,53 +2378,85 @@ Parameters:
             sha256: "d9ac28902d14b2e1a3535528fc98cc7605b4858fa4ddb8e7e2c33bd7b68ae8e3"
         al2023:
           x86_64:
-            version: "2025.0.902-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/SessionManagerAgents/nice-dcv-session-manager-agent-2025.0.902-1.amzn2023.x86_64.rpm"
-            sha256: "80f10179652ff239aa170e8862ee286cf41c3546015e1f120488663b7bd30984"
+            version: "2026.0.920-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerAgents/nice-dcv-session-manager-agent-2026.0.920-1.amzn2023.x86_64.rpm"
+            sha256: "c1a8ca97b16d1268c86778ac518016fc020459d76921964b3fca0bbf48177c3e"
           aarch64:
-            version: "2025.0.902-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/SessionManagerAgents/nice-dcv-session-manager-agent-2025.0.902-1.amzn2023.aarch64.rpm"
-            sha256: "0b4417f35826ec7bd85a3fa0d63c32183998f04fd7e29f1f2d39cc02c486c679"
+            version: "2026.0.920-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerAgents/nice-dcv-session-manager-agent-2026.0.920-1.amzn2023.aarch64.rpm"
+            sha256: "eb3c0f2111c6645af7288eef21dfd5fc538d4a8d2f7f08bf46f2c74d3d61bf4c"
+        amzn2027:
+          x86_64:
+            version: "2026.0.920-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerAgents/nice-dcv-session-manager-agent-2026.0.920-1.amzn2027.x86_64.rpm"
+            sha256: "0ae0495989b6ffbef449e3b1b7c8c45604fc95f545c71c1f7627f8b74a4a8072"
+          aarch64:
+            version: "2026.0.920-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerAgents/nice-dcv-session-manager-agent-2026.0.920-1.amzn2027.aarch64.rpm"
+            sha256: "124b4da288d1286ec4e3c8783ec6a0b96209c7ddb143a071f2f41c38a39bfc7c"
         el8:
           x86_64:
-            version: "2025.0.902-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/SessionManagerAgents/nice-dcv-session-manager-agent-2025.0.902-1.el8.x86_64.rpm"
-            sha256: "707a7476d68b4c06a939dcb19c74992439503ac63c8e3b5e91171dcecfa1ad61"
+            version: "2026.0.920-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerAgents/nice-dcv-session-manager-agent-2026.0.920-1.el8.x86_64.rpm"
+            sha256: "14fecb095a0b62a42697facc84d2f9802736923838de85ce226b807abbca260a"
           aarch64:
-            version: "2025.0.902-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/SessionManagerAgents/nice-dcv-session-manager-agent-2025.0.902-1.el8.aarch64.rpm"
-            sha256: "51da291c91deb11fa6b6212017c5c01db4f51fdf58e49e9a12d867ba9a0ec51d"
+            version: "2026.0.920-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerAgents/nice-dcv-session-manager-agent-2026.0.920-1.el8.aarch64.rpm"
+            sha256: "eccf51c9f33806acbf44d6aaa9d5baa476a761c80165697a904c494d1439968a"
         el9:
           x86_64:
-            version: "2025.0.902-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/SessionManagerAgents/nice-dcv-session-manager-agent-2025.0.902-1.el9.x86_64.rpm"
-            sha256: "4594cda647381f921ec3b84c56eecc10f51588da912ab9aa50cad69835d18a5e"
+            version: "2026.0.920-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerAgents/nice-dcv-session-manager-agent-2026.0.920-1.el9.x86_64.rpm"
+            sha256: "9f4ca009e07b364df1df00bd480808f79cf34dad4096456cba5089128070299b"
           aarch64:
-            version: "2025.0.902-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/SessionManagerAgents/nice-dcv-session-manager-agent-2025.0.902-1.el9.aarch64.rpm"
-            sha256: "a4e7e93c30ff330d6663fe594698b999e231f57c81d6d8de34eedfeeccc4a7bd"
+            version: "2026.0.920-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerAgents/nice-dcv-session-manager-agent-2026.0.920-1.el9.aarch64.rpm"
+            sha256: "2a8bf72b508d6717a7eca59022e9ce42029c876bc39c12d140e830688bbc2633"
+        sles15: # x86_64 only
+          x86_64:
+            version: "2026.0.920-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerAgents/nice-dcv-session-manager-agent-2026.0.920-1.sles15.x86_64.rpm"
+            sha256: "8ff8c490f80f498e3d7590a97509b3954d2a9975db7b99c13a9c5de827d5b471"
         ubuntu2204:
           x86_64:
-            version: "2025.0.902-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/SessionManagerAgents/nice-dcv-session-manager-agent_2025.0.902-1_amd64.ubuntu2204.deb"
-            sha256: "e8da98843fe50435a398de5885654c935daa22bb99bf4bcb2fdc94ce089cf618"
+            version: "2026.0.920-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerAgents/nice-dcv-session-manager-agent_2026.0.920-1_amd64.ubuntu2204.deb"
+            sha256: "985f0ad595dff73d048db11ce9fe53e7a683075312542a3dec4fd44865aeb89b"
           aarch64:
-            version: "2025.0.902-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/SessionManagerAgents/nice-dcv-session-manager-agent_2025.0.902-1_arm64.ubuntu2204.deb"
-            sha256: "ec44943ac0ce23c8aa609e05e1ad1856e98c846e002b786439e53841dccefdec"
+            version: "2026.0.920-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerAgents/nice-dcv-session-manager-agent_2026.0.920-1_arm64.ubuntu2204.deb"
+            sha256: "7c68070c82e5ebbfbde40c1b62f38ac16a36a8880a3b1a44570dfe8b235f104d"
         ubuntu2404:
           x86_64:
-            version: "2025.0.902-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/SessionManagerAgents/nice-dcv-session-manager-agent_2025.0.902-1_amd64.ubuntu2404.deb"
-            sha256: "4dffa1ffd87f79f20023109a4baf749f2b22676a3ed63814cf62bec8b2de1830"
+            version: "2026.0.920-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerAgents/nice-dcv-session-manager-agent_2026.0.920-1_amd64.ubuntu2404.deb"
+            sha256: "f9aa283bb06c8712ea24ce51a4629f9091e97052e2e1cda83e7451595dafb8b5"
           aarch64:
-            version: "2025.0.902-1"
-            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/SessionManagerAgents/nice-dcv-session-manager-agent_2025.0.902-1_arm64.ubuntu2404.deb"
-            sha256: "a70b1d7835aefee5371faa8f986bf963a832b2cda29db7a9ef2906b2574d7560"
+            version: "2026.0.920-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerAgents/nice-dcv-session-manager-agent_2026.0.920-1_arm64.ubuntu2404.deb"
+            sha256: "67367504faca6bf133d3fcada7aa1ecdc245eb5db80bd86477b92fd2ffb064ec"
+        el10:
+          x86_64:
+            version: "2026.0.920-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerAgents/nice-dcv-session-manager-agent-2026.0.920-1.el10.x86_64.rpm"
+            sha256: "73d44eb77b418b6ce44c807210e04d70faacbf41d5d7f8b2e51f5bb632ce1b0f"
+          aarch64:
+            version: "2026.0.920-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerAgents/nice-dcv-session-manager-agent-2026.0.920-1.el10.aarch64.rpm"
+            sha256: "14bf5f8521b2003dc156ea5da5d93582f777a26db7c8c23668c2d76162a1c0cb"
+        ubuntu2604:
+          x86_64:
+            version: "2026.0.920-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerAgents/nice-dcv-session-manager-agent_2026.0.920-1_amd64.ubuntu2604.deb"
+            sha256: "fb1349024ed196bbfe296f6197322afe2f9d9de9ac989790dee2afa0c4061f96"
+          aarch64:
+            version: "2026.0.920-1"
+            url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerAgents/nice-dcv-session-manager-agent_2026.0.920-1_arm64.ubuntu2604.deb"
+            sha256: "9eaa17391f29b8bced8c18b02e9581a3f2a9a570b03e6ac772a98f1c4a612965"
         windows:
-          version: "2025.0-902"
-          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/SessionManagerAgents/nice-dcv-session-manager-agent-x64-Release-2025.0-902.msi"
-          sha256: "b518a5039388c1dabc3bdd359743ce99b0a6e2a2fa3fb70a513813e0b5aa3b09"
+          version: "2026.0-920"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerAgents/nice-dcv-session-manager-agent-x64-Release-2026.0-920.msi"
+          sha256: "876b289c895983b54959257bac3313d0b177e44c8102f8ce610b1bddc888b2a4"
 
       # DCV Session Manager CLI (noarch -- Python 3 zip, runs anywhere)
       # Operator/admin tool for the broker. Installed on the broker host so
@@ -1843,6 +2464,6 @@ Parameters:
       # bouncing off the broker REST endpoint.
       session_manager_cli:
         noarch:
-          version: "2025.0.0-159"
-          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2025.0/SessionManagerCLI/nice-dcv-session-manager-cli-2025.0.0-159.zip"
-          sha256: "c09f24fc7c9f91fab87bbd874e4c2678b3bdf564ecea1afbe58e67ae10cc9641"
+          version: "2026.0.0-160"
+          url: "https://d1uj6qtbmh3dt5.cloudfront.net/2026.0/SessionManagerCLI/nice-dcv-session-manager-cli-2026.0.0-160.zip"
+          sha256: "b1a12abc4980131f966ea838903aa94e58ac89f842e65eea282157466f68041f"

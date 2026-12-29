@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ast
+import json
 import re
 from utils.response import SocaResponse
 from utils.error import SocaError
@@ -34,9 +35,12 @@ class SocaConfigKeyVerifier:
     # RDN values may contain escaped special chars (e.g. CN=Doe\, John)
     _GROUP_DN_PATTERN = r"^(?i:cn)\s*=\s*(?:[^,+=<>#;\\]|\\.)+(?:\s*,\s*[a-zA-Z]+\s*=\s*(?:[^,+=<>#;\\]|\\.)+)+$"
 
+    _AMI_OWNER_PATTERN = r"^(\d{12}|self|amazon|aws-marketplace)$"
+
     _SPECIAL_VALIDATION_TESTS = [
         "list_of_strings",
         "list_of_group_dns",
+        "list_of_ami_owners",
         "list_of_int",
         "valid_iam_role",
         "valid_s3_bucket",
@@ -48,6 +52,7 @@ class SocaConfigKeyVerifier:
         "validate_schedulers",
         "validate_hooks",
         "validate_containers_apptainer",
+        "validate_api_token_policy",
     ]
 
     _KEY_CONFIG_FILE = f"/opt/edh/{os.environ.get('EDH_CLUSTER_ID')}/cluster_manager/utils/settings/socaconfig_key_validator.yml"
@@ -152,6 +157,12 @@ class SocaConfigKeyVerifier:
                         list_item_type="str",
                         item_pattern=SocaConfigKeyVerifier._GROUP_DN_PATTERN,
                     )
+                elif _validation_test == "list_of_ami_owners":
+                    _result = self.verify_list_of_type(
+                        value=value,
+                        list_item_type="str",
+                        item_pattern=SocaConfigKeyVerifier._AMI_OWNER_PATTERN,
+                    )
                 elif _validation_test == "list_of_int":
                     _result = self.verify_list_of_type(
                         value=value, list_item_type="int"
@@ -183,6 +194,9 @@ class SocaConfigKeyVerifier:
                 elif _validation_test == "validate_containers_apptainer":
                     _result = self.validate_containers_apptainer(flag_value=value)
 
+                elif _validation_test == "validate_api_token_policy":
+                    _result = self.validate_api_token_policy(flag_value=value)
+
                 elif _validation_test == "list_of_ec2_subnet_ids":
                     _list_of_subnets = ast.literal_eval(value)
                     if not isinstance(_list_of_subnets, list):
@@ -198,6 +212,32 @@ class SocaConfigKeyVerifier:
                 return SocaResponse(success=True, message="")
             else:
                 return SocaResponse(success=False, message=_result)
+
+    @staticmethod
+    def validate_api_token_policy(flag_value: str):
+        # Field-level limits are enforced by PUT /api/admin/tokens/policy; this guards the
+        # stored shape (also for edits made through the config editor).
+        _known_keys = {
+            "max_tokens_per_user",
+            "max_lifetime_hours",
+            "default_lifetime_hours",
+            "max_renewals",
+            "renewal_allowed",
+            "require_expiration",
+            "global_deny",
+        }
+        try:
+            _policy = json.loads(flag_value)
+        except (TypeError, ValueError):
+            return f"{flag_value} is not valid JSON"
+        if not isinstance(_policy, dict):
+            return "api_token_policy must be a JSON object"
+        _unknown = sorted(set(_policy) - _known_keys)
+        if _unknown:
+            return f"api_token_policy has unknown key(s): {', '.join(_unknown)}"
+        if "global_deny" in _policy and not isinstance(_policy["global_deny"], dict):
+            return "api_token_policy.global_deny must be a JSON object"
+        return True
 
     @staticmethod
     def validate_hooks(flag_value: str):

@@ -16,10 +16,44 @@ from utils.config import SocaConfig
 from utils.response import SocaResponse
 from utils.ai_assistant.token_usage import SocaAiAssistantTokenUsage
 from utils.ai_assistant.agents import SocaAiAssistantAgents
+from utils.cast import SocaCastEngine
 from utils.validators import Validators
 import utils.aws.boto3_wrapper as utils_boto3
 
 logger = logging.getLogger("soca_logger")
+
+KB_DEFAULT_NUMBER_OF_RESULTS = 5
+KB_MAX_NUMBER_OF_RESULTS = 25
+KB_MAX_OUTPUT_TOKENS = 8192
+KB_TOKENS_PER_RETRIEVED_CHUNK = 500
+CHARS_PER_TOKEN = 4
+MAX_OUTPUT_TOKENS = 8192
+MAX_CONVERSATION_MESSAGES = 50
+MAX_CONVERSATION_CHARS = 200000
+MAX_REQUEST_BODY_BYTES = 1048576
+MAX_TOOL_RESULT_CHARS = 32768
+
+
+def _estimated_tokens(text: str) -> int:
+    """Token estimate for a whole string, rounded up so short text is not free."""
+    _chars = len(text or "")
+    return -(-_chars // CHARS_PER_TOKEN)
+
+
+def _agent_step_usage(event: dict) -> dict:
+    """The usage block an agent step reports, in either shape AgentCore emits."""
+    _usage = (event or {}).get("usage")
+    if not _usage:
+        _usage = ((event or {}).get("metadata") or {}).get("usage")
+    return _usage or {}
+
+
+def _charge_up_to(token_usage, charged: int, total: int) -> int:
+    """Raise the charge to `total`. Never refunds: a lower total is ignored."""
+    if total <= charged:
+        return charged
+    token_usage.increment(tokens_used=total - charged)
+    return total
 
 
 def _aws_partition(region: str) -> str:
@@ -106,12 +140,12 @@ class SocaAiAssistant:
             "It serves Computer Aided Engineering (CAE) workloads including Finite Element Analysis (FEA), "
             "Computational Fluid Dynamics (CFD), and RF/antenna simulation.\n\n"
             "## Capabilities\n"
-            "- **HPC Schedulers**: OpenPBS (default and recommended), LSF, Slurm, AWS Batch, AWS Parallel Compute Service, Amazon Elastic Kubernete Services, AWS Batch — https://awslabs.github.io/engineering-development-hub-documentation/documentation/High-Performance-Computing/\n"
+            "- **HPC Schedulers**: OpenPBS (default and recommended), LSF, Slurm, AWS Batch, AWS Parallel Compute Service, Amazon Elastic Kubernete Services, AWS Batch - https://awslabs.github.io/engineering-development-hub-documentation/documentation/High-Performance-Computing/\n"
             "- **Job Parameters** (instance type, EBS scratch, EFA): https://awslabs.github.io/engineering-development-hub-documentation/documentation/High-Performance-Computing/integration-ec2-job-parameters/\n"
-            "- **Virtual Desktops**: Amazon DCV only — https://awslabs.github.io/engineering-development-hub-documentation/documentation/virtual-desktops/\n"
+            "- **Virtual Desktops**: Amazon DCV only - https://awslabs.github.io/engineering-development-hub-documentation/documentation/virtual-desktops/\n"
             "- **Storage** (FSx Lustre, FSx ONTAP, EFS, S3, NFS, EBS, NVMe): https://awslabs.github.io/engineering-development-hub-documentation/documentation/storage/\n"
             "- **Security** (KMS CMK, SSO, Active Directory, custom domain/SSL): https://awslabs.github.io/engineering-development-hub-documentation/documentation/security/\n"
-            "- **CLI**: edhctl for configuration management — https://awslabs.github.io/engineering-development-hub-documentation/documentation/architecture/edhctl/\n"
+            "- **CLI**: edhctl for configuration management - https://awslabs.github.io/engineering-development-hub-documentation/documentation/architecture/edhctl/\n"
             "- **API**: OpenAPI 3.1 spec at https://github.com/awslabs/engineering-development-hub/blob/main/source/soca/cluster_manager/web_interface/api/v1/api.json\n"
             "- **Supported Operating Systems**: https://awslabs.github.io/engineering-development-hub-documentation/#multi-operating-systems-support\n"
             "- **Backup**: Automatic native backups via AWS Backups: https://awslabs.github.io/engineering-development-hub-documentation/documentation/security/backup-restore-your-cluster/\n"
@@ -124,7 +158,7 @@ class SocaAiAssistant:
             "- Fallback if /apps logs are missing: /root/edh_bootstrap_<instance_id> on the node itself\n\n"
             "## Rules\n"
             "- Always consult EDH documentation before answering.\n"
-            "- Validate all links/references exist before sharing — never point to a 404.\n"
+            "- Validate all links/references exist before sharing - never point to a 404.\n"
             "- SOCA (Scale out Computing on AWS) is the previous name of EDH (from 2019 to April 2026). Refer the user to EDH when SOCA is mentioned."
         )
 
@@ -190,7 +224,7 @@ class SocaAiAssistant:
         _allowed_models = _allowed_resp.get("message")
         if not _allowed_models:
             return SocaError.GENERIC_ERROR(helper="No allowed models configured")
-        logger.debug(f"Allowed Bedrock models: {_allowed_models}")
+        logger.debug("Allowed Bedrock models: %s", _allowed_models)
 
         if self._model_id:
             _resolved_model_id = self._model_id
@@ -270,7 +304,18 @@ class SocaAiAssistant:
                 number_of_results=number_of_results,
             )
 
-        _max_tokens = max_tokens or self._max_tokens
+        _conversation_check = self._verify_conversation_within_limits(
+            prompt=prompt, messages=messages, system_prompt=system_prompt
+        )
+        if _conversation_check.get("success") is False:
+            return SocaError.GENERIC_ERROR(helper=_conversation_check.get("message"))
+
+        _max_tokens = self._bounded_int(
+            value=max_tokens if max_tokens else self._max_tokens,
+            default=MAX_OUTPUT_TOKENS,
+            minimum=1,
+            maximum=MAX_OUTPUT_TOKENS,
+        )
         _temperature = temperature if temperature is not None else self._temperature
         _top_p = top_p if top_p is not None else self._top_p
         _model = self._model_inference_arn
@@ -310,16 +355,29 @@ class SocaAiAssistant:
         else:
             _bedrock_client = _client_response.get("message")
 
-        logger.debug(f"Bedrock converse kwargs: {kwargs}")
+        _reservation = self._reserve_tokens(
+            estimate=self._estimated_input_tokens(
+                prompt=prompt, messages=messages, system_prompt=system_prompt
+            )
+            + _max_tokens
+        )
+        if _reservation.get("success") is False:
+            return SocaError.GENERIC_ERROR(helper=_reservation.get("message"))
+        _reserved = _reservation.get("message")
+
+        logger.debug("Bedrock converse kwargs: %s", kwargs)
+        _accepted = False
         try:
             response = _bedrock_client.converse(**kwargs)
+            _accepted = True
             self._last_usage = response.get("usage")
             if self._last_usage:
                 total = self._last_usage.get("totalTokens") or (
                     self._last_usage.get("inputTokens", 0)
                     + self._last_usage.get("outputTokens", 0)
                 )
-                self._token_usage.increment(total)
+                if total != _reserved:
+                    self._token_usage.increment(tokens_used=total - _reserved)
             return SocaResponse(
                 success=True,
                 message=response["output"]["message"]["content"][0]["text"],
@@ -327,6 +385,10 @@ class SocaAiAssistant:
         except Exception as e:
             logger.error(f"Bedrock converse failed: {e}")
             return SocaError.GENERIC_ERROR(helper=f"Bedrock converse failed: {e}")
+        finally:
+            # Nothing was billed if Bedrock never took the request.
+            if not _accepted:
+                self._token_usage.increment(tokens_used=-_reserved)
 
     def converse_stream(
         self,
@@ -374,6 +436,12 @@ class SocaAiAssistant:
                 number_of_results=number_of_results,
             )
 
+        _conversation_check = self._verify_conversation_within_limits(
+            prompt=prompt, messages=messages, system_prompt=system_prompt
+        )
+        if _conversation_check.get("success") is False:
+            return SocaError.GENERIC_ERROR(helper=_conversation_check.get("message"))
+
         tools_mgr = None
         tool_config = None
         if mcp_server_names:
@@ -393,7 +461,12 @@ class SocaAiAssistant:
         else:
             max_tool_rounds = 1
 
-        _max_tokens = max_tokens or self._max_tokens
+        _max_tokens = self._bounded_int(
+            value=max_tokens if max_tokens else self._max_tokens,
+            default=MAX_OUTPUT_TOKENS,
+            minimum=1,
+            maximum=MAX_OUTPUT_TOKENS,
+        )
         _temperature = temperature if temperature is not None else self._temperature
         _top_p = top_p if top_p is not None else self._top_p
 
@@ -434,22 +507,29 @@ class SocaAiAssistant:
 
         _bedrock_client = _client_response.message
 
-        if messages:
-            _estimated_input = sum(len(m["content"]) for m in messages) // 4
-        else:
-            _estimated_input = len(prompt) // 4
-        _pre_charged = _estimated_input + _max_tokens
+        _estimated_input = self._estimated_input_tokens(
+            prompt=prompt, messages=messages, system_prompt=system_prompt
+        )
+        _reservation = self._reserve_tokens(estimate=_estimated_input + _max_tokens)
+        if _reservation.get("success") is False:
+            if tools_mgr:
+                tools_mgr.cleanup()
+            return SocaError.GENERIC_ERROR(helper=_reservation.get("message"))
+        _reserved = _reservation.get("message")
 
         def _stream():
+            _charged = _reserved
+            _actual_total = 0
             try:
                 for _round in range(max_tool_rounds):
-                    response = _bedrock_client.converse_stream(**kwargs)
-                    # Only charge once Bedrock accepted the request. The first round is
-                    # pre-charged with an estimate, then corrected with the actual usage.
-                    _charged = 0
-                    if _round == 0:
-                        self._token_usage.increment(_pre_charged)
-                        _charged = _pre_charged
+                    try:
+                        response = _bedrock_client.converse_stream(**kwargs)
+                    except Exception:
+                        # Nothing was billed if Bedrock never took the request.
+                        if _actual_total == 0:
+                            self._token_usage.increment(tokens_used=-_charged)
+                            _charged = 0
+                        raise
 
                     _assistant_content = []
                     _tool_use_block = None
@@ -497,13 +577,16 @@ class SocaAiAssistant:
                         elif "metadata" in event:
                             self._last_usage = event["metadata"].get("usage")
                             if self._last_usage:
-                                actual_total = self._last_usage.get("totalTokens") or (
+                                # Each round is its own billed call, so rounds accumulate.
+                                _actual_total += self._last_usage.get("totalTokens") or (
                                     self._last_usage.get("inputTokens", 0)
                                     + self._last_usage.get("outputTokens", 0)
                                 )
-                                correction = actual_total - _charged
-                                if correction != 0:
-                                    self._token_usage.increment(correction)
+                                _charged = _charge_up_to(
+                                    token_usage=self._token_usage,
+                                    charged=_charged,
+                                    total=_actual_total,
+                                )
 
                     if tools_mgr is None or _stop_reason != "tool_use":
                         break
@@ -520,7 +603,12 @@ class SocaAiAssistant:
                             tool_use_id = block["toolUse"]["toolUseId"]
 
                             yield f"__TOOL_EXECUTING__: {tool_name}\n"
-                            result_text = tools_mgr.execute_tool(tool_name, tool_input)
+                            result_text = str(
+                                tools_mgr.execute_tool(
+                                    tool_name=tool_name, tool_input=tool_input
+                                )
+                                or ""
+                            )[:MAX_TOOL_RESULT_CHARS]
                             yield f"__TOOL_RESULT__: {tool_name}\n"
 
                             tool_results.append(
@@ -534,16 +622,176 @@ class SocaAiAssistant:
 
                     _bedrock_messages.append({"role": "user", "content": tool_results})
 
-                    _token_check = self._token_usage.verify_quota_available()
-                    if _token_check.get("success") is False:
-                        yield f"\n\n[Token quota exceeded, stopping tool loop]\n"
-                        break
+                    _serialized = SocaCastEngine(
+                        data=_bedrock_messages
+                    ).serialize_json()
+                    if _serialized.get("success") is False:
+                        _serialized = SocaCastEngine(
+                            data=_bedrock_messages
+                        ).cast_as(expected_type=str)
+                    _next_round = (
+                        _estimated_tokens(text=_serialized.get("message") or "")
+                        + _max_tokens
+                    )
+                    _hold = _actual_total + _next_round - _charged
+                    if _hold > 0:
+                        _round_reservation = self._reserve_tokens(estimate=_hold)
+                        if _round_reservation.get("success") is False:
+                            yield f"\n\n[Token quota exceeded, stopping tool loop]\n"
+                            break
+                        _charged += _round_reservation.get("message")
 
             finally:
+                # An aborted stream never reaches the correction above.
+                _charged = _charge_up_to(
+                    token_usage=self._token_usage,
+                    charged=_charged,
+                    total=_actual_total,
+                )
+                _floor = max(_actual_total, _reserved)
+                if _actual_total and _charged > _floor:
+                    self._token_usage.increment(tokens_used=_floor - _charged)
                 if tools_mgr:
                     tools_mgr.cleanup()
 
         return _stream()
+
+    @staticmethod
+    def _verify_conversation_within_limits(
+        prompt: Optional[str],
+        messages: Optional[list],
+        system_prompt: Optional[str] = None,
+    ) -> SocaResponse:
+        """Bound the caller-supplied input tokens of a non-KB Bedrock call."""
+        if messages and Validators.is_list_length_greater_than(
+            value=messages, number=MAX_CONVERSATION_MESSAGES
+        ):
+            return SocaResponse(
+                success=False,
+                message=f"Conversation history is limited to {MAX_CONVERSATION_MESSAGES} messages",
+            )
+
+        _chars = len(prompt or "") + len(system_prompt or "")
+        for _message in messages or []:
+            _chars += len(str(_message.get("content") or ""))
+
+        if _chars > MAX_CONVERSATION_CHARS:
+            return SocaResponse(
+                success=False,
+                message=f"Conversation input is limited to {MAX_CONVERSATION_CHARS} characters",
+            )
+
+        return SocaResponse(success=True, message=True)
+
+    @staticmethod
+    def _estimated_input_tokens(
+        prompt: Optional[str],
+        messages: Optional[list],
+        system_prompt: Optional[str] = None,
+    ) -> int:
+        """Input-token estimate for a non-KB call, the generated system prompt included."""
+        _tokens = _estimated_tokens(text=system_prompt)
+        if messages:
+            for _message in messages:
+                _tokens += _estimated_tokens(text=str(_message.get("content") or ""))
+        else:
+            _tokens += _estimated_tokens(text=prompt)
+        return _tokens
+
+    @staticmethod
+    def verify_request_body_size() -> SocaResponse:
+        """Bound an AI assistant request body: no global MAX_CONTENT_LENGTH is set."""
+        _length = request.content_length
+        if _length and Validators.is_int_greater_than(
+            value=_length, other=MAX_REQUEST_BODY_BYTES
+        ):
+            return SocaResponse(
+                success=False,
+                message=f"Request body is limited to {MAX_REQUEST_BODY_BYTES} bytes",
+            )
+        # A chunked body declares no length, so the check above passes it and
+        # the parse below buffers all of it. Cap the read itself.
+        try:
+            request.max_content_length = MAX_REQUEST_BODY_BYTES
+        except AttributeError:
+            if not _length:
+                return SocaResponse(
+                    success=False,
+                    message=f"Request body is limited to {MAX_REQUEST_BODY_BYTES} bytes and must declare its length",
+                )
+        return SocaResponse(success=True, message=True)
+
+    def _reserve_tokens(self, estimate: int) -> SocaResponse:
+        """Hold `estimate` tokens against the daily quota before the model is called.
+
+        The counter is the serialization point: the add is atomic and an add that lands
+        over the limit is rolled back, so parallel requests cannot each pass a read-only
+        check and then spend past the limit. The caller corrects it with the real usage.
+        """
+        _limit = self._token_usage.limit
+        if _limit.get("success") is False:
+            return SocaError.GENERIC_ERROR(helper=_limit.get("message"))
+
+        _reserved = max(estimate, 0)
+        _added = self._token_usage.increment(tokens_used=_reserved)
+        if _added.get("success") is False:
+            return SocaError.GENERIC_ERROR(helper=_added.get("message"))
+
+        if Validators.is_int_greater_than(
+            value=_added.get("message"), other=_limit.get("message")
+        ):
+            self._token_usage.increment(tokens_used=-_reserved)
+            return SocaError.GENERIC_ERROR(
+                helper=f"Daily AI token limit exceeded ({_limit.get('message'):,} tokens). Please try again tomorrow."
+            )
+        return SocaResponse(success=True, message=_reserved)
+
+    @staticmethod
+    def _bounded_int(value, default: int, minimum: int, maximum: int) -> int:
+        """Clamp a caller-supplied numeric field into [minimum, maximum]."""
+        _cast = SocaCastEngine(data=value).cast_as(expected_type=int)
+        if _cast.get("success") is False:
+            return default
+        return min(max(_cast.get("message"), minimum), maximum)
+
+    @staticmethod
+    def _kb_estimated_tokens(kwargs: dict, prompt: str, output_text: str) -> int:
+        """Estimate tokens billed by a retrieve_and_generate call from its request and output."""
+        _vector_config = (
+            kwargs.get("retrieveAndGenerateConfiguration", {})
+            .get("knowledgeBaseConfiguration", {})
+            .get("retrievalConfiguration", {})
+            .get("vectorSearchConfiguration", {})
+        )
+        _number_of_results = _vector_config.get(
+            "numberOfResults", KB_DEFAULT_NUMBER_OF_RESULTS
+        )
+        _prompt_template = (
+            kwargs.get("retrieveAndGenerateConfiguration", {})
+            .get("knowledgeBaseConfiguration", {})
+            .get("generationConfiguration", {})
+            .get("promptTemplate", {})
+            .get("textPromptTemplate", "")
+        )
+        _chars = len(prompt or "") + len(_prompt_template) + len(output_text or "")
+        return (_chars // CHARS_PER_TOKEN) + (
+            _number_of_results * KB_TOKENS_PER_RETRIEVED_CHUNK
+        )
+
+    def _reserve_kb_tokens(self, kwargs: dict, prompt: str) -> SocaResponse:
+        """Reserve the KB request's input estimate plus its full output allowance."""
+        _max_output = (
+            kwargs.get("retrieveAndGenerateConfiguration", {})
+            .get("knowledgeBaseConfiguration", {})
+            .get("generationConfiguration", {})
+            .get("inferenceConfig", {})
+            .get("textInferenceConfig", {})
+            .get("maxTokens", KB_MAX_OUTPUT_TOKENS)
+        )
+        return self._reserve_tokens(
+            estimate=self._kb_estimated_tokens(kwargs=kwargs, prompt=prompt, output_text="")
+            + _max_output
+        )
 
     def _build_kb_request(
         self,
@@ -555,7 +803,18 @@ class SocaAiAssistant:
         number_of_results: int = 5,
     ) -> dict:
         """Build the kwargs shared by retrieve_and_generate and retrieve_and_generate_stream."""
-        _max_tokens = max_tokens or self._max_tokens
+        _max_tokens = self._bounded_int(
+            value=max_tokens if max_tokens else self._max_tokens,
+            default=KB_MAX_OUTPUT_TOKENS,
+            minimum=1,
+            maximum=KB_MAX_OUTPUT_TOKENS,
+        )
+        _number_of_results = self._bounded_int(
+            value=number_of_results,
+            default=KB_DEFAULT_NUMBER_OF_RESULTS,
+            minimum=1,
+            maximum=KB_MAX_NUMBER_OF_RESULTS,
+        )
         _temperature = temperature if temperature is not None else self._temperature
 
         _text_inference_config = {"maxTokens": _max_tokens}
@@ -600,7 +859,7 @@ class SocaAiAssistant:
                     "modelArn": self._model_inference_arn,
                     "retrievalConfiguration": {
                         "vectorSearchConfiguration": {
-                            "numberOfResults": number_of_results,
+                            "numberOfResults": _number_of_results,
                         }
                     },
                     "generationConfiguration": _generation_config,
@@ -646,13 +905,31 @@ class SocaAiAssistant:
             number_of_results=number_of_results,
         )
 
+        _reservation = self._reserve_kb_tokens(kwargs=kwargs, prompt=prompt)
+        if _reservation.get("success") is False:
+            return SocaError.GENERIC_ERROR(helper=_reservation.get("message"))
+        _reserved = _reservation.get("message")
+
+        _accepted = False
         try:
             logger.debug("Calling Bedrock retrieve_and_generate with kwargs: %s", kwargs)
             response = _bedrock_client.retrieve_and_generate(**kwargs)
+            _accepted = True
             logger.debug("Bedrock response: %s", response)
+            _output_text = response.get("output", {}).get("text", "")
+            _charged = self._kb_estimated_tokens(
+                kwargs=kwargs, prompt=prompt, output_text=_output_text
+            )
+            self._last_usage = {
+                "inputTokens": 0,
+                "outputTokens": 0,
+                "totalTokens": _charged,
+            }
+            if _charged != _reserved:
+                self._token_usage.increment(tokens_used=_charged - _reserved)
             return SocaResponse(
                 success=True,
-                message=response.get("output", {}).get("text", ""),
+                message=_output_text,
                 trace=response.get("citations", []),
             )
         except Exception as e:
@@ -660,6 +937,9 @@ class SocaAiAssistant:
             return SocaError.GENERIC_ERROR(
                 helper=f"Bedrock Knowledge Base query failed: {e}"
             )
+        finally:
+            if not _accepted:
+                self._token_usage.increment(tokens_used=-_reserved)
 
     def converse_with_kb_stream(
         self,
@@ -696,23 +976,43 @@ class SocaAiAssistant:
             number_of_results=number_of_results,
         )
 
+        _reservation = self._reserve_kb_tokens(kwargs=kwargs, prompt=prompt)
+        if _reservation.get("success") is False:
+            return SocaError.GENERIC_ERROR(helper=_reservation.get("message"))
+        _reserved = _reservation.get("message")
+
         try:
             logger.debug(
                 "Calling Bedrock retrieve_and_generate_stream with kwargs: %s", kwargs
             )
             response = _bedrock_client.retrieve_and_generate_stream(**kwargs)
         except Exception as e:
+            self._token_usage.increment(tokens_used=-_reserved)
             logger.error(f"Bedrock Knowledge Base stream query failed: {e}")
             return SocaError.GENERIC_ERROR(
                 helper=f"Bedrock Knowledge Base query failed: {e}"
             )
 
         def _stream():
-            for event in response["stream"]:
-                if "output" in event:
-                    text = event["output"].get("text")
-                    if text:
-                        yield text
+            _output_text = []
+            try:
+                for event in response["stream"]:
+                    if "output" in event:
+                        text = event["output"].get("text")
+                        if text:
+                            _output_text.append(text)
+                            yield text
+            finally:
+                _charged = self._kb_estimated_tokens(
+                    kwargs=kwargs, prompt=prompt, output_text="".join(_output_text)
+                )
+                self._last_usage = {
+                    "inputTokens": 0,
+                    "outputTokens": 0,
+                    "totalTokens": _charged,
+                }
+                if _charged != _reserved:
+                    self._token_usage.increment(tokens_used=_charged - _reserved)
 
         return _stream()
 
@@ -745,8 +1045,13 @@ class SocaAiAssistant:
 
         _agent_client = _client_response.message
 
-        _estimated_input = len(prompt) // 4
-        _pre_charged = _estimated_input + self._max_tokens
+        _estimated_input = _estimated_tokens(text=prompt)
+        _reservation = self._reserve_tokens(
+            estimate=_estimated_input + self._max_tokens
+        )
+        if _reservation.get("success") is False:
+            return SocaError.GENERIC_ERROR(helper=_reservation.get("message"))
+        _reserved = _reservation.get("message")
 
         logger.info(
             f"Invoking AgentCore runtime {self._agent_runtime_id} with session {session_id}"
@@ -761,14 +1066,20 @@ class SocaAiAssistant:
         _payload = _json.dumps({"prompt": prompt})
 
         def _stream():
+            _charged = _reserved
+            _settled_total = 0
             try:
-                response = _agent_client.invoke_agent_runtime(
-                    agentRuntimeArn=_agent_runtime_arn,
-                    runtimeSessionId=session_id,
-                    payload=_payload,
-                )
-                # Only charge once AgentCore accepted the request
-                self._token_usage.increment(_pre_charged)
+                try:
+                    response = _agent_client.invoke_agent_runtime(
+                        agentRuntimeArn=_agent_runtime_arn,
+                        runtimeSessionId=session_id,
+                        payload=_payload,
+                    )
+                except Exception:
+                    # Nothing was billed if AgentCore never took the request.
+                    self._token_usage.increment(tokens_used=-_charged)
+                    _charged = 0
+                    raise
 
                 _streaming_body = response.get("response") or response.get("body")
                 if _streaming_body is None:
@@ -776,7 +1087,9 @@ class SocaAiAssistant:
                         f"No response body found. Keys: {list(response.keys())}"
                     )
 
-                _output_tokens = 0
+                _real_input = 0
+                _real_output = 0
+                _output_text = []
 
                 for line in _streaming_body.iter_lines():
                     if not line:
@@ -793,24 +1106,59 @@ class SocaAiAssistant:
                             delta = event["contentBlockDelta"].get("delta", {})
                             text = delta.get("text", "")
                             if text:
-                                _output_tokens += len(text) // 4
+                                _output_text.append(text)
                                 yield text
+
+                        _step = _agent_step_usage(event=event)
+                        if _step:
+                            # Each agent step is its own model call: the system
+                            # prompt, the tool-use rounds and the tool results
+                            # are only visible here.
+                            _real_input += _step.get("inputTokens") or 0
+                            _real_output += _step.get("outputTokens") or 0
+                            _settled_total = _real_input + _real_output
+                            _charged = _charge_up_to(
+                                token_usage=self._token_usage,
+                                charged=_charged,
+                                total=_settled_total,
+                            )
+                            _quota = self._token_usage.verify_quota_available()
+                            if _quota.get("success") is False:
+                                yield "\n\n[Token quota exceeded, stopping agent stream]\n"
+                                break
                     except (_json.JSONDecodeError, ValueError):
                         continue
 
-                actual_total = _estimated_input + _output_tokens
-                correction = actual_total - _pre_charged
-                if correction != 0:
-                    self._token_usage.increment(correction)
+                # Whole-text estimate, never per delta: a one-token delta is
+                # usually 1-3 characters and floors to zero. It is a FLOOR under
+                # whatever the agent reported, and the pre-charge is never
+                # refunded.
+                _estimated_output = _estimated_tokens(text="".join(_output_text))
+                _settled_total = max(
+                    _real_input + _real_output,
+                    _estimated_input + _estimated_output,
+                )
+                _charged = _charge_up_to(
+                    token_usage=self._token_usage,
+                    charged=_charged,
+                    total=_settled_total,
+                )
 
                 self._last_usage = {
-                    "inputTokens": _estimated_input,
-                    "outputTokens": _output_tokens,
-                    "totalTokens": _estimated_input + _output_tokens,
+                    "inputTokens": _real_input or _estimated_input,
+                    "outputTokens": _real_output or _estimated_output,
+                    "totalTokens": _charged,
                 }
 
             except Exception as e:
                 logger.error(f"Bedrock AgentCore invocation failed: {e}")
                 raise
+            finally:
+                # An aborted stream never reaches the correction above.
+                _charge_up_to(
+                    token_usage=self._token_usage,
+                    charged=_charged,
+                    total=_settled_total,
+                )
 
         return _stream()

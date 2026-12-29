@@ -20,6 +20,8 @@ import sys
 from helpers import (
     security_groups as security_groups_helper,
     boto3_wrapper as boto3_helper,
+    fsx_endpoints as fsx_endpoints_helper,
+    fsx_pricing,
 )
 import logging
 
@@ -78,22 +80,96 @@ def network(
             if "ipv6" not in scope.networking_enabled_af:
                 scope.networking_enabled_af.append("ipv6")
 
-        vpc_params = {
-            "ip_addresses": ec2.IpAddresses.cidr(user_specified_variables.vpc_cidr),
-            "ip_protocol": (
-                ec2.IpProtocol.DUAL_STACK
-                if scope.is_networking_af_enabled(address_family="ipv6")
-                else ec2.IpProtocol.IPV4_ONLY
-            ),
-            "nat_gateways": get_config_key(
-                key_name="Config.network.nat_gateways", expected_type=int
-            ),
-            "enable_dns_support": True,
-            "enable_dns_hostnames": True,
-            "max_azs": get_config_key(
-                key_name="Config.network.max_azs", expected_type=int
-            ),
-            "subnet_configuration": [
+        # An ONTAP Multi-AZ endpoint range must sit inside the VPC CIDR to be
+        # reachable over DirectConnect/VPN, must not overlap a subnet, and
+        # cannot be changed after the filesystem is created.
+        _max_azs: int = get_config_key(
+            key_name="Config.network.max_azs", expected_type=int
+        )
+
+        _storage_filesystems: list = []
+        for _fs_key in get_config_key(
+            key_name="Config.storage", required=True, expected_type=dict
+        ):
+            if _fs_key == "kms_key_id":
+                continue
+            _provider = getattr(
+                user_specified_variables, f"fs_{_fs_key}_provider", None
+            )
+            _filesystem_id = getattr(user_specified_variables, f"fs_{_fs_key}", None)
+            if _provider == "fsx_openzfs":
+                _deployment_type = get_config_key(
+                    key_name=f"Config.storage.{_fs_key}.fsx_openzfs.deployment_type",
+                    expected_type=str,
+                    required=False,
+                    default=fsx_pricing.OPENZFS_DEFAULT_DEPLOYMENT_TYPE,
+                )
+            else:
+                _deployment_type = get_config_key(
+                    key_name=f"Config.storage.{_fs_key}.fsx_ontap.deployment_type",
+                    expected_type=str,
+                    required=False,
+                    default=fsx_endpoints_helper.DEFAULT_DEPLOYMENT_TYPE,
+                )
+            _storage_filesystems.append(
+                (_provider, _filesystem_id, _deployment_type)
+            )
+
+        _multi_az_providers: set = fsx_endpoints_helper.multi_az_fsx_providers(
+            _storage_filesystems
+        )
+        _reservation_count: int = len(_multi_az_providers)
+        _reserve_endpoint_block: bool = (
+            bool(_multi_az_providers)
+            and fsx_endpoints_helper.reservation_fits(
+                vpc_cidr=user_specified_variables.vpc_cidr,
+                max_azs=_max_azs,
+                public_subnet_mask=public_subnet_mask,
+                private_subnet_mask=private_subnet_mask,
+                additional_blocks=max(0, _reservation_count - 1) * _max_azs,
+            )
+        )
+
+        _subnet_configuration: list = []
+
+        if _reserve_endpoint_block:
+            _reserved_blocks = fsx_endpoints_helper.reserved_blocks(
+                user_specified_variables.vpc_cidr, _reservation_count
+            )
+            for _provider, _block in zip(sorted(_multi_az_providers), _reserved_blocks):
+                if _provider == "fsx_openzfs":
+                    scope.soca_resources["openzfs_endpoint_reservation"] = _block
+                    _reservation_name = "OpenZfsEndpoint"
+                else:
+                    scope.soca_resources["ontap_endpoint_reservation"] = _block
+                    _reservation_name = "OntapEndpoint"
+                logger.info(
+                    f"Reserving {_block} in {user_specified_variables.vpc_cidr} "
+                    f"for {_provider} Multi-AZ endpoints"
+                )
+                _subnet_configuration.append(
+                    ec2.SubnetConfiguration(
+                        cidr_mask=fsx_endpoints_helper.ENDPOINT_PREFIX_LENGTH,
+                        name=_reservation_name,
+                        subnet_type=ec2.SubnetType.PRIVATE_ISOLATED,
+                        reserved=True,
+                    )
+                )
+        elif _multi_az_providers:
+            logger.warning(
+                f"VPC CIDR {user_specified_variables.vpc_cidr} has no room for a "
+                f"/{fsx_endpoints_helper.ENDPOINT_PREFIX_LENGTH} endpoint reservation "
+                f"alongside {_max_azs} public and {_max_azs} private subnets. "
+                "FSx filesystem creation will stop unless "
+                "Config.storage.<fs>.fsx_ontap.endpoint_ip_address_range or "
+                "Config.storage.<fs>.fsx_openzfs.endpoint_ip_address_range is set "
+                "to a CIDR outside every subnet this install creates, or to "
+                f"{fsx_endpoints_helper.AWS_DEFAULT}. A larger Config.network VPC "
+                "CIDR leaves room for the reservation instead."
+            )
+
+        _subnet_configuration.extend(
+            [
                 ec2.SubnetConfiguration(
                     cidr_mask=public_subnet_mask,
                     name="Public",
@@ -115,7 +191,23 @@ def network(
                         else None
                     ),
                 ),
-            ],
+            ]
+        )
+
+        vpc_params = {
+            "ip_addresses": ec2.IpAddresses.cidr(user_specified_variables.vpc_cidr),
+            "ip_protocol": (
+                ec2.IpProtocol.DUAL_STACK
+                if scope.is_networking_af_enabled(address_family="ipv6")
+                else ec2.IpProtocol.IPV4_ONLY
+            ),
+            "nat_gateways": get_config_key(
+                key_name="Config.network.nat_gateways", expected_type=int
+            ),
+            "enable_dns_support": True,
+            "enable_dns_hostnames": True,
+            "max_azs": _max_azs,
+            "subnet_configuration": _subnet_configuration,
         }
         scope.soca_resources["vpc"] = ec2.Vpc(scope, "SOCAVpc", **vpc_params)
         Tags.of(scope.soca_resources["vpc"]).add(
@@ -569,6 +661,38 @@ def create_vpc_endpoints(
     logger.debug("Completed VPC-Endpoints")
 
 
+def vpc_dns_peers(scope) -> list:
+    """
+    Peers covering the VPC range(s), as (peer, label) pairs.
+    MPL mode returns the VPC MPL for each enabled address-family, which carries every
+    associated CIDR. Classic mode returns the primary IPv4 CIDR only.
+    """
+    if not scope._auto_mpl_enabled():
+        return [
+            (ec2.Peer.ipv4(scope.soca_resources["vpc"].vpc_cidr_block), "VPC CIDR")
+        ]
+
+    _peers: list = []
+
+    for _af, _af_label in (("IP_V4", "VPC IPv4"), ("IP_V6", "VPC IPv6")):
+        if _af == "IP_V6" and not scope.is_networking_af_enabled(
+            address_family="ipv6"
+        ):
+            continue
+
+        _vpc_af_mpl = scope.soca_resources.get(f"vpc_mpl_{_af}", None)
+
+        if not _vpc_af_mpl:
+            logger.fatal(
+                f"Unable to determine the VPC MPL for address-family {_af} with MPL mode enabled. Possible defect?"
+            )
+            sys.exit(1)
+
+        _peers.append((ec2.Peer.prefix_list(_vpc_af_mpl.prefix_list_id), _af_label))
+
+    return _peers
+
+
 def aws_route53_resolver(
     scope,
     launch_subnets: list,
@@ -619,25 +743,27 @@ def aws_route53_resolver(
                 description=f"Allow {_sg_id} {_proto} DNS",
             )
 
-    # After explicitly listing the cluster SGs, we also include the VPC CIDR range.
+    # After explicitly listing the cluster SGs, we also include the VPC range(s).
     # This allows for the cluster to work properly with the per-cluster SGs and this rule
     # to match any missed items. This rule could then be removed if it is considered
     # too broad by local security policy.
 
-    # TODO - jasackle - This needs update for MPL mode
-
-    for _proto in ("TCP", "UDP"):
-        security_groups_helper.create_ingress_rule(
-            security_group=_r53_security_group,
-            peer=ec2.Peer.ipv4(scope.soca_resources["vpc"].vpc_cidr_block),
-            connection=ec2.Port(
-                protocol=ec2.Protocol(_proto),
-                string_representation=f"VPC {_proto} DNS",
-                from_port=53,
-                to_port=53,
-            ),
-            description=f"Allow VPC CIDR {_proto} DNS",
-        )
+    for _peer, _peer_label in vpc_dns_peers(scope=scope):
+        for _proto in ("TCP", "UDP"):
+            logger.debug(
+                f"Adding {_proto} DNS {_peer_label} -> {_r53_security_group}"
+            )
+            security_groups_helper.create_ingress_rule(
+                security_group=_r53_security_group,
+                peer=_peer,
+                connection=ec2.Port(
+                    protocol=ec2.Protocol(_proto),
+                    string_representation=f"VPC {_proto} DNS",
+                    from_port=53,
+                    to_port=53,
+                ),
+                description=f"Allow {_peer_label} {_proto} DNS",
+            )
 
     # Egress from the Route53 SG - restricted to DNS traffic only
     for _address_family in ("ipv4", "ipv6"):

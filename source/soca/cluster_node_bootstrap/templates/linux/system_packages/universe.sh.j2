@@ -2,10 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Begin: Enable extra repo for Ubuntu https://help.ubuntu.com/community/Repositories/Ubuntu
-{% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404")  %}
+{% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604")  %}
   log_info "Ubuntu detected, enabling universe and multiverse repository"
+  # Ubuntu 26.04 carries its sources as deb822 in sources.list.d, so the
+  # legacy sources.list alone no longer answers whether a component is on.
+  EDH_APT_SOURCE_FILES=(/etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources)
+
   # Check if 'universe' is already enabled
-  if ! grep -qE "^[^#]*universe" /etc/apt/sources.list; then
+  if ! grep -qsE "^[^#]*universe" "${EDH_APT_SOURCE_FILES[@]}"; then
       log_info "Adding universe repository..."
       add-apt-repository universe -y
   else
@@ -13,7 +17,7 @@
   fi
 
   # Check if 'multiverse' is already enabled
-  if ! grep -qE "^[^#]*multiverse" /etc/apt/sources.list; then
+  if ! grep -qsE "^[^#]*multiverse" "${EDH_APT_SOURCE_FILES[@]}"; then
       log_info "Adding multiverse repository..."
       add-apt-repository multiverse -y
   else

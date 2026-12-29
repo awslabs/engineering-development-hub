@@ -15,11 +15,21 @@ from utils.aws.ec2_helper import describe_instances_paginate, describe_instance_
 from utils.datamodels.hpc.shared.job import SocaHpcJob
 from utils.datamodels.hpc.scheduler import SocaHpcScheduler
 from utils.aws.cloudformation_client import SocaCfnClient
-from utils.datamodels.constants import SocaLinuxBaseOS
+from utils.datamodels.constants import LINUX_BASE_OS_VALUES, SocaLinuxBaseOS
 from utils.aws.ec2_helper import describe_images
 from utils.aws.odcr_helper import get_reservation_info_soca_capacity_reservation
 from utils.datamodels.hpc.shared.job_resources import SocaHpcJobState
 from commands.config import get as config_get
+from utils.hpc.node_characteristics import (
+    EXTERNAL_NODE_RESOURCE,
+    is_external_node,
+    is_valid_characteristic_value,
+    normalize_cpu_arch,
+)
+from utils.cast import SocaCastEngine
+from utils.hpc.scheduler_command_builder import SocaHpcPBSJobCommandBuilder
+from utils.subprocess_client import SocaSubprocessClient
+from utils.validators import Validators
 
 
 @click.group()
@@ -28,7 +38,7 @@ def nodes():
     pass
 
 
-@nodes.command()
+@nodes.command(name="list")
 @click.option(
     "--scheduler-identifier",
     help="Find all nodes configured for a specific scheduler identifier. (default to all schedulers configured on your environment)",
@@ -41,7 +51,6 @@ def nodes():
     "--node-lifecycles",
     type=click.Choice(["ondemand", "alwayson"]),
     multiple=True,
-    default=["ondemand", "alwayson"],
     help="Choose to display ondemand and/or alwayson nodes. Show all nodes if not set.",
 )
 @click.option(
@@ -53,19 +62,14 @@ def nodes():
             "compute_node",
             "target_node",
             "dcv_node",
+            "dcv_broker",
+            "dcv_gateway",
         ]
     ),
-    default=[
-        "controller",
-        "login_node",
-        "compute_node",
-        "target_node",
-        "dcv_node",
-    ],
     multiple=True,
-    help="Choose to display controller, alwayson, login_node, compute_node and/or dcv_node nodes. Show all nodes if not set.",
+    help="Choose to display controller, login_node, compute_node, target_node, dcv_node, dcv_broker and/or dcv_gateway nodes. Show all nodes if not set.",
 )
-def list(
+def list_nodes(
     scheduler_identifier,
     stack_id,
     node_lifecycles,
@@ -89,18 +93,18 @@ def list(
     if stack_id:
         _filters.append({"Name": "tag:edh:StackId", "Values": [stack_id]})
 
-    if "ondemand" in node_lifecycles:
-        _filters.append(
-            {"Name": "tag:edh:KeepForever", "Values": ["false", "False", "FALSE"]},
-        )
-
-    if "alwayson" in node_lifecycles:
-        _filters.append(
-            {
-                "Name": "tag:edh:KeepForever",
-                "Values": ["true", "True", "TRUE"],
-            },
-        )
+    if len(node_lifecycles) == 1:
+        if "ondemand" in node_lifecycles:
+            _filters.append(
+                {"Name": "tag:edh:KeepForever", "Values": ["false", "False", "FALSE"]},
+            )
+        else:
+            _filters.append(
+                {
+                    "Name": "tag:edh:KeepForever",
+                    "Values": ["true", "True", "TRUE"],
+                },
+            )
 
     _nodes_type = []
 
@@ -145,7 +149,7 @@ def list(
 )
 @click.option(
     "--base-os",
-    type=click.Choice(SocaLinuxBaseOS),
+    type=click.Choice(LINUX_BASE_OS_VALUES),
     required=True,
     help="Operating system to use",
 )
@@ -263,6 +267,16 @@ def list(
         "0 keeps it until its stack is deleted"
     ),
 )
+@click.option(
+    "--node-label",
+    multiple=True,
+    default=(),
+    help=(
+        "Label this capacity registers as resources_available.node_label, for a "
+        "job to request with -l select=1:node_label=<value>. Repeatable. "
+        "Matching is case-sensitive exact"
+    ),
+)
 @click.pass_context
 def create_alwayson(
     ctx,
@@ -295,6 +309,7 @@ def create_alwayson(
     force_ri,
     ht_support,
     terminate_when_idle,
+    node_label,
 ):
     """
     Provision AlwaysOn capacity.
@@ -307,6 +322,22 @@ def create_alwayson(
     if terminate_when_idle < 0:
         print_output(
             message="--terminate-when-idle must be 0 or a positive number of minutes",
+            error=True,
+        )
+
+    # Rejected here rather than at registration: a label qmgr cannot carry would
+    # otherwise be dropped on a node already provisioned and billing
+    _invalid_labels = [
+        _label
+        for _label in node_label
+        if is_valid_characteristic_value(value=_label).get("success") is False
+    ]
+    if _invalid_labels:
+        print_output(
+            message=(
+                f"Invalid --node-label value(s) {_invalid_labels}: use letters, "
+                f"digits, underscore, dot and hyphen only"
+            ),
             error=True,
         )
 
@@ -341,10 +372,12 @@ def create_alwayson(
         )
 
     # getting Scheduler informations
+    _prior_echo = ctx.meta.get("echo", True)
     ctx.meta["echo"] = False  # do not print response and return as result instead
     _get_scheduler_info = ctx.invoke(
         config_get, key=f"/configuration/HPC/schedulers/{scheduler_identifier}"
     )
+    ctx.meta["echo"] = _prior_echo
     try:
         _scheduler_info = SocaHpcScheduler(**ast.literal_eval(_get_scheduler_info))
     except Exception as err:
@@ -373,7 +406,7 @@ def create_alwayson(
     _job.job_queue_time = int(datetime.datetime.now().timestamp())
     _job.job_compute_node = "tbd"
     _job.nodes = nodes
-    _job.base_os = base_os
+    _job.base_os = SocaLinuxBaseOS(base_os)
     _job.job_state = SocaHpcJobState.QUEUED  # alwayson always QUEUED; enum avoids serialization warning
     _job.job_scheduler_info = _scheduler_info
     _job.job_scheduler_state = "alwayson"
@@ -504,6 +537,7 @@ def create_alwayson(
         stack_name=f"{_cluster_id}-{_alwayson_uuid}-{_scheduler_info.identifier}",
         keep_forever=True,
         terminate_when_idle=terminate_when_idle,
+        node_labels=list(node_label),
     )
 
     if _launch_capacity.get("success") is False:
@@ -528,46 +562,49 @@ def create_alwayson(
 @nodes.command()
 @click.option(
     "--alwayson-identifier",
-    required=True,
-    help="Specify an alwayson identifier",
+    default=None,
+    help="Filter by AlwaysOn identifier. Show all AlwaysOn capacity if not set.",
     type=str,
 )
 def list_alwayson(alwayson_identifier):
-    """List running AlwaysOn capacity."""
+    """List running AlwaysOn capacity. Show all AlwaysOn capacity if no identifier is set."""
     filters = [
         {"Name": "instance-state-name", "Values": ["pending", "running"]},
         {"Name": "tag:edh:ClusterId", "Values": [get_cluster_id()]},
         {"Name": "tag:edh:KeepForever", "Values": ["True", "true", "TRUE"]},
-        {"Name": "tag:edh:JobName", "Values": [alwayson_identifier]},
     ]
+
+    if alwayson_identifier:
+        filters.append({"Name": "tag:edh:JobName", "Values": [alwayson_identifier]})
 
     result = describe_instances_paginate(filters=filters)
     if result.get("success") is False:
-        print_output(result.get("message"), error=True)
+        print_output(message=result.get("message"), error=True)
 
-    # Group instances by AlwaysOn ID
+    # One field per value: the output is json, so a caller reads a key instead of
+    # a regex over prose.
     grouped_instances = {}
     for instance in result.get("message", []):
-        _job_id = next(
-            (
-                tag["Value"]
-                for tag in instance.get("Tags", [])
-                if tag["Key"] == "edh:JobId"
-            ),
-            None,
+        _tags = {tag["Key"]: tag["Value"] for tag in instance.get("Tags", [])}
+
+        # edh:StackId is the stack tag, and the value `nodes list --stack-id`
+        # filters on. The Name tag reads the same here only because the
+        # stack-level tag overrides the launch template's own spelling.
+        _stack_identifier = _tags.get("edh:StackId")
+        if not _stack_identifier:
+            continue
+
+        # edh:JobName is what --alwayson-identifier filters on. edh:JobId holds
+        # the capacity_key, which spells an array job differently.
+        grouped_instances.setdefault(_stack_identifier, []).append(
+            {
+                "instance_id": instance.get("InstanceId"),
+                "private_dns_name": instance.get("PrivateDnsName") or None,
+                "alwayson_identifier": _tags.get("edh:JobName"),
+            }
         )
 
-        _stack_identifier = next(
-            (tag["Value"] for tag in instance.get("Tags", []) if tag["Key"] == "Name"),
-            None,
-        )
-
-        if _stack_identifier and instance.get("PrivateDnsName"):
-            grouped_instances.setdefault(_stack_identifier, []).append(
-                f"{instance['PrivateDnsName']} (InstanceID: {instance['InstanceId']}) (Stack Identifier: {_stack_identifier}) (AlwaysOn Identifier {_job_id})"
-            )
-
-    print_output(grouped_instances, output="json")
+    print_output(message=grouped_instances, output="json")
 
 
 @nodes.command()
@@ -608,3 +645,161 @@ def delete_alwayson(alwayson_stack_identifier, force):
         )
     else:
         print_output(message=_delete_stack.get("message"), error=True)
+
+
+def _pbs_command_builder(ctx, scheduler_identifier: str):
+    from commands.schedulers import get as scheduler_get
+
+    _existing_config = ctx.invoke(
+        scheduler_get,
+        scheduler_identifier=f"{scheduler_identifier}",
+        output="json",
+        return_output=True,
+    )
+    if not Validators.is_dict(value=_existing_config):
+        print_output(
+            message=f"Unable to read scheduler {scheduler_identifier}", error=True
+        )
+    try:
+        _scheduler_info = SocaHpcScheduler(**_existing_config)
+    except Exception as err:
+        print_output(
+            message=f"Unable to read scheduler {scheduler_identifier} due to {err}",
+            error=True,
+        )
+    if _scheduler_info.provider not in ("openpbs", "pbspro"):
+        print_output(
+            message=f"External nodes are a PBS feature, {scheduler_identifier} is {_scheduler_info.provider}",
+            error=True,
+        )
+    return SocaHpcPBSJobCommandBuilder(scheduler_info=_scheduler_info)
+
+
+def _qmgr(builder, command: str):
+    _result = SocaSubprocessClient(
+        run_command=builder.qmgr(args=f"-c '{command}'")
+    ).run()
+    if _result.get("success") is False:
+        print_output(message=f"qmgr failed: {_result.get('message')}", error=True)
+    return _result.get("message")
+
+
+def _require_valid(name: str, value: str) -> None:
+    if is_valid_characteristic_value(value=value).get("success") is not True:
+        print_output(
+            message=f"{name} {value!r} is invalid: use letters, digits, underscore, dot and hyphen only",
+            error=True,
+        )
+
+
+@nodes.command(name="create-external")
+@click.option("--scheduler-identifier", required=True, help="Scheduler to register the node with")
+@click.option("--name", "node_name", required=True, help="Scheduler node name")
+@click.option("--mom", default=None, help="Host running pbs_mom. Defaults to --name")
+@click.option("--cpu-arch", default=None, help="Architecture the node advertises, for example riscv64")
+@click.option(
+    "--node-label",
+    multiple=True,
+    default=(),
+    help=(
+        "Label the node registers as resources_available.node_label, for a "
+        "job to request with -l select=1:node_label=<value>. Repeatable. "
+        "Matching is case-sensitive exact"
+    ),
+)
+@click.option(
+    "--queue",
+    default="alwayson",
+    show_default=True,
+    help="Queue the node serves. It accepts jobs from this queue only",
+)
+@click.pass_context
+def create_external(ctx, scheduler_identifier, node_name, mom, cpu_arch, node_label, queue):
+    """Register a node EDH does not provision or manage."""
+    if not is_controller_instance():
+        print_output(
+            "This command can only be executed from the SOCA controller host",
+            error=True,
+        )
+
+    _mom = mom or node_name
+    _require_valid(name="--name", value=node_name)
+    _require_valid(name="--mom", value=_mom)
+    _arch = None
+    if cpu_arch:
+        _arch = normalize_cpu_arch(value=cpu_arch).get("message")
+        for _element in _arch.split(","):
+            _require_valid(name="--cpu-arch", value=_element)
+    for _label in node_label:
+        _require_valid(name="--node-label", value=_label)
+    _require_valid(name="--queue", value=queue)
+
+    _builder = _pbs_command_builder(ctx=ctx, scheduler_identifier=scheduler_identifier)
+    _declared = _qmgr(builder=_builder, command="list resource")
+    if f"Resource {EXTERNAL_NODE_RESOURCE}" not in (_declared or {}).get("stdout", ""):
+        print_output(
+            message=f"{EXTERNAL_NODE_RESOURCE} is not declared on {scheduler_identifier}. "
+            f"Run edhctl schedulers resources -n {scheduler_identifier} --apply first",
+            error=True,
+        )
+
+    _attributes = [
+        f"Mom={_mom}",
+        f"queue={queue}",
+        f"resources_available.{EXTERNAL_NODE_RESOURCE}=True",
+    ]
+    if _arch:
+        _attributes.append(f'resources_available.cpu_arch="{_arch}"')
+    if node_label:
+        _attributes.append(f'resources_available.node_label="{",".join(node_label)}"')
+    _qmgr(
+        builder=_builder,
+        command=f"create node {node_name} {','.join(_attributes)}",
+    )
+    print_output(
+        message=f"Registered external node {node_name} (Mom {_mom}, queue {queue}"
+        + (f", cpu_arch {_arch}" if _arch else "")
+        + (f", node_label {','.join(node_label)}" if node_label else "")
+        + ")"
+    )
+
+
+@nodes.command(name="delete-external")
+@click.option("--scheduler-identifier", required=True, help="Scheduler the node is registered with")
+@click.option("--name", "node_name", required=True, help="Scheduler node name")
+@click.option("--force", is_flag=True, help="Skip confirmation")
+@click.pass_context
+def delete_external(ctx, scheduler_identifier, node_name, force):
+    """Remove a node registered with create-external."""
+    if not is_controller_instance():
+        print_output(
+            "This command can only be executed from the SOCA controller host",
+            error=True,
+        )
+
+    _require_valid(name="--name", value=node_name)
+    _builder = _pbs_command_builder(ctx=ctx, scheduler_identifier=scheduler_identifier)
+    _read = SocaSubprocessClient(
+        run_command=_builder.pbsnodes(args="-a -F json")
+    ).run(non_fatal_rcs=[0, 1])
+    if _read.get("success") is False or _read.get("message").get("returncode") != 0:
+        print_output(message=f"Node {node_name} is not registered", error=True)
+    _parsed = SocaCastEngine(data=_read.get("message").get("stdout")).as_json()
+    if _parsed.get("success") is not True:
+        print_output(message=f"Unable to read node {node_name}", error=True)
+    _node = (_parsed.get("message").get("nodes") or {}).get(node_name)
+    if not Validators.is_dict(value=_node):
+        print_output(message=f"Node {node_name} is not registered", error=True)
+    if not is_external_node(
+        resources_available=_node.get("resources_available", {})
+    ).get("message"):
+        print_output(
+            message=f"{node_name} is not an external node; EDH manages it",
+            error=True,
+        )
+
+    if not force and not confirm(prompt=f"Delete external node {node_name}?"):
+        print_output(message="Exiting", error=True)
+
+    _qmgr(builder=_builder, command=f"delete node {node_name}")
+    print_output(message=f"Deleted external node {node_name}")

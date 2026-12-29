@@ -428,12 +428,83 @@ def get(*, mesh_id: str, local_job_id: str) -> Optional[Delegation]:
     # with that message intact. Catching Exception here would flatten "upgrade this
     # cluster" into "look at one row".
     try:
-        return _item_to_delegation(item)
+        return _item_to_delegation(item=item)
     except (ValueError, KeyError, TypeError) as e:
         raise DelegationError(
             f"delegation {local_job_id} in mesh {mesh_id} exists but could not be "
             f"read: {e}"
         ) from e
+
+
+def find_delegated_to(
+    *,
+    mesh_id: str,
+    origin_cluster_id: str,
+    remote_cluster_id: str,
+    remote_job_id: str,
+) -> Optional[Delegation]:
+    """
+    The delegation under which `origin_cluster_id` had `remote_cluster_id` run
+    `remote_job_id`, or None when it holds no such row.
+
+    This is the RECEIVING side's question, and it is the only one this module answers
+    from that direction. Every other entry point reads rows this cluster wrote; here
+    the row was written by the peer that asked, and the table is a Global Table, so
+    both sides read the same one.
+
+    None is an authorization answer, not a diagnosis, and the caller must not expand
+    it into one: a job that no peer delegated, a job another peer delegated, and a
+    job that was never delegated at all all come back as None, so the refusal built
+    from it cannot report which. A read that FAILED raises instead, because refusing
+    on an unread table would let a throttled query look like an unauthorized peer.
+
+    Matched on the origin-open-index partition for that one peer, with the receiving
+    cluster and job id filtered server-side. There is no index on remote_job_id, and
+    adding one to answer this would mean a table change; a peer's own partition is
+    the narrowest key the table already has.
+    """
+    if not (origin_cluster_id and remote_cluster_id and remote_job_id):
+        return None
+
+    kwargs: dict[str, Any] = {
+        "IndexName": OPEN_INDEX,
+        "KeyConditionExpression": "local_cluster_id = :c",
+        "FilterExpression": (
+            "remote_cluster_id = :r AND remote_job_id = :j AND mesh_id = :m"
+        ),
+        "ExpressionAttributeValues": {
+            ":c": origin_cluster_id,
+            ":r": remote_cluster_id,
+            ":j": remote_job_id,
+            ":m": mesh_id,
+        },
+        "ScanIndexForward": False,
+    }
+    while True:
+        try:
+            response = ddb_client.mesh_table(TABLE_DELEGATIONS).query(**kwargs)
+        except (BotoCoreError, ClientError, DDBQueryError) as e:
+            raise DelegationError(
+                f"could not look up the delegation of {remote_job_id} by "
+                f"{origin_cluster_id}: {e}"
+            ) from e
+        items = response.get("Items", [])
+        if items:
+            # Raises rather than skipping, unlike the reconciliation list. A row this
+            # cluster cannot read is not a row that says no, and the caller is an
+            # authorization check whose two outcomes are "that peer delegated it" and
+            # "refuse": neither is a true report of an unreadable row.
+            try:
+                return _item_to_delegation(item=items[0])
+            except (ValueError, KeyError, TypeError) as e:
+                raise DelegationError(
+                    f"the delegation of {remote_job_id} by {origin_cluster_id} "
+                    f"exists but could not be read: {e}"
+                ) from e
+        last = response.get("LastEvaluatedKey")
+        if not last:
+            return None
+        kwargs["ExclusiveStartKey"] = last
 
 
 def list_needing_reconciliation(*, local_cluster_id: str) -> List[Delegation]:
@@ -473,7 +544,7 @@ def list_needing_reconciliation(*, local_cluster_id: str) -> List[Delegation]:
             ) from e
         for item in response.get("Items", []):
             try:
-                delegation = _item_to_delegation(item)
+                delegation = _item_to_delegation(item=item)
             except (DelegationError, ValueError, KeyError, TypeError):
                 logger.warning(
                     "delegation_store: skipping unreadable row local_job_id=%s in "

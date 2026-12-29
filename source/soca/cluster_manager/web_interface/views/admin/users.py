@@ -22,6 +22,7 @@ import os
 
 logger = logging.getLogger("soca_logger")
 admin_users = Blueprint("admin_users", __name__, template_folder="templates")
+_ADMIN_TAB = "/admin/users#nav-admin"
 
 
 @admin_users.route("/admin/users", methods=["GET"])
@@ -54,58 +55,43 @@ def index():
 @feature_flag(flag_name="USERS_GROUPS_MANAGEMENT", mode="view")
 @directory_writable(mode="view")
 def manage_sudo():
-    user = request.form.get("user", None)
+    users = list(dict.fromkeys(_u for _u in request.form.getlist("user") if _u))
     action = request.form.get("action", None)
-    if user == session["user"]:
+    if action not in ["grant", "revoke"] or not users:
+        return redirect(_ADMIN_TAB)
+
+    if session["user"] in users:
         flash(_("You can not manage your own Admin permissions."), "error")
-        return redirect("/admin/users")
+        users.remove(session["user"])
 
-    if action in ["grant", "revoke"]:
-        if user is not None:
-            if action == "grant":
-                give_sudo = SocaHttpClient(
-                    endpoint="/api/ldap/sudo",
-                    headers={
-                        "X-EDH-TOKEN": session["api_key"],
-                        "X-EDH-USER": session["user"],
-                    },
-                ).post(data={"user": user})
-                if give_sudo.success:
-                    flash(
-                        _("Admin permissions granted")
-                        + ". "
-                        + _("Please note permissions may take up to 10 mn to be synchronized."),
-                        "success",
-                    )
-                else:
-                    flash(_("Error: ") + str(give_sudo.get("message")), "error")
-                return redirect("/admin/users")
-
-            else:
-                # Revoke SUDO
-                remove_sudo = SocaHttpClient(
-                    endpoint="/api/ldap/sudo",
-                    headers={
-                        "X-EDH-TOKEN": session["api_key"],
-                        "X-EDH-USER": session["user"],
-                    },
-                ).delete(data={"user": user})
-                if remove_sudo.success:
-                    flash(
-                        _("Admin permissions revoked")
-                        + ". "
-                        + _("Please note permissions may take up to 10 mn to be synchronized."),
-                        "success",
-                    )
-                else:
-                    flash(_("Error: ") + str(remove_sudo.get("message")), "error")
-
-                return redirect("/admin/users")
-
+    _client = SocaHttpClient(
+        endpoint="/api/ldap/sudo",
+        headers={
+            "X-EDH-TOKEN": session["api_key"],
+            "X-EDH-USER": session["user"],
+        },
+    )
+    _done = []
+    for user in users:
+        if action == "grant":
+            _result = _client.post(data={"user": user})
         else:
-            return redirect("/admin/users")
-    else:
-        return redirect("/admin/users")
+            _result = _client.delete(data={"user": user})
+        if _result.success:
+            _done.append(user)
+        else:
+            flash(_("Error: ") + str(_result.get("message")), "error")
+
+    if _done:
+        flash(
+            (_("Admin permissions granted") if action == "grant" else _("Admin permissions revoked"))
+            + ": "
+            + ", ".join(_done)
+            + ". "
+            + _("Please note permissions may take up to 10 mn to be synchronized."),
+            "success",
+        )
+    return redirect(_ADMIN_TAB)
 
 
 @admin_users.route("/admin/create_user", methods=["POST"])

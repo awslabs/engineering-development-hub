@@ -62,11 +62,11 @@ def handler(event, context):
     Standard SM rotation handler. Event shape:
         { "Step": "createSecret"|"setSecret"|"testSecret"|"finishSecret",
           "SecretId": "<arn>",
-          "Token": "<version uuid>" }
+          "ClientRequestToken": "<version uuid>" }
     """
     step = event["Step"]
     arn = event["SecretId"]
-    token = event["Token"]
+    token = event["ClientRequestToken"]
 
     # Verify rotation is enabled and this token corresponds to AWSPENDING
     # before doing any work. SM occasionally fires duplicate events.
@@ -99,7 +99,7 @@ def handler(event, context):
 # ----- step implementations -----------------------------------------------
 
 def _create(arn: str, token: str) -> None:
-    """Generate a fresh 64-byte CSPRNG secret and stage it as AWSPENDING."""
+    """Generate a fresh 64-byte CSPRNG secret, base64-encoded, and stage it as AWSPENDING."""
     try:
         _sm.get_secret_value(SecretId=arn, VersionId=token, VersionStage="AWSPENDING")
         logger.info("createSecret: AWSPENDING already exists, idempotent return")
@@ -107,11 +107,13 @@ def _create(arn: str, token: str) -> None:
     except _sm.exceptions.ResourceNotFoundException:
         pass
 
-    new_key = secrets.token_bytes(SECRET_LENGTH_BYTES)
+    # SecretString, not SecretBinary: the relay Lambda and the controller both
+    # read the key as SecretString and HMAC with its encoded bytes.
+    new_key = base64.b64encode(secrets.token_bytes(SECRET_LENGTH_BYTES)).decode("ascii")
     _sm.put_secret_value(
         SecretId=arn,
         ClientRequestToken=token,
-        SecretBinary=new_key,
+        SecretString=new_key,
         VersionStages=["AWSPENDING"],
     )
     logger.info(

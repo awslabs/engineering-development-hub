@@ -25,19 +25,20 @@ the vocabulary in `base.py` and never this file. The first revision applied the
 Flask-free pin to the whole package by reflex, which is why it reimplemented PBS
 path resolution and skipped job-name sanitizing entirely.
 
-One thing is still decided here rather than delegated. A JobSpec arrives from another
-cluster, and `attributes["owner"]` is whatever that cluster put there, so the local
-account a job runs as is chosen by THIS cluster and never read from the spec. The
-reference implementation read it from the spec and then dropped privileges to it,
-which let a peer name any local user. The requester is still recorded, as a job
-comment, because who asked and what to run as are different questions.
+One thing is still decided here rather than delegated. A delegated job runs as the
+submitting user's OWN account on this cluster: mesh clusters share a user directory,
+so `attributes["owner"]` names the same person on both sides and is resolved locally
+to this cluster's uid and gid. A name that does not resolve locally is refused. There
+is no shared, default or administrative account to fall back to, because running a
+peer's work as one would give every peer that account's privileges here.
 """
 
 from __future__ import annotations
 
 import base64
+import functools
 import logging
-import os
+import pwd
 import re
 import shlex
 from typing import Dict, List, Optional
@@ -47,6 +48,7 @@ from utils.datamodels.hpc.scheduler import SocaHpcSchedulerProvider, get_schedul
 from utils.hpc.job_submit import SocaHpcJobSubmit
 from utils.hpc.scheduler_command_builder import SocaHpcPBSJobCommandBuilder
 from utils.subprocess_client import SocaSubprocessClient
+from utils.validators import Validators
 
 from .base import (
     QUEUE_PARKING,
@@ -57,7 +59,6 @@ from .base import (
 
 logger = logging.getLogger("soca_logger")
 
-DEFAULT_SUBMIT_USER = "edhadmin"
 DEFAULT_TIMEOUT_SECONDS = 30
 
 # PBS reports job_state as a single character. Mapped to one vocabulary so a state
@@ -97,6 +98,44 @@ _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # the only option, because there is no escaping that survives a line break in a comment.
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
+# A login name, in the same shape the DCV sharing layer validates one in. The owner
+# arrives from another cluster and reaches pwd.getpwnam and a privilege drop, so it is
+# checked before either rather than after.
+_POSIX_USERNAME = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}\Z")
+
+# The verified source cluster, stamped on a delegated job at submit time. Unlike the
+# shared delegation ledger, the scheduler's record is written only by this cluster.
+MESH_SOURCE_VARIABLE = "EDH_MESH_SOURCE_CLUSTER"
+
+# A cluster id. Emitted onto a #PBS -v directive and compared against the verified
+# peer, so it is held to a fixed character set rather than quoted.
+_CLUSTER_ID = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+
+
+_DEFAULT_UID_FLOOR = 1000
+
+
+@functools.lru_cache(maxsize=1)
+def _uid_floor() -> int:
+    try:
+        with open("/etc/login.defs", encoding="utf-8") as handle:
+            for line in handle:
+                parts = line.split()
+                if (
+                    Validators.is_list_length_greater_equal_than(value=parts, number=2)
+                    and parts[0] == "UID_MIN"
+                ):
+                    parsed = SocaCastEngine(data=parts[1]).cast_as(expected_type=int)
+                    if parsed.get("success"):
+                        return parsed.get("message")
+    except OSError:
+        pass
+    return _DEFAULT_UID_FLOOR
+
+
+class PBSInputError(ValueError):
+    """A value bound for the scheduler is refused; maps to 400."""
+
 
 def _reject_control_characters(field: str, value: str) -> str:
     """
@@ -106,7 +145,7 @@ def _reject_control_characters(field: str, value: str) -> str:
     why quoting cannot substitute for this.
     """
     if _CONTROL_CHARS.search(value):
-        raise ValueError(
+        raise PBSInputError(
             f"{field} carries a control character, which cannot appear on a #PBS "
             "directive line: a directive is a shell comment, so a newline ends it and "
             "the next line would be executed. Refusing rather than escaping."
@@ -130,18 +169,64 @@ class PBSCommandError(RuntimeError):
     """
 
 
-def submit_user() -> str:
+def resolve_run_as(owner: str) -> str:
     """
-    The local account a routed job runs as.
+    The local account a delegated job runs as: the submitting user's own.
 
-    Read from this cluster's own environment, never from the incoming spec. PBS
-    refuses to run a job as root, so something has to be chosen, and the receiving
-    cluster is the only party that can safely choose it.
+    The name is checked for shape before it reaches `pwd.getpwnam` and the privilege
+    drop, then resolved against this cluster's own directory. Four refusals, all
+    PBSInputError so the endpoint answers 400 rather than queueing the job somewhere
+    else: a name that is not a login name, a name no local account carries, uid 0, and
+    a uid below this cluster's UID_MIN.
     """
-    return (os.environ.get("EDH_REMOTE_SUBMIT_USER") or "").strip() or DEFAULT_SUBMIT_USER
+    name = (owner or "").strip()
+    if not name:
+        raise PBSInputError(
+            "this job names no owner, and a delegated job runs as the submitting "
+            "user's own account"
+        )
+    if not _POSIX_USERNAME.match(name):
+        raise PBSInputError(f"owner {name!r} is not a login name")
+    try:
+        account = pwd.getpwnam(name)
+    except KeyError:
+        raise PBSInputError(
+            f"owner {name!r} has no account on this cluster, so there is no "
+            "unprivileged identity to run this job as"
+        ) from None
+    if account.pw_uid == 0:
+        raise PBSInputError(f"owner {name!r} resolves to uid 0")
+    if account.pw_uid < _uid_floor():
+        raise PBSInputError(
+            f"owner {name!r} resolves to system uid {account.pw_uid}"
+        )
+    return account.pw_name
 
 
-def build_job_script(spec: JobSpec, *, job_name: Optional[str] = None) -> str:
+def job_variable(*, variable_list, name: str) -> str:
+    """
+    One variable's value out of the `Variable_List` PBS reports for a job.
+
+    PBS renders the list as `K=V,K=V` in `qstat -f -F json`, and some versions as an
+    object. Both are read, because the value decides whether a peer may act on a job.
+    """
+    if not variable_list:
+        return ""
+    if Validators.is_dict(value=variable_list):
+        return str(variable_list.get(name) or "").strip()
+    for entry in str(variable_list).split(","):
+        key, separator, value = entry.partition("=")
+        if separator and key.strip() == name:
+            return value.strip()
+    return ""
+
+
+def build_job_script(
+    spec: JobSpec,
+    *,
+    job_name: Optional[str] = None,
+    source_cluster_id: Optional[str] = None,
+) -> str:
     """
     The submission script for a spec, as PBS directives plus the command.
 
@@ -164,7 +249,7 @@ def build_job_script(spec: JobSpec, *, job_name: Optional[str] = None) -> str:
     comment, so there is nothing to escape with.
     """
     if not spec.command:
-        raise ValueError("a job spec must carry a command")
+        raise PBSInputError("a job spec must carry a command")
 
     lines = ["#!/bin/sh"]
     if spec.target_queue:
@@ -187,6 +272,17 @@ def build_job_script(spec: JobSpec, *, job_name: Optional[str] = None) -> str:
         _reject_control_characters("owner", requested_by)
         lines.append(f"#PBS -W {shlex.quote(f'comment=requested by {requested_by}')}")
 
+    if source_cluster_id:
+        # A job variable rather than the comment: the scheduler overwrites a job's
+        # comment with its own scheduling reason.
+        if not _CLUSTER_ID.match(source_cluster_id):
+            raise PBSInputError(
+                f"source cluster id {source_cluster_id!r} is not a cluster id"
+            )
+        lines.append(
+            f"#PBS -v {shlex.quote(f'{MESH_SOURCE_VARIABLE}={source_cluster_id}')}"
+        )
+
     for key, value in sorted(spec.environment.items()):
         # The NAME is validated, not quoted. `shlex.quote` protects a value, but the
         # left-hand side of an assignment is not a value: the shell splits
@@ -194,7 +290,7 @@ def build_job_script(spec: JobSpec, *, job_name: Optional[str] = None) -> str:
         # means anything. A peer supplying a name containing `;` would therefore run
         # its own commands, which is what happened before this check existed.
         if not _ENV_NAME.match(key):
-            raise ValueError(
+            raise PBSInputError(
                 f"environment variable name {key!r} is not a POSIX name; refusing "
                 "rather than escaping, since an assignment's left-hand side cannot "
                 "be protected by quoting"
@@ -216,9 +312,8 @@ class OpenPBSDriver:
 
     engine_name = "openpbs"
 
-    def __init__(self, scheduler_id: str, *, run_as: Optional[str] = None):
+    def __init__(self, scheduler_id: str):
         self._scheduler_id = scheduler_id
-        self._run_as = run_as or submit_user()
         self._scheduler_info = None
 
     # ------------------------------------------------------------------ helpers
@@ -251,7 +346,28 @@ class OpenPBSDriver:
         failure becomes `PBSCommandError` carrying whatever the scheduler said,
         because the callers above need to tell "the scheduler said no" from "the
         scheduler is not answering" and both are ordinary conditions.
+
+        `as_user` is either absent or a login name. An EMPTY one is refused rather
+        than treated as absent: the subprocess layer skips the privilege drop when
+        it is empty, which runs the command as this process -- root on a PBS server
+        host, and a manager there, so qdel would delete any user's job.
         """
+        if as_user is not None:
+            name_cast = SocaCastEngine(data=as_user).cast_as(expected_type=str)
+            if not name_cast.get("success"):
+                raise PBSInputError(
+                    f"the account this command was asked to run as cannot be read: "
+                    f"{name_cast.get('message')}"
+                )
+            name = name_cast.get("message").strip()
+            if not name:
+                raise PBSInputError(
+                    "this command was asked to run as a named account and none was "
+                    "given; refusing rather than running as this process"
+                )
+            if not _POSIX_USERNAME.match(name):
+                raise PBSInputError(f"account {name!r} is not a login name")
+            as_user = name
         if not command:
             # The builder returns an empty string when asked for a command for the
             # wrong provider. Running that would be running nothing and reading
@@ -268,8 +384,8 @@ class OpenPBSDriver:
             raise PBSCommandError(str(result.get("message")))
         return str((result.get("message") or {}).get("stdout") or "")
 
-    def _run_json(self, command: str) -> dict:
-        out = self._run(command)
+    def _run_json(self, command: str, *, as_user: Optional[str] = None) -> dict:
+        out = self._run(command=command, as_user=as_user)
         parsed = SocaCastEngine(data=out).as_json()
         if not parsed.get("success"):
             raise PBSCommandError(
@@ -279,9 +395,15 @@ class OpenPBSDriver:
 
     # ------------------------------------------------------------------ protocol
 
-    def submit(self, spec: JobSpec) -> str:
+    def submit(self, spec: JobSpec, *, source_cluster_id: Optional[str] = None) -> str:
         """
         Submit the job and return the PBS job id.
+
+        `source_cluster_id` is the delegating cluster as the RECEIVING side verified
+        it, never a field off the request, and it is stamped on the job so a later
+        state or cancel can be checked against the scheduler's own record instead of
+        against a ledger row the caller wrote. Omitted for a locally submitted job,
+        which no peer may act on.
 
         Delegated to `SocaHpcJobSubmit`, which writes the script with O_EXCL and
         0o700, sets ownership, and runs qsub as the submitting user. Reimplementing
@@ -291,17 +413,24 @@ class OpenPBSDriver:
         The job name is sanitized by the builder, because PBS rejects characters
         outside its own set for `-N` and the name arrives from another cluster. The
         first revision passed it through untouched.
+
+        The account is resolved before the script is built, so a job that cannot run
+        as its own owner creates no file and queues nothing.
         """
+        run_as = resolve_run_as(owner=spec.attributes.get("owner", ""))
+
         raw_name = (spec.attributes.get("name") or "").strip()
         job_name = (
             self._builder().normalize_job_name(raw_name) if raw_name else None
         )
 
-        script = build_job_script(spec, job_name=job_name)
+        script = build_job_script(
+            spec=spec, job_name=job_name, source_cluster_id=source_cluster_id
+        )
         payload = base64.b64encode(script.encode()).decode()
 
         response = SocaHpcJobSubmit(
-            scheduler_id=self._scheduler_id, user=self._run_as
+            scheduler_id=self._scheduler_id, user=run_as
         ).submit_encoded_payload(payload=payload)
 
         if not response.success:
@@ -312,16 +441,51 @@ class OpenPBSDriver:
             raise PBSCommandError("submit reported success but returned no job id")
         return job_id
 
-    def get(self, job_id: str) -> JobView:
+    def mesh_attestation(self, job_id: str) -> Dict[str, str]:
+        """
+        What the LOCAL scheduler records about a delegated job: the source cluster
+        this side stamped on it at submit, and the account PBS holds as its owner.
+
+        Read as this process rather than as a named account, because the owner is one
+        of the two answers and the caller must not choose it. Both values come back
+        empty for a job this cluster did not take from a peer, which is what makes
+        "the caller may not act on this" the default.
+
+        Raises PBSCommandError when the record cannot be read, which is a failure to
+        look and never a statement about the job.
+        """
+        data = self._run_json(
+            command=self._builder().qstat(args=f"-x -f -F json {shlex.quote(job_id)}")
+        )
+        jobs = data.get("Jobs", {}) or {}
+        raw = jobs.get(job_id) or (next(iter(jobs.values())) if jobs else {})
+        owner_cast = SocaCastEngine(data=raw.get("Job_Owner") or "").cast_as(
+            expected_type=str
+        )
+        # An unreadable Job_Owner answers empty, which the endpoint already refuses.
+        owner = owner_cast.get("message") if owner_cast.get("success") else ""
+        return {
+            "source_cluster_id": job_variable(
+                variable_list=raw.get("Variable_List"), name=MESH_SOURCE_VARIABLE
+            ),
+            "owner": owner.split("@", 1)[0].strip(),
+        }
+
+    def get(self, job_id: str, *, as_user: Optional[str] = None) -> JobView:
         """
         One job's normalized state.
 
         A finished job with a non-zero exit status is reported FAILED rather than
         COMPLETED, because PBS says only that the job finished and the distinction is
         what the origin cluster needs.
+
+        `as_user` runs qstat as that account instead of the web process's own, which
+        is root in the sidecar. A caller acting for a peer passes the job's owner so
+        PBS applies its own access rules to the read.
         """
         data = self._run_json(
-            self._builder().qstat(args=f"-x -f -F json {shlex.quote(job_id)}")
+            command=self._builder().qstat(args=f"-x -f -F json {shlex.quote(job_id)}"),
+            as_user=as_user,
         )
         jobs = data.get("Jobs", {}) or {}
         raw = jobs.get(job_id) or (next(iter(jobs.values())) if jobs else {})
@@ -354,12 +518,22 @@ class OpenPBSDriver:
             exit_code=exit_code,
         )
 
-    def cancel(self, job_id: str) -> None:
-        self._run(self._builder().qdel(args=shlex.quote(job_id)))
+    def cancel(self, job_id: str, *, as_user: Optional[str] = None) -> None:
+        """
+        Delete a job, optionally as a named account rather than as this process.
+
+        Root on a PBS server host is a manager and can delete anyone's job, so a
+        caller acting for a peer passes the job's owner and PBS refuses anything that
+        owner could not delete itself. The local stub release passes nothing, because
+        there the caller is this cluster acting on its own queue.
+        """
+        self._run(
+            command=self._builder().qdel(args=shlex.quote(job_id)), as_user=as_user
+        )
 
     def annotate(self, job_id: str, note: str) -> None:
         self._run(
-            self._builder().qalter(
+            command=self._builder().qalter(
                 args=f"-W {shlex.quote(f'comment={note}')} {shlex.quote(job_id)}"
             )
         )
@@ -380,7 +554,9 @@ class OpenPBSDriver:
         not a yes.
         """
         try:
-            data = self._run_json(self._builder().qstat(args="-Q -f -F json"))
+            data = self._run_json(
+                command=self._builder().qstat(args="-Q -f -F json")
+            )
         except PBSCommandError as exc:
             logger.warning("cannot tell whether PBS is accepting work: %s", exc)
             return False
@@ -408,7 +584,7 @@ class OpenPBSDriver:
         builder = self._builder()
         safe = shlex.quote(parking)
         try:
-            self._run(builder.qstat(args=f"-Q -f {safe}"))
+            self._run(command=builder.qstat(args=f"-Q -f {safe}"))
             return
         except PBSCommandError:
             pass
@@ -417,7 +593,7 @@ class OpenPBSDriver:
             f"-c {shlex.quote(f'set queue {parking} enabled=True')}",
             f"-c {shlex.quote(f'set queue {parking} started=False')}",
         ):
-            self._run(builder.qmgr(args=directive))
+            self._run(command=builder.qmgr(args=directive))
 
     def install_intake_handler(self) -> None:
         """

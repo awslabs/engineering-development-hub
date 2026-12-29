@@ -37,9 +37,11 @@ if (Test-Path -Path "${EDHBootstrapAssetsFolder}\resume_completed_${instanceId}.
     exit 0
 }
 
-# --- 1. Heal the AD secure channel (reset tier; ODJ tier stubbed) -------------------------
+# --- 1. Heal the AD secure channel --------------------------------------------------------
 # resume_ad_heal.ps.j2 defines and invokes Invoke-SocaResumeAdHeal. Uses Log-Info/Log-Warning
-# and Get-Secret from common.ps.j2 (included above).
+# and Get-Secret from common.ps.j2 (included above). Its ODJ tier reboots to commit the join,
+# which re-runs this stub (<persist>true</persist>) because the completion marker below is
+# written only after the DCV steps.
 $ResumeHealLocal = "${EDHBootstrapAssetsFolder}\resume_ad_heal.ps1"
 Log-Info -Message "Downloading resume AD-heal from {{ context.get('/job/ResumeAdHealS3', '') }}"
 Invoke-SOCAAwsCli s3 cp "{{ context.get('/job/ResumeAdHealS3', '') }}" "$ResumeHealLocal"

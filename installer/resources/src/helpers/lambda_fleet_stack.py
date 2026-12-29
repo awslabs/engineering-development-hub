@@ -339,6 +339,7 @@ class LambdaFleetStack(NestedStack):
             cluster_id=self._cluster_id,
             database_name=database_name,
             get_lambda_runtime_version=self._get_lambda_runtime_version,
+            user_specified_variables=self._user_specified_variables,
         )
 
     # ------------------------------------------------------------------
@@ -456,6 +457,54 @@ class LambdaFleetStack(NestedStack):
         _secret_arn = self._directory_service_resource_setup.get(
             "service_account_secret_arn"
         )
+        # Present only when OTP join is enabled (ad_otp_authority self-gates,
+        # and it runs before this nested stack is constructed).
+        _otp_table = self.soca_resources.get("ad_otp_responses_table")
+
+        _statements = [
+            iam.PolicyStatement(
+                actions=["ec2:DescribeInstances"],
+                resources=["*"],
+            ),
+            iam.PolicyStatement(
+                actions=["ssm:SendCommand"],
+                resources=[
+                    f"arn:{Aws.PARTITION}:ssm:{_region}::document/AWS-RunShellScript",
+                ],
+            ),
+            iam.PolicyStatement(
+                actions=["ssm:SendCommand"],
+                resources=[
+                    f"arn:{Aws.PARTITION}:ec2:{_region}:{Aws.ACCOUNT_ID}:instance/*",
+                ],
+                conditions={
+                    "StringEquals": {
+                        "aws:ResourceTag/edh:ClusterId": _cluster_id,
+                        "aws:ResourceTag/edh:NodeType": "controller",
+                    }
+                },
+            ),
+            iam.PolicyStatement(
+                actions=[
+                    "logs:CreateLogGroup",
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents",
+                ],
+                resources=["*"],
+            ),
+            iam.PolicyStatement(
+                actions=["secretsmanager:GetSecretValue"],
+                resources=[f"{_secret_arn}"],
+            ),
+        ]
+        if _otp_table is not None:
+            _statements.append(
+                iam.PolicyStatement(
+                    sid="ReapOtpRows",
+                    actions=["dynamodb:Scan", "dynamodb:DeleteItem"],
+                    resources=[_otp_table.table_arn],
+                )
+            )
 
         _role = iam.Role(
             self,
@@ -467,44 +516,27 @@ class LambdaFleetStack(NestedStack):
             iam.Policy(
                 self,
                 "ADComputerCleanerPolicy",
-                statements=[
-                    iam.PolicyStatement(
-                        actions=["ec2:DescribeInstances"],
-                        resources=["*"],
-                    ),
-                    iam.PolicyStatement(
-                        actions=["ssm:SendCommand"],
-                        resources=[
-                            f"arn:{Aws.PARTITION}:ssm:{_region}::document/AWS-RunShellScript",
-                        ],
-                    ),
-                    iam.PolicyStatement(
-                        actions=["ssm:SendCommand"],
-                        resources=[
-                            f"arn:{Aws.PARTITION}:ec2:{_region}:{Aws.ACCOUNT_ID}:instance/*",
-                        ],
-                        conditions={
-                            "StringEquals": {
-                                "aws:ResourceTag/edh:ClusterId": _cluster_id,
-                                "aws:ResourceTag/edh:NodeType": "controller",
-                            }
-                        },
-                    ),
-                    iam.PolicyStatement(
-                        actions=[
-                            "logs:CreateLogGroup",
-                            "logs:CreateLogStream",
-                            "logs:PutLogEvents",
-                        ],
-                        resources=["*"],
-                    ),
-                    iam.PolicyStatement(
-                        actions=["secretsmanager:GetSecretValue"],
-                        resources=[f"{_secret_arn}"],
-                    ),
-                ],
+                statements=_statements,
             )
         )
+        # dynamodb:Scan on a CMK-encrypted table AccessDenies with a KMS
+        # error without kms:Decrypt. No-op on the AWS-managed fallback.
+        if _otp_table is not None:
+            _otp_cmk_arn = self._get_kms_key_id(
+                config_key_names=["Config.services.dynamodb.kms_key_id"],
+                allow_global_default=True,
+            )
+            if _otp_cmk_arn:
+                kms.Key.from_key_arn(
+                    self, "AdOtpResponsesTableKeyForCleaner", key_arn=_otp_cmk_arn
+                ).grant_decrypt(_role)
+
+        _environment = {
+            "EDH_CLUSTER_ID": _cluster_id,
+            "AD_SERVICE_ACCOUNT_SECRET_ARN": _secret_arn,
+        }
+        if _otp_table is not None:
+            _environment["EDH_OTP_TABLE"] = _otp_table.table_name
 
         _lambda = aws_lambda.Function(
             self,
@@ -521,10 +553,7 @@ class LambdaFleetStack(NestedStack):
             handler="ADComputerCleaner.lambda_handler",
             code=aws_lambda.Code.from_asset("../functions/ADComputerCleaner"),
             layers=[_l for _l in [self.soca_resources.get("boto3_layer")] if _l] or None,
-            environment={
-                "EDH_CLUSTER_ID": _cluster_id,
-                "AD_SERVICE_ACCOUNT_SECRET_ARN": _secret_arn,
-            },
+            environment=_environment,
             retry_attempts=0,
         )
 
@@ -583,7 +612,10 @@ class LambdaFleetStack(NestedStack):
             role=self.soca_resources["odcr_cleaner_lambda_role"],
             handler="ODCRCleaner.lambda_handler",
             code=aws_lambda.Code.from_asset("../functions/ODCRCleaner"),
-            environment={"EDH_CLUSTER_ID": _cluster_id},
+            environment={
+                "EDH_CLUSTER_ID": _cluster_id,
+                "EDH_ODCR_GRACE_PERIOD_SECONDS": "1800",
+            },
             layers=[
                 l
                 for l in [self.soca_resources.get("boto3_layer")]
@@ -609,7 +641,10 @@ class LambdaFleetStack(NestedStack):
             role=self.soca_resources["placement_group_cleaner_lambda_role"],
             handler="PlacementGroupCleaner.lambda_handler",
             code=aws_lambda.Code.from_asset("../functions/PlacementGroupCleaner"),
-            environment={"EDH_CLUSTER_ID": _cluster_id},
+            environment={
+                "EDH_CLUSTER_ID": _cluster_id,
+                "EDH_PG_GRACE_PERIOD_SECONDS": "1800",
+            },
             layers=[
                 l
                 for l in [self.soca_resources.get("boto3_layer")]

@@ -10,12 +10,64 @@ from decorators import private_api, feature_flag
 from models import db, VirtualDesktopSessions, VdiSavedImages
 import utils.aws.boto3_wrapper as utils_boto3
 from utils.cast import SocaCastEngine
+from utils.config import SocaConfig
 from utils.response import SocaResponse
 from utils.error import SocaError
+from utils.validators import Validators
 from utils.resume_orchestration import saved_desktops_enabled
 
 logger = logging.getLogger("soca_logger")
 client_ec2 = utils_boto3.get_boto(service_name="ec2").message
+
+BYTES_PER_GIB = 1073741824
+SAVED_IMAGE_QUOTA_STATES = ["available", "capturing", "resuming", "pending_capture"]
+
+
+def _quota_limit(key: str, default: int) -> int:
+    _value = SocaConfig(key=key).get_value(
+        default=str(default), allow_unknown_key=True
+    )
+    _cast = SocaCastEngine(data=_value.get("message", default)).cast_as(
+        expected_type=int
+    )
+    return _cast.get("message") if _cast.get("success") else default
+
+
+def _saved_images_quota_available(owner: str, additional_bytes: int):
+    _max_count = _quota_limit(
+        key="/configuration/FeatureFlags/VirtualDesktops/MaxSavedImagesPerUser",
+        default=5,
+    )
+    _max_gib = _quota_limit(
+        key="/configuration/FeatureFlags/VirtualDesktops/MaxSavedImagesTotalGiB",
+        default=500,
+    )
+
+    _rows = VdiSavedImages.query.filter(
+        VdiSavedImages.owner == owner,
+        VdiSavedImages.is_active == True,
+        VdiSavedImages.state.in_(SAVED_IMAGE_QUOTA_STATES),
+    )
+    _used_count = _rows.count()
+    _used_bytes = sum((_row.root_bytes or 0) for _row in _rows.all())
+
+    if Validators.is_int_greater_than(
+        value=_max_count, other=0
+    ) and Validators.is_int_greater_or_equal(value=_used_count, other=_max_count):
+        return SocaResponse(
+            success=False,
+            message=f"Saved desktop quota reached: {_used_count} of {_max_count} saved desktops. Delete one and try again.",
+        )
+
+    if Validators.is_int_greater_than(value=_max_gib, other=0):
+        _requested_gib = round((_used_bytes + additional_bytes) / BYTES_PER_GIB, 1)
+        if _requested_gib > _max_gib:
+            return SocaResponse(
+                success=False,
+                message=f"Saved desktop storage quota reached: {_requested_gib} GiB requested, {_max_gib} GiB allowed. Delete a saved desktop and try again.",
+            )
+
+    return SocaResponse(success=True, message=True)
 
 
 class SaveAndShutdown(Resource):
@@ -64,9 +116,15 @@ class SaveAndShutdown(Resource):
                 _sz = SocaCastEngine(v.get("Size", 0)).cast_as(expected_type=int)
                 if _sz.get("success"):
                     _root_gib += _sz.get("message")
-            _root_bytes = _root_gib * 1073741824
+            _root_bytes = _root_gib * BYTES_PER_GIB
         except Exception as err:
             logger.warning(f"Save & Shut Down: could not size volumes for {_iid}: {err}")
+
+        _quota = _saved_images_quota_available(
+            owner=_user, additional_bytes=_root_bytes
+        )
+        if _quota.get("success") is False:
+            return SocaError.GENERIC_ERROR(helper=_quota.get("message")).as_flask()
 
         # Preserve the AD computer object through the later termination so the resumed
         # clone can heal via a light secure-channel reset instead of a full re-provision.

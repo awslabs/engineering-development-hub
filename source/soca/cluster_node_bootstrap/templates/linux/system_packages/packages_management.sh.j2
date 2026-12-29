@@ -12,9 +12,9 @@ function packages_remove () {
 
   {% if context.get("/job/BaseOS") in ("amazonlinux2", "amazonlinux2023", "centos7", "rhel7") %}
     packages_exec_command yum remove -y "${@}"
-  {% elif context.get("/job/BaseOS") in ("amazonlinux2027", "rhel8", "rhel9", "rocky8", "rocky9") %}
+  {% elif context.get("/job/BaseOS") in ("amazonlinux2027", "rhel8", "rhel9", "rhel10", "rocky8", "rocky9", "rocky10") %}
     packages_exec_command dnf remove -y "${@}"
-  {% elif context.get("/job/BaseOS") in ("ubuntu2204","ubuntu2404") %}
+  {% elif context.get("/job/BaseOS") in ("ubuntu2204","ubuntu2404","ubuntu2604") %}
     export DEBIAN_FRONTEND=noninteractive
     packages_exec_command apt-get remove -y "${@}"
   {% endif %}
@@ -28,9 +28,9 @@ function packages_install () {
 
   {% if context.get("/job/BaseOS") in ("amazonlinux2", "amazonlinux2023", "centos7", "rhel7") %}
     packages_exec_command yum install -y "${@}"
-  {% elif context.get("/job/BaseOS") in ("amazonlinux2027", "rhel8", "rhel9", "rocky8", "rocky9") %}
+  {% elif context.get("/job/BaseOS") in ("amazonlinux2027", "rhel8", "rhel9", "rhel10", "rocky8", "rocky9", "rocky10") %}
     packages_exec_command dnf install -y "${@}"
-  {% elif context.get("/job/BaseOS") in ("ubuntu2204","ubuntu2404") %}
+  {% elif context.get("/job/BaseOS") in ("ubuntu2204","ubuntu2404","ubuntu2604") %}
     export DEBIAN_FRONTEND=noninteractive
     packages_exec_command apt-get install -y "${@}"
   {% endif %}
@@ -42,9 +42,50 @@ function packages_hold () {
     exit_fail "packages_hold - No package list specified. Exiting... "
   fi
 
-  {% if context.get("/job/BaseOS") in ("ubuntu2204","ubuntu2404") %}
+  {% if context.get("/job/BaseOS") in ("ubuntu2204","ubuntu2404","ubuntu2604") %}
     export DEBIAN_FRONTEND=noninteractive
-    packages_exec_command apt-mark hold "${@}"
+    # apt-mark exits non-zero if ANY name has no installed and no candidate
+    # version, so one metapackage a release dropped fails the whole call. Hold
+    # the ones apt can resolve and name the rest.
+    local _hold_resolvable=()
+    local _hold_skipped=()
+    local _hold_pkg
+    for _hold_pkg in "${@}"; do
+      if apt-cache policy -- "${_hold_pkg}" 2>/dev/null \
+           | grep -E '^[[:space:]]*(Installed|Candidate):' \
+           | grep -qv '(none)'; then
+        _hold_resolvable+=("${_hold_pkg}")
+      else
+        _hold_skipped+=("${_hold_pkg}")
+      fi
+    done
+    # Emptiness is tested through [*] rather than a count, because a bash
+    # array-length expansion opens a jinja comment and the template stops rendering.
+    if [[ -n "${_hold_skipped[*]}" ]]; then
+      log_warning "packages_hold - not present on {{ context.get("/job/BaseOS") }}, not held: ${_hold_skipped[*]}"
+    fi
+    if [[ -z "${_hold_resolvable[*]}" ]]; then
+      log_warning "packages_hold - none of the requested packages exist here, nothing held: ${*}"
+    else
+      packages_exec_command apt-mark hold "${_hold_resolvable[@]}"
+    fi
+  {% endif %}
+}
+
+function packages_available () {
+  # True when the package manager can resolve this name. packages_install is
+  # fatal after its retries, so a best-effort install must ask first.
+  if [[ $# -ne 1 ]]; then
+    exit_fail "packages_available - expects exactly one package name. Exiting..."
+  fi
+
+  {% if context.get("/job/BaseOS") in ("ubuntu2204","ubuntu2404","ubuntu2604") %}
+    packages_query_command policy -- "${1}" 2>/dev/null \
+      | grep -E '^[[:space:]]*(Installed|Candidate):' \
+      | grep -qv '(none)'
+  {% else %}
+    packages_query_command -q list --available --showduplicates "${1}" >/dev/null 2>&1 \
+      || verify_package_installed "${1}"
   {% endif %}
 }
 
@@ -54,9 +95,9 @@ function packages_install_file () {
     exit_fail "packages_install_file - No package files specified. Exiting..."
   fi
 
-  {% if context.get("/job/BaseOS") in ("amazonlinux2", "amazonlinux2023", "amazonlinux2027", "centos7", "rhel7", "rhel8", "rhel9", "rocky8", "rocky9") %}
+  {% if context.get("/job/BaseOS") in ("amazonlinux2", "amazonlinux2023", "amazonlinux2027", "centos7", "rhel7", "rhel8", "rhel9", "rhel10", "rocky8", "rocky9", "rocky10") %}
     packages_exec_command rpm -Uvh "${@}"
-  {% elif context.get("/job/BaseOS") in ("ubuntu2204","ubuntu2404") %}
+  {% elif context.get("/job/BaseOS") in ("ubuntu2204","ubuntu2404","ubuntu2604") %}
     export DEBIAN_FRONTEND=noninteractive
     packages_exec_command dpkg -i "${@}" || packages_exec_command apt-get -f install -y
   {% endif %}
@@ -68,10 +109,36 @@ function verify_package_installed () {
     exit_fail "verify_package_installed - No package list specified. Exiting... "
   fi
 
-  {% if context.get("/job/BaseOS") in ("amazonlinux2", "amazonlinux2023", "amazonlinux2027", "centos7", "rhel7", "rhel8", "rhel9", "rocky8", "rocky9") %}
+  {% if context.get("/job/BaseOS") in ("amazonlinux2", "amazonlinux2023", "amazonlinux2027", "centos7", "rhel7", "rhel8", "rhel9", "rhel10", "rocky8", "rocky9", "rocky10") %}
     rpm -q ${1} &> /dev/null && return 0 || return 1
-  {% elif context.get("/job/BaseOS") in ("ubuntu2204","ubuntu2404") %}
+  {% elif context.get("/job/BaseOS") in ("ubuntu2204","ubuntu2404","ubuntu2604") %}
     dpkg -s ${1} &>/dev/null && return 0 || return 1
+  {% endif %}
+}
+
+function verify_package_available () {
+  if [[ $# -eq 0 ]]; then
+    exit_fail "verify_package_available - No package specified. Exiting... "
+  fi
+
+  if [[ "${EDH_PACKAGES_METADATA_REFRESHED:-0}" -eq 0 ]]; then
+    log_info "Refreshing package metadata"
+    {% if context.get("/job/BaseOS") in ("ubuntu2204","ubuntu2404","ubuntu2604") %}
+      packages_generic_command update
+    {% else %}
+      packages_generic_command makecache
+    {% endif %}
+    
+    # ensure we don't re-run it for every package check
+    EDH_PACKAGES_METADATA_REFRESHED=1
+  fi
+
+  {% if context.get("/job/BaseOS") in ("amazonlinux2", "amazonlinux2023", "centos7", "rhel7") %}
+    yum -q list "${1}" &>/dev/null && return 0 || return 1
+  {% elif context.get("/job/BaseOS") in ("amazonlinux2027", "rhel8", "rhel9", "rhel10", "rocky8", "rocky9", "rocky10") %}
+    dnf -q list "${1}" &>/dev/null && return 0 || return 1
+  {% elif context.get("/job/BaseOS") in ("ubuntu2204","ubuntu2404","ubuntu2604") %}
+    apt-cache show "${1}" &>/dev/null && return 0 || return 1
   {% endif %}
 }
 
@@ -79,11 +146,23 @@ function packages_clean () {
   # Remove un-necessary packages
   {% if context.get("/job/BaseOS") in ("amazonlinux2", "amazonlinux2023", "centos7", "rhel7") %}
     packages_exec_command yum clean all
-  {% elif context.get("/job/BaseOS") in ("amazonlinux2027", "rhel8", "rhel9", "rocky8", "rocky9") %}
+  {% elif context.get("/job/BaseOS") in ("amazonlinux2027", "rhel8", "rhel9", "rhel10", "rocky8", "rocky9", "rocky10") %}
     packages_exec_command dnf clean all
-  {% elif context.get("/job/BaseOS") in ("ubuntu2204","ubuntu2404") %}
+  {% elif context.get("/job/BaseOS") in ("ubuntu2204","ubuntu2404","ubuntu2604") %}
     export DEBIAN_FRONTEND=noninteractive
     packages_exec_command apt-get clean
+  {% endif %}
+}
+
+function packages_query_command() {
+  # Read-only query wrapper. No retry loop: the caller branches on the exit
+  # code, so a non-zero answer is a result rather than a failure to retry.
+  {% if context.get("/job/BaseOS") in ("amazonlinux2", "amazonlinux2023", "centos7", "rhel7") %}
+    yum "${@}"
+  {% elif context.get("/job/BaseOS") in ("amazonlinux2027", "rhel8", "rhel9", "rhel10", "rocky8", "rocky9", "rocky10") %}
+    dnf "${@}"
+  {% elif context.get("/job/BaseOS") in ("ubuntu2204","ubuntu2404","ubuntu2604") %}
+    apt-cache "${@}"
   {% endif %}
 }
 
@@ -91,9 +170,9 @@ function packages_generic_command() {
   # generic wrapper for commands other than install/remove
   {% if context.get("/job/BaseOS") in ("amazonlinux2", "amazonlinux2023", "centos7", "rhel7") %}
     packages_exec_command yum "${@}"
-  {% elif context.get("/job/BaseOS") in ("amazonlinux2027", "rhel8", "rhel9", "rocky8", "rocky9") %}
+  {% elif context.get("/job/BaseOS") in ("amazonlinux2027", "rhel8", "rhel9", "rhel10", "rocky8", "rocky9", "rocky10") %}
     packages_exec_command dnf "${@}"
-  {% elif context.get("/job/BaseOS") in ("ubuntu2204","ubuntu2404") %}
+  {% elif context.get("/job/BaseOS") in ("ubuntu2204","ubuntu2404","ubuntu2604") %}
     export DEBIAN_FRONTEND=noninteractive
     packages_exec_command apt-get "${@}"
   {% endif %}

@@ -136,6 +136,25 @@
         },
         {
             "Action": [
+                "ds:DescribeDomainControllers",
+                "ds:DescribeLDAPSSettings",
+                "ds:DescribeRegions"
+            ],
+            "Resource": [
+                "arn:%%AWS_PARTITION%%:ds:*:%%AWS_ACCOUNT_ID%%:directory/*"
+            ],
+            "Effect": "Allow"
+        },
+        {
+            "Action": [
+                "ds:DescribeDirectories",
+                "ds:GetDirectoryLimits"
+            ],
+            "Resource": "*",
+            "Effect": "Allow"
+        },
+        {
+            "Action": [
                 "s3:GetObject",
                 "s3:ListBucket",
                 "s3:PutObject",

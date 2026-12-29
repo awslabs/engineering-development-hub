@@ -47,20 +47,20 @@ class ListLoginNodes(Resource):
         tags:
           - Login Nodes
         summary: List all running login node instances
-        description: Retrieve full EC2 instance details for all running login nodes in the SOCA cluster
+        description: Retrieve full EC2 instance details for all running login nodes in the EDH cluster
         parameters:
           - name: X-EDH-USER
             in: header
             schema:
               type: string
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
           - name: X-EDH-TOKEN
             in: header
             schema:
               type: string
             required: true
-            description: SOCA authentication token
+            description: EDH authentication token
         responses:
           '200':
             description: Login node instances retrieved successfully
@@ -105,7 +105,7 @@ class ListLoginNodes(Resource):
                       type: string
                       example: "AWS API error"
         """
-        logger.debug("Fetching all Login Nodes IPs for your SOCA environment")
+        logger.debug("Fetching all Login Nodes IPs for your EDH environment")
         user = request.headers.get("X-EDH-USER")
         if user is None:
             return SocaError.CLIENT_MISSING_HEADER(header="X-EDH-USER").as_flask()

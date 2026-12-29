@@ -61,7 +61,7 @@ DEPLOYMENT
 
 Packaged + deployed by CDK (cdk_construct.py). Required env vars:
 
-  EDH_CLUSTER_ID            cluster identifier (e.g. edh-dcvhs10b)
+  EDH_CLUSTER_ID            cluster identifier
   EDH_VALKEY_ENDPOINT       Valkey hostname (host portion only)
   EDH_VALKEY_PORT           Valkey port (default 6379)
   EDH_VALKEY_CACHE_NAME     ElastiCache cache name (SigV4 IAM signing target)
@@ -168,8 +168,10 @@ def _get_redis():
         port=VALKEY_PORT,
         protocol=3,
         ssl=True,
-        ssl_cert_reqs=None,  # ElastiCache uses an AWS-managed cert chain not in
-                             # the default Python trust store; auth is IAM SigV4.
+        # No ssl_ca_certs: redis-py builds the context from
+        # ssl.create_default_context(), which loads the system trust store.
+        ssl_cert_reqs="required",
+        ssl_check_hostname=True,
         decode_responses=False,
         credential_provider=_ElastiCacheIAMProvider(
             VALKEY_CACHE_NAME, VALKEY_USER, AWS_REGION

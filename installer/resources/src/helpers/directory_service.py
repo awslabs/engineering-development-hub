@@ -23,6 +23,85 @@ import logging
 logger = logging.getLogger("soca_logger")
 
 
+def _validate_ldap_transport(scope, get_config_key) -> None:
+    """Reject bind settings that cannot work, before anything is deployed.
+
+    The bind itself is probed on the controller with `edhctl ad verify bind`:
+    the installer has no python-ldap and frequently no route to the directory,
+    so a bind attempt here would report a false failure.
+    """
+    _auth_method = get_config_key(
+        key_name="Config.directoryservice.ldap_auth_method",
+        expected_type=str,
+        required=False,
+        default="auto",
+    )
+    _endpoint = get_config_key(
+        key_name="Config.directoryservice.existing_active_directory.endpoint",
+        expected_type=str,
+        required=False,
+        default=None,
+    )
+    _tls_verify = get_config_key(
+        key_name="Config.directoryservice.ldap_tls_verify",
+        expected_type=str,
+        required=False,
+        default="demand",
+    )
+    _ca_pem = get_config_key(
+        key_name="Config.directoryservice.ldap_tls_ca_pem",
+        expected_type=str,
+        required=False,
+        default=None,
+    )
+    _ca_file = get_config_key(
+        key_name="Config.directoryservice.ldap_tls_ca_file",
+        expected_type=str,
+        required=False,
+        default=None,
+    )
+
+    _secure = bool(_endpoint) and _endpoint.startswith("ldaps://")
+
+    if _auth_method == "gssapi" and _secure:
+        logger.fatal(
+            "ldap_auth_method gssapi needs an ldap:// endpoint: Active Directory refuses a SASL security layer inside TLS. Kerberos already encrypts the connection."
+        )
+        sys.exit(1)
+
+    if _secure and _tls_verify == "demand" and not (_ca_pem or _ca_file):
+        logger.fatal(
+            "ldap_tls_verify demand needs ldap_tls_ca_pem or ldap_tls_ca_file. Supply the directory's CA, or set ldap_tls_verify to never to accept an unverified certificate."
+        )
+        sys.exit(1)
+
+    # Parameter Store standard tier caps a value at 4096 characters, and the
+    # key is published there, so a larger PEM fails during the deploy instead.
+    if _ca_pem and len(_ca_pem) > 4096:
+        logger.fatal(
+            f"ldap_tls_ca_pem is {len(_ca_pem)} characters and the configuration store accepts 4096. Supply the root CA on its own rather than a chain, or write it to the node image and point ldap_tls_ca_file at it."
+        )
+        sys.exit(1)
+
+    if _ca_pem and "BEGIN CERTIFICATE" not in _ca_pem:
+        logger.fatal(
+            "ldap_tls_ca_pem does not look like a PEM certificate: no BEGIN CERTIFICATE line. Supply the PEM text, or use ldap_tls_ca_file for a path on the node."
+        )
+        sys.exit(1)
+
+    if _auth_method == "simple" and not _secure:
+        logger.warning(
+            "ldap_auth_method simple over ldap:// sends the service account password unprotected, and a directory that requires signing will refuse it. gssapi needs no certificate."
+        )
+
+    scope.directory_service_resource_setup["ldap_auth_method"] = _auth_method
+    if _ca_pem:
+        scope.directory_service_resource_setup["ldap_tls_ca_pem"] = _ca_pem
+    if _ca_file:
+        scope.directory_service_resource_setup["ldap_tls_ca_file"] = _ca_file
+    scope.directory_service_resource_setup["ldap_tls_verify"] = _tls_verify
+
+
 def directory_service(
     scope,
     *,
@@ -61,20 +140,30 @@ def directory_service(
         logger.info(
             "Using existing Active Directory. Retrieving specified configuration"
         )
+        # Optional: unset means reach the directory through the endpoint, which
+        # a domain name resolves across every controller. FSx for NetApp ONTAP
+        # is the one consumer that needs addresses, and filesystems.py fails
+        # with its own message when they are missing.
         scope.directory_service_resource_setup["domain_controller_ips"] = (
             get_config_key(
                 key_name="Config.directoryservice.existing_active_directory.dc_ips",
-                required=True,
+                required=False,
+                default=None,
                 expected_type=list,
             )
         )
 
         logger.info("Retrieving specific AD Service Account User/Password")
-        _ad_service_account_secret = get_config_key(
-            key_name="Config.directoryservice.existing_active_directory.service_account_secret_name_arn",
-            required=True,
-            expected_type=str,
+        _ad_service_account_secret = scope.directory_service_resource_setup.get(
+            "service_account_secret_arn"
         )
+        if not _ad_service_account_secret:
+            logger.fatal(
+                "Config.directoryservice.existing_active_directory."
+                "service_account_secret_name_arn is required when the provider is "
+                "existing_active_directory."
+            )
+            sys.exit(1)
         _ad_service_account_credentials = (
             secretsmanager_helper.retrieve_secret_value(
                 secret_id=_ad_service_account_secret,
@@ -96,6 +185,8 @@ def directory_service(
                 f"Unable to retrieve username/password for the service account. Please check the secret provided on {_ad_service_account_secret}"
             )
             sys.exit(1)
+
+        _validate_ldap_transport(scope=scope, get_config_key=get_config_key)
 
     elif (
         scope.directory_service_resource_setup.get("provider") == "existing_openldap"

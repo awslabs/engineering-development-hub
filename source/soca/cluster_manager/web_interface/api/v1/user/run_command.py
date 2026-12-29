@@ -28,8 +28,8 @@ client_ec2 = utils_boto3.get_boto(service_name="ec2").message
 
 
 class RunRemoteCommand(Resource):
-    @feature_flag(flag_name="RUN_REMOTE_COMMAND", mode="api")
     @private_api
+    @feature_flag(flag_name="RUN_REMOTE_COMMAND", mode="api")
     def post(self):
         """
         Execute remote command as user on the SOCA controller
@@ -48,7 +48,7 @@ class RunRemoteCommand(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username to execute command as
+            description: EDH username to execute command as
             example: user.name
         requestBody:
           required: true

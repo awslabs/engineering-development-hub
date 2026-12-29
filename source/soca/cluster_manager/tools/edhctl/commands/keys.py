@@ -726,7 +726,7 @@ def _label(row: dict) -> str:
                      otherwise show as a bare UUID with nothing beside it
       edh:Component  set on some EDH keys (AIAssist), absent on others
       description    EDH writes a good one ("CMK for the DCV high-scale gateway
-                     TLS cert secret (edh-dcvtls1)"), so it is the fallback
+                     TLS cert secret (<cluster>)"), so it is the fallback
                      rather than nothing. Truncated here; full text in --verbose
 
     A key EDH could not read has none of those, because they all come from a

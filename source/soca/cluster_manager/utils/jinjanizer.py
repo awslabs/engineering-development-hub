@@ -44,6 +44,18 @@ def _ps_quote(value):
     return Markup("'" + str(_finalize_canonical(value)).replace("'", "''") + "'")
 
 
+def _string_template_environment() -> SandboxedEnvironment:
+    """
+    Sandboxed environment for templates stored as strings (e.g. target node user data).
+    sh_quote / ps_quote are registered so templates can quote values coming from users:
+    `echo {{ pubkey | sh_quote }}`.
+    """
+    _env = SandboxedEnvironment()
+    _env.filters["sh_quote"] = _sh_quote
+    _env.filters["ps_quote"] = _ps_quote
+    return _env
+
+
 class SocaJinja2Renderer:
     """
     Class for rendering Jinja2 templates from strings.
@@ -52,7 +64,9 @@ class SocaJinja2Renderer:
     @staticmethod
     def validate_template(data: str):
         try:
-            SandboxedEnvironment().parse(data)
+            # Compile (not only parse) in the environment used to render, so an unknown
+            # filter is reported when the template is saved rather than when a node launches.
+            _string_template_environment().from_string(data)
             return SocaResponse(success=True, message="Template syntax is valid")
         except TemplateSyntaxError as err:
             return SocaError.JINJA_GENERATOR_ERROR(
@@ -68,7 +82,7 @@ class SocaJinja2Renderer:
                 helper=f"Unable to cast {variables} as dict. Verify format"
             )
         try:
-            template = SandboxedEnvironment().from_string(data)
+            template = _string_template_environment().from_string(data)
             _rendered_user_data = template.render(**variables)
             return SocaResponse(success=True, message=_rendered_user_data)
         except TemplateSyntaxError as err:

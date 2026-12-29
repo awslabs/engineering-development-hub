@@ -12,6 +12,7 @@ import botocore
 import re
 
 from botocore.exceptions import ClientError
+from datetime import datetime, timezone
 from typing import Literal, Optional
 
 import utils.aws.boto3_wrapper as utils_boto3
@@ -28,6 +29,13 @@ from utils.validators import Validators
 
 client_ec2 = utils_boto3.get_boto(service_name="ec2").message
 client_service_quotas = utils_boto3.get_boto(service_name="service-quotas").message
+
+# Error codes meaning EC2 has no such reservation, as opposed to a lookup that
+# could not be completed.
+CAPACITY_RESERVATION_ABSENT = (
+    "InvalidCapacityReservationId.NotFound",
+    "InvalidCapacityReservationId.Malformed",
+)
 
 
 def _installed_boto3_version() -> str:
@@ -73,6 +81,12 @@ def create_placement_group(
                     "Tags": [
                         {"Key": "edh:ClusterId", "Value": _cluster_id},
                         {"Key": "edh:AssociatedStackId", "Value": group_name},
+                        # The API returns no creation time for a placement group,
+                        # so the cleaner reads its age from this tag.
+                        {
+                            "Key": "edh:CreatedOn",
+                            "Value": datetime.now(timezone.utc).isoformat(),
+                        },
                     ],
                 },
             ],
@@ -298,12 +312,50 @@ def describe_capacity_reservations(capacity_reservation_ids: list[str]) -> SocaR
         )
         return SocaResponse(success=True, message=_describe_capacity_reservations)
     except botocore.exceptions.ClientError as e:
+        # An id EC2 has no record of is an answer, not a failure: report it as
+        # an empty result so a caller can tell it from a throttle or a denial.
+        if e.response.get("Error", {}).get("Code") in CAPACITY_RESERVATION_ABSENT:
+            logger.info(
+                f"No capacity reservation found for {capacity_reservation_ids}"
+            )
+            return SocaResponse(success=True, message={"CapacityReservations": []})
         return SocaError.GENERIC_ERROR(
             helper=f"ClientError: Unable to describe_capacity_reservations for {capacity_reservation_ids} due to {e}"
         )
     except Exception as e:
         return SocaError.GENERIC_ERROR(
             helper=f"Unable to run describe_capacity_reservations due to {e}"
+        )
+
+
+@soca_cache(prefix="edh:webui:aws:ec2:list_capacity_reservations", ttl=15)
+def list_capacity_reservations(states: list[str] = None) -> SocaResponse:
+    """Every capacity reservation in this account and region, paginated.
+
+    message=list of CapacityReservation dicts. Unlike
+    describe_capacity_reservations this takes no ids, so it also returns the
+    ones an admin created outside EDH, which are exactly the ones an admin
+    binds to a capacity group or a pool.
+    """
+    logger.info(f"List Capacity Reservations for {states}")
+    _filters = (
+        [{"Name": "state", "Values": states}]
+        if Validators.is_list_not_empty(value=states)
+        else []
+    )
+    try:
+        _rows = []
+        _paginator = client_ec2.get_paginator("describe_capacity_reservations")
+        for _page in _paginator.paginate(Filters=_filters):
+            _rows.extend(_page.get("CapacityReservations", []))
+        return SocaResponse(success=True, message=_rows)
+    except botocore.exceptions.ClientError as e:
+        return SocaError.GENERIC_ERROR(
+            helper=f"ClientError: Unable to list_capacity_reservations due to {e}"
+        )
+    except Exception as e:
+        return SocaError.GENERIC_ERROR(
+            helper=f"Unable to run list_capacity_reservations due to {e}"
         )
 
 
@@ -336,10 +388,16 @@ def describe_security_groups(security_groups_ids: list[str]) -> SocaResponse:
 def describe_images(
     image_ids: list,
     filters: list = [{"Name": "state", "Values": ["available"]}],
+    owners: Optional[list] = None,
 ) -> SocaResponse:
-    logger.info(f"Retrieving information about AMI {image_ids} with filters {filters}")
+    logger.info(
+        f"Retrieving information about AMI {image_ids} with filters {filters} owners {owners}"
+    )
     try:
-        ami_info = client_ec2.describe_images(ImageIds=image_ids, Filters=filters)
+        _request = {"ImageIds": image_ids, "Filters": filters}
+        if owners:
+            _request["Owners"] = owners
+        ami_info = client_ec2.describe_images(**_request)
         logger.debug(f"AMI info: {ami_info}")
         return SocaResponse(success=True, message=ami_info)
     except botocore.exceptions.ClientError as e:
@@ -350,6 +408,160 @@ def describe_images(
         return SocaError.GENERIC_ERROR(
             helper=f"Unable to run describe_images due to {e}"
         )
+
+
+ALLOWED_AMI_OWNERS_KEY = "/configuration/Images/AllowedAmiOwners"
+DEFAULT_ALLOWED_AMI_OWNERS = ["amazon", "aws-marketplace"]
+
+
+def describe_trusted_image(image_id: str) -> SocaResponse:
+    """describe_images for an image owned by this account or an AllowedAmiOwners entry, or a CustomAMIMap default."""
+    _get_owners = SocaConfig(key=ALLOWED_AMI_OWNERS_KEY).get_value(
+        return_as=list, default=DEFAULT_ALLOWED_AMI_OWNERS
+    )
+    if _get_owners.get("success") is False:
+        return SocaError.GENERIC_ERROR(
+            helper=f"Unable to read {ALLOWED_AMI_OWNERS_KEY} due to {_get_owners.get('message')}"
+        )
+    _get_ami_map = SocaConfig(key="/configuration/CustomAMIMap").get_value(
+        return_as=dict, default={}
+    )
+    if _get_ami_map.get("success") is False:
+        return SocaError.GENERIC_ERROR(
+            helper=f"Unable to read CustomAMIMap due to {_get_ami_map.get('message')}"
+        )
+    _default_amis = [
+        _ami
+        for _by_os in (_get_ami_map.get("message") or {}).values()
+        if Validators.is_dict(value=_by_os)
+        for _ami in _by_os.values()
+    ]
+    _owners = None
+    if image_id not in _default_amis:
+        _owners = ["self"] + [
+            _owner for _owner in (_get_owners.get("message") or []) if _owner != "self"
+        ]
+    _get_image = describe_images(image_ids=[image_id], owners=_owners)
+    if _get_image.get("success") is False:
+        return _get_image
+    if not _get_image.get("message").get("Images"):
+        return SocaError.GENERIC_ERROR(
+            helper=f"{image_id} is not available or its owner is not in {ALLOWED_AMI_OWNERS_KEY}"
+        )
+    return _get_image
+
+
+@soca_cache(prefix="edh:webui:aws:ec2:search_images:v2", ttl=300)
+def search_images(
+    name_contains: str = "",
+    limit: int = 50,
+    platform: str = None,
+    include_backup_images: bool = False,
+) -> SocaResponse:
+    """List AMIs this account OWNS, newest first, for the admin stack picker.
+
+    Deliberately scoped to Owners=['self'] and nothing else. The tempting
+    wider scope is unusable: in this account describe_images with
+    --executable-users self (own plus everything explicitly shared with the
+    account) returns 10151 images, which is not a list any UI can present. An
+    AMI shared from another account is therefore registered by ID, not browsed,
+    which is also the only way to reach a Marketplace or SSM-alias image.
+
+    Owned images are a different size entirely -- 189 in this account -- so the
+    whole owned set is fetched and filtered here rather than paged through the
+    API. The limit is a response cap, not a correctness boundary: results are
+    sorted newest-first BEFORE truncation, so a cap never hides the image an
+    admin just built.
+
+    AwsBackup_* images are excluded by default. They dominate the owned set in
+    a real account -- 171 of the 189 here -- and an AWS Backup artifact is
+    never what an admin is registering as a software stack. The count of what
+    was excluded is returned rather than swallowed, so the filter is visible
+    and reversible instead of looking like missing data.
+
+    name_contains is matched case-insensitively against both Name and
+    Description, because an AMI built by a pipeline often carries the useful
+    words in only one of them.
+
+    Cached for 5 minutes, not the hour used for describe_images: an AMI's
+    properties are immutable but the SET of owned AMIs changes whenever anyone
+    builds one, and an admin who just created an image expects to find it.
+    """
+    logger.info(
+        f"Searching owned AMIs name_contains={name_contains!r} "
+        f"platform={platform!r} limit={limit} "
+        f"include_backup_images={include_backup_images}"
+    )
+    try:
+        _filters = [{"Name": "state", "Values": ["available"]}]
+        _platform_cast = SocaCastEngine(data=platform).cast_as(expected_type=str)
+        _platform = _platform_cast.message.lower() if _platform_cast.success else ""
+        if platform:
+            # EC2's "platform" filter only has the value "windows"; a Linux
+            # image has no Platform key at all, so Linux cannot be filtered
+            # server-side and is handled below.
+            if _platform == "windows":
+                _filters.append({"Name": "platform", "Values": ["windows"]})
+
+        _images = []
+        _paginator = client_ec2.get_paginator("describe_images")
+        for _page in _paginator.paginate(Owners=["self"], Filters=_filters):
+            _images.extend(_page.get("Images", []))
+
+        _total_owned = len(_images)
+
+        if platform and _platform == "linux":
+            _images = [_i for _i in _images if not _i.get("Platform")]
+
+        _backup_count = sum(
+            1 for _i in _images if (_i.get("Name") or "").startswith("AwsBackup_")
+        )
+        if not include_backup_images:
+            _images = [
+                _i
+                for _i in _images
+                if not (_i.get("Name") or "").startswith("AwsBackup_")
+            ]
+
+        _needle = (name_contains or "").strip().lower()
+        if _needle:
+            _images = [
+                _i
+                for _i in _images
+                if _needle in (_i.get("Name") or "").lower()
+                or _needle in (_i.get("Description") or "").lower()
+            ]
+
+        # Newest first, then truncate, so the cap drops the oldest rather than
+        # an arbitrary slice.
+        _images.sort(key=lambda _i: _i.get("CreationDate") or "", reverse=True)
+        _total = len(_images)
+        _cap_cast = SocaCastEngine(data=limit).cast_as(expected_type=int)
+        _cap = max(1, min(_cap_cast.message, 200)) if _cap_cast.success else 50
+        _returned = _images[:_cap]
+        _truncated = Validators.is_list_length_lower_than(
+            value=_returned, number=_total
+        )
+
+        return SocaResponse(
+            success=True,
+            message={
+                "total_owned": _total_owned,
+                "backup_images": _backup_count,
+                "backup_excluded": 0 if include_backup_images else _backup_count,
+                "total_matched": _total,
+                "returned": _returned,
+                # So a consumer can say "50 of 300" rather than presenting the
+                # matched count as though every row were on the page.
+                "truncated": _truncated,
+            },
+        )
+    except botocore.exceptions.ClientError as e:
+        return SocaError.GENERIC_ERROR(
+            helper=f"ClientError: Unable to search owned AMIs due to {e}"
+        )
+    except Exception as e:
+        return SocaError.GENERIC_ERROR(helper=f"Unable to run search_images due to {e}")
 
 
 @soca_cache(prefix="edh:webui:aws:ec2:is_ebs_optimized")
@@ -796,6 +1008,47 @@ def classify_quota_gate(response) -> dict:
         "unavailable": False,
         "skip_reason": quota_check_skip_reason(response),
     }
+
+
+def refuse_on_exhausted_ladder(
+    gate_verdicts, ungated_candidates=None, already_served: bool = False
+) -> SocaResponse:
+    """Whether a laddered launch should refuse NOW on an exhausted quota.
+
+    message is the boolean verdict, and success is always True: this reads its
+    arguments and nothing else, so it has no failure mode. The caller tests
+    message, not success.
+
+    Exists for the same reason classify_quota_gate does, one function above:
+    inlined in the create handler this decision needed a request context, a
+    user and a software stack to reach, so the only test possible asserted on
+    the SHAPE of the source -- and a defect reached review through that gap.
+
+    `gate_verdicts` are the per-shape answers, one for each shape the gate was
+    ASKED about, each None meaning that shape has headroom.
+
+    `ungated_candidates` are the shapes it was NEVER asked about. That list is
+    why this is not simply all(). The gate tests ONE lifecycle, and a group
+    carrying any on-demand rung is gated on-demand, so its spot rungs get no
+    verdict at all -- and spot draws a separate quota. Refusing because every
+    on-demand rung is exhausted therefore denied a desktop the cold walk could
+    still have placed on spot.
+
+    True only when nothing has been served from the pool, the gate was asked
+    about at least one shape, every answer it gave was a refusal, and no
+    un-gated shape remains to try.
+    """
+    if already_served:
+        return SocaResponse(success=True, message=False)
+    if ungated_candidates:
+        return SocaResponse(success=True, message=False)
+    _verdicts = list(gate_verdicts or [])
+    if not _verdicts:
+        return SocaResponse(success=True, message=False)
+    return SocaResponse(
+        success=True, message=all(_v is not None for _v in _verdicts)
+    )
+
 
 # Two families have no Spot counterpart in Service Quotas: HPC and High Memory.
 # A Spot request for one of those has no quota to check, which is a real answer

@@ -46,9 +46,12 @@ from helpers import (
     security_groups as security_groups_helper,
     user_data as user_data_helper,
     aoss as aoss_helper,
+    boto3_wrapper as boto3_helper,
     ec2 as ec2_helper,
 )
+from helpers.ami_launch_probe import PROBE_REJECTED
 from helpers.installer.install_model import base_os_role_target
+from helpers.installer.install_model import AcmeMode, acme_requested_names
 import pathlib
 import logging
 
@@ -56,6 +59,97 @@ import logging
 # Note: cdk_construct.py is called via `cdk` CLI and not via install_soca.py, so we can't inherit the default logger and must create a new one
 
 logger = logging.getLogger("soca_logger")
+
+# The policy to build the listener with when the configured one is not offered.
+# Classical, and available in every region and partition.
+_ALB_TLS_POLICY_FALLBACK = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+
+
+def _offered_alb_tls_policy(
+    policy_name: str,
+    profile_name: str = None,
+    region_name: str = None,
+) -> str:
+    """The configured TLS policy, or the classical fallback when unavailable.
+
+    CreateListener answers SSLPolicyNotFound for a policy the region does not
+    offer, and an IAM or SCP condition key restricting allowed security
+    policies produces the same failure in a region that does. Either one fails
+    the install, and since no stack update is ever performed that means a
+    teardown and reinstall rather than a fix.
+
+    Downgrading instead of failing is the recoverable direction: the listener
+    policy is settable on a running cluster with 'edhctl crypto set', so an
+    install that fell back can be corrected without a reinstall, while a failed
+    install cannot be corrected at all. 'edhctl crypto report' shows the
+    listener as classical with the regional replacement named.
+
+    An unreadable catalog keeps the configured value. The permission needed is
+    the same service the listener is about to be created in, so a read failure
+    is more likely transient than a real absence, and silently weakening the
+    policy on a guess is worse than letting the deploy report the truth.
+    """
+    if policy_name == _ALB_TLS_POLICY_FALLBACK:
+        return policy_name
+
+    try:
+        _elbv2_client = boto3_helper.get_boto(
+            service_name="elbv2",
+            profile_name=profile_name,
+            region_name=region_name,
+        )
+        # Paginated: AWS keeps adding predefined policies, and a configured
+        # one past the first page would read as not offered.
+        _offered = set()
+        _paginator = _elbv2_client.get_paginator("describe_ssl_policies")
+        for _page in _paginator.paginate(LoadBalancerType="application"):
+            for _policy in _page.get("SslPolicies", []):
+                _offered.add(_policy.get("Name"))
+    except Exception as _err:
+        logger.warning(
+            f"Could not list the TLS security policies this region offers "
+            f"({_err}). Building the listener with the configured "
+            f"{policy_name}."
+        )
+        return policy_name
+
+    if policy_name in _offered:
+        return policy_name
+
+    logger.warning(
+        f"TLS security policy {policy_name} is not offered for application "
+        f"load balancers in {region_name}. Building the listener with "
+        f"{_ALB_TLS_POLICY_FALLBACK} instead. Run 'edhctl crypto list "
+        f"--policies' for what this region offers and 'edhctl crypto set' to "
+        f"change it."
+    )
+    return _ALB_TLS_POLICY_FALLBACK
+
+
+def _controller_tls_cert_policy(scope) -> typing.Optional[iam.ManagedPolicy]:
+    """The one managed policy holding every certificate grant on the controller.
+
+    Kept out of the controller role's inline policies, which share a 10,240
+    character limit that the role is already close to.
+    """
+    _existing = scope.soca_resources.get("controller_tls_cert_policy")
+    if _existing is not None:
+        return _existing
+    _ctrl_role = scope.soca_resources.get("controller_role")
+    if _ctrl_role is None:
+        logger.warning(
+            "controller_role is not available; edhctl cert commands will fail "
+            "with AccessDenied until the certificate grants are attached"
+        )
+        return None
+    _policy = iam.ManagedPolicy(
+        scope,
+        "ControllerTlsCertPolicy",
+        description="TLS certificate management for the cluster endpoints",
+        roles=[_ctrl_role],
+    )
+    scope.soca_resources["controller_tls_cert_policy"] = _policy
+    return _policy
 
 
 def dcv_infrastructure(
@@ -284,12 +378,11 @@ def dcv_infrastructure(
             )
         )
 
-        if not _dcv_default_ami:
-            # Fail here rather than booting a host whose user_data then exit_fails on an
-            # unsupported DCV OS.
+        if not _dcv_selected_instance:
             raise ValueError(
-                f"No {_dcv_base_os} AMI found for {_dcv_selected_arch} in "
-                f"{user_specified_variables.region}, needed to deploy {_dcv_node_type}"
+                f"No {_dcv_base_os} instance available for {_dcv_selected_arch} in "
+                f"{user_specified_variables.region}, needed to deploy {_dcv_node_type}. "
+                f"Set {_dcv_config}.instance_type to a type the region offers."
             )
 
         # Allow for AMI override in the config by DCV function type
@@ -298,6 +391,42 @@ def dcv_infrastructure(
             expected_type=str,
             required=False,  # Fallback to default if needed
             default=_dcv_default_ami,
+        )
+
+        # Checked after the override, which can supply an AMI the region map lacks.
+        if not _dcv_desired_ami:
+            raise ValueError(
+                f"No {_dcv_base_os} AMI found for {_dcv_selected_arch} in "
+                f"{user_specified_variables.region}, needed to deploy {_dcv_node_type}. "
+                f"Add one to installer/region_map.d or set {_dcv_config}.ami.{_dcv_selected_arch}."
+            )
+
+        # The override above can name an AMI select_best_instance() never probed,
+        # which is the path the reported gateway failure took.
+        _dcv_root_device_name: str = scope.return_ebs_volume_name(
+            base_os=_dcv_base_os
+        )
+        _dcv_configured_volume_size: int = get_config_key(
+            key_name=f"{_dcv_config}.volume_size",
+            expected_type=int,
+        )
+        _dcv_ami_probe = scope.probe_instance_against_ami(
+            instance_type=_dcv_selected_instance,
+            image_id=_dcv_desired_ami,
+            region=user_specified_variables.region,
+            root_device_name=_dcv_root_device_name,
+            volume_size=_dcv_configured_volume_size,
+        )
+        if _dcv_ami_probe.get("verdict") == PROBE_REJECTED:
+            raise ValueError(
+                f"AMI {_dcv_desired_ami} cannot launch on {_dcv_selected_instance}, "
+                f"needed to deploy {_dcv_node_type} ({_dcv_ami_probe.get('code')}: "
+                f"{_dcv_ami_probe.get('message')}). Set {_dcv_config}.instance_type to a "
+                f"type this AMI permits, or {_dcv_config}.ami.{_dcv_selected_arch} to a "
+                f"different image."
+            )
+        _dcv_volume_size: int = (
+            _dcv_ami_probe.get("volume_size") or _dcv_configured_volume_size
         )
 
         logger.debug(
@@ -401,16 +530,11 @@ def dcv_infrastructure(
             role=scope.soca_resources[f"{_dcv_node_type}_role"],
             block_devices=[
                 ec2.BlockDevice(
-                    device_name=scope.return_ebs_volume_name(
-                        base_os=_dcv_base_os
-                    ),
+                    device_name=_dcv_root_device_name,
                     volume=ec2.BlockDeviceVolume(
                         ebs_device=ec2.EbsDeviceProps(
                             encrypted=True,
-                            volume_size=get_config_key(
-                                key_name=f"{_dcv_config}.volume_size",
-                                expected_type=int,
-                            ),
+                            volume_size=_dcv_volume_size,
                             volume_type=_volume_type,
                         )
                     ),
@@ -453,7 +577,14 @@ def dcv_infrastructure(
         # Both broker and gateway are backend compute; only the
         # public-facing frontend NLB lives in public subnets (see
         # _inet_facing branch below). Compute always private.
-        _subnet_type = ec2_helper.private_subnet_type(scope.soca_resources["vpc"])
+        #
+        # Pinned to the operator's subnets: the backend NLB below is built
+        # from that same list, so a target in any other AZ reads
+        # Target.NotInUse.
+        _subnet_selection = ec2_helper.private_subnet_type_selection(
+            scope.soca_resources["vpc"],
+            user_specified_variables=user_specified_variables,
+        )
 
         # Target capacity for the ASG once the cdk_completed sentinel
         # is set. Until then, the ASG stays at 0/0 and the
@@ -485,7 +616,7 @@ def dcv_infrastructure(
                 max_capacity=_dcv_max_count,
                 min_capacity=0,
                 desired_capacity=0,
-                vpc_subnets=ec2.SubnetSelection(subnet_type=_subnet_type),
+                vpc_subnets=_subnet_selection,
             )
         )
         Annotations.of(scope.soca_resources[f"{_dcv_node_type}_asg"]).acknowledge_warning(
@@ -890,12 +1021,561 @@ def dcv_infrastructure(
                 "DCV self-signed CA (clustering still works)"
             )
 
+    # ---------------- Operator-provided gateway TLS cert (never stack-owned) --
+    # The cluster stack NEVER creates the ACM certificate (design Decision 3):
+    # a DNS-validated ACM cert resource would block/rollback the deploy if the
+    # domain isn't ready, and teardown would delete a long-lived cert. The stack
+    # owns the CONSUME + AUTOMATION side for every provider on every cluster, so
+    # the provider is changed with `edhctl config set`, never a reinstall.
+    # Cert provider selector. The gateway ALWAYS serves TLS; this picks WHERE the
+    # cert comes from, it does not toggle TLS on/off.
+    #   self_signed  -- gateway self-signs (untrusted); the secret stays empty
+    #   acm          -- ACM exportable cert; deploy-time export + EventBridge
+    #                   auto-renew. acm_certificate_arn MAY be deferred and set
+    #                   post-deploy via `edhctl cert set --from-acm` (the ARN is
+    #                   then persisted to SSM and renewals still fire).
+    #   byo          -- operator supplies a cert from any CA via edhctl; manual renew
+    #   letsencrypt  -- external-CA fallback; on-controller lego auto-renewer
+    #   acm_acme     -- ACM's managed ACME endpoint. Public WebPKI cert whose key
+    #                   is generated on the gateway and never leaves it, so no
+    #                   export grant and no third-party CA. Gateway only: an
+    #                   ACME-issued cert cannot bind to an ALB listener.
+    _GW_CERT_PROVIDERS = ("self_signed", "acm", "byo", "letsencrypt", "acm_acme")
+    _gw_cert_provider = (get_config_key(
+        key_name="Config.tls_certs.dcv_gateway.provider",
+        required=False, default="self_signed", expected_type=str,
+    ) or "self_signed").strip().lower()
+    if _gw_cert_provider not in _GW_CERT_PROVIDERS:
+        raise ValueError(
+            "Config.tls_certs.dcv_gateway.provider must be one of "
+            f"{', '.join(_GW_CERT_PROVIDERS)} (got '{_gw_cert_provider}')."
+        )
+    _gw_cert_enabled = _gw_cert_provider != "self_signed"
+    _gw_acme_enabled = _gw_cert_provider == "letsencrypt"
+    _gw_cert_arn = get_config_key(
+        key_name="Config.tls_certs.dcv_gateway.acm_certificate_arn",
+        required=False, default="", expected_type=str,
+    ) or ""
+    if _gw_cert_arn and _gw_cert_provider != "acm":
+        logger.warning(
+            "Config.tls_certs.dcv_gateway.acm_certificate_arn is set but provider "
+            f"is '{_gw_cert_provider}'; the ARN is ignored. Set provider: acm to use it."
+        )
+        _gw_cert_arn = ""
+    _gw_cert_hostname = get_config_key(
+        key_name="Config.tls_certs.dcv_gateway.hostname",
+        required=False, default="", expected_type=str,
+    ) or ""
+    _gw_cert_strict = get_config_key(
+        key_name="Config.tls_certs.dcv_gateway.strict",
+        required=False, default=False, expected_type=bool,
+    )
+    # Shared ACME knobs, published on every cluster and read by the
+    # on-controller renewer at run time.
+    # The ACME domain IS the target's own hostname; there is no separate config
+    # key for it. They are one name seen from two sides: what lego requests a
+    # certificate for, and what the gateway validates the served certificate
+    # against. A separately settable copy could only ever disagree with the one
+    # that decides whether the certificate is accepted.
+    _gw_acme_domain = _gw_cert_hostname
+    _gw_acme_email = get_config_key(
+        key_name="Config.tls_certs.acme.email",
+        required=False, default="", expected_type=str,
+    ) or ""
+    # Default the ACME contact to the global cluster email list (email[0]) when
+    # not set explicitly. Config.email is the installer-captured contact list
+    # (CLI --email / TUI / config file); acme.email is a local override.
+    if not _gw_acme_email:
+        _global_emails = get_config_key(
+            key_name="Config.email", required=False, default=[], expected_type=list,
+        ) or []
+        if _global_emails:
+            _gw_acme_email = str(_global_emails[0])
+    _gw_acme_zone = get_config_key(
+        key_name="Config.tls_certs.acme.hosted_zone_id",
+        required=False, default="", expected_type=str,
+    ) or ""
+    _gw_acme_provider = get_config_key(
+        key_name="Config.tls_certs.acme.dns_provider",
+        required=False, default="route53", expected_type=str,
+    ) or "route53"
+    _gw_acme_resolvers = (get_config_key(
+        key_name="Config.tls_certs.acme.dns_resolvers",
+        required=False, default="", expected_type=str,
+    ) or "").replace(" ", "")
+    _gw_acme_renew_days = get_config_key(
+        key_name="Config.tls_certs.acme.renew_days",
+        required=False, default=30, expected_type=int,
+    )
+    if not 1 <= _gw_acme_renew_days <= 89:
+        raise ValueError(
+            "Config.tls_certs.acme.renew_days must be between 1 and 89 "
+            f"(got {_gw_acme_renew_days}); Let's Encrypt certs are valid 90 days."
+        )
+    # ACM's ACME endpoint issues 45-day certs, so the Let's Encrypt threshold
+    # would renew one every 15 days. Separate knob, separate validity.
+    _gw_aws_acme_renew_days = get_config_key(
+        key_name="Config.tls_certs.acme.aws_renew_days",
+        required=False, default=10, expected_type=int,
+    )
+    if not 1 <= _gw_aws_acme_renew_days <= 44:
+        raise ValueError(
+            "Config.tls_certs.acme.aws_renew_days must be between 1 and 44 "
+            f"(got {_gw_aws_acme_renew_days}); ACM ACME certs are valid 45 days."
+        )
+    _gw_acme_directory = get_config_key(
+        key_name="Config.tls_certs.acme.directory_url",
+        required=False, default="https://acme-v02.api.letsencrypt.org/directory",
+        expected_type=str,
+    ) or "https://acme-v02.api.letsencrypt.org/directory"
+    if not _gw_acme_directory.startswith("https://"):
+        raise ValueError(
+            "Config.tls_certs.acme.directory_url must be an https URL "
+            f"(got '{_gw_acme_directory}')."
+        )
+    # Only route53 is supported (IAM grant, zone discovery, resolvers all assume
+    # it). Fail fast rather than installing a renewer that can never solve DNS-01.
+    if _gw_acme_provider != "route53":
+        raise ValueError(
+            "Config.tls_certs.acme.dns_provider only supports 'route53' "
+            f"(got '{_gw_acme_provider}'). EDH wires Route53 DNS-01 IAM, hosted-zone "
+            "discovery, and DNS resolvers; other ACME DNS providers are not supported."
+        )
+    # How many certs to request and what names each carries. Resolved at synth so
+    # an unsatisfiable combination (wildcard across targets in different domains)
+    # fails the deploy instead of failing silently on the controller every night.
+    _gw_acme_mode = get_config_key(
+        key_name="Config.tls_certs.acme.mode",
+        required=False, default=AcmeMode.DISCRETE.value, expected_type=str,
+    ) or AcmeMode.DISCRETE.value
+    # Both ACME arms ask lego for this key, and the ACM endpoint is created to
+    # allow exactly it, so one value is published for both.
+    _gw_acme_key_type = get_config_key(
+        key_name="Config.tls_certs.acme.key_type",
+        required=False, default="ec384", expected_type=str,
+    ) or "ec384"
+    _gw_acme_request_names = []
+    if _gw_acme_enabled and _gw_acme_domain:
+        try:
+            # The web_ui target validates the combined set in viewer().
+            _gw_acme_certs = acme_requested_names(_gw_acme_mode, [_gw_acme_domain])
+        except ValueError as _e:
+            raise ValueError(str(_e))
+        _gw_acme_request_names = _gw_acme_certs[0] if _gw_acme_certs else []
+        logger.debug(
+            f"ACME mode '{_gw_acme_mode}' requests {_gw_acme_request_names} for "
+            f"gateway hostname {_gw_acme_domain}"
+        )
+    if _gw_acme_enabled and (not _gw_acme_domain or not _gw_acme_email):
+        logger.warning(
+            "Config.tls_certs.dcv_gateway.provider is 'letsencrypt' but domain/email "
+            "are not both resolved (email falls back to Config.email[0]) -- the "
+            "on-host Let's Encrypt renewer cannot run until both are set."
+        )
+    if _gw_cert_enabled and not _gw_cert_hostname:
+        # Hard fail, not a warning. Without this name the gateway cannot check
+        # that the certificate it is about to serve covers the name browsers use,
+        # so the failure surfaces at the gateway's first boot instead -- as a
+        # fallback to self-signed (strict: false) or a failed bootstrap
+        # (strict: true), both long after this deploy reported success. The
+        # installer collects it for every provider other than self_signed, so
+        # this fires on a hand-written config.
+        raise ValueError(
+            f"Config.tls_certs.dcv_gateway.provider is '{_gw_cert_provider}' but "
+            "Config.tls_certs.dcv_gateway.hostname is empty. Set it to the "
+            "hostname browsers use to reach DCV streaming (the name a Route53 "
+            "alias points at the DCV frontend NLB), or set provider to "
+            "'self_signed'."
+        )
+    # Dedicated CMK for the gateway cert secret (Decision 2: plaintext PEM at
+    # rest behind a dedicated CMK).
+    _gw_cert_key = kms.Key(
+        scope,
+        "DcvGatewayCertKey",
+        description=(
+            "CMK for the DCV high-scale gateway TLS cert secret "
+            f"({user_specified_variables.cluster_id})"
+        ),
+        enable_key_rotation=True,
+        removal_policy=RemovalPolicy.DESTROY,
+    )
+    scope.soca_resources["dcv_gateway_cert_key"] = _gw_cert_key
+    _gw_cert_secret = secretsmanager.Secret(
+        scope,
+        "DcvGatewayTlsCert",
+        secret_name=f"/edh/{user_specified_variables.cluster_id}/tls_certs/dcv_gateway",
+        description=(
+            "Operator-provided TLS cert (cert_pem + key_pem) served by the "
+            "DCV high-scale Connection Gateway. Never stack-created: populated "
+            "from an ACM exportable cert (in-account renewal Lambda) or seeded "
+            "by the operator (edhctl, out-of-account). Absent -> gateway "
+            "self-signs."
+        ),
+        encryption_key=_gw_cert_key,
+    )
+    scope.soca_resources["dcv_gateway_cert_secret"] = _gw_cert_secret
+    # Gateway hosts are READ-ONLY consumers of the cert secret.
+    _gw_role = scope.soca_resources.get("dcv_gateway_role")
+    if _gw_role is not None:
+        _gw_cert_secret.grant_read(_gw_role)
+        _gw_cert_key.grant_decrypt(_gw_role)
+
+    # ACM's managed ACME endpoint. The EAB role is what ACM assumes to
+    # authorize issuance for this cluster's endpoint, so it is deliberately
+    # separate from the controller role and trusts only the ACME service.
+    # The endpoint's domain validations bound which names it can issue for,
+    # which is why the role policy uses Resource "*" as AWS documents.
+    _gw_eab_role = iam.CfnRole(
+        scope,
+        "DcvGatewayAcmeEabRole",
+        assume_role_policy_document={
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Principal": {"Service": "acm-acme.amazonaws.com"},
+                    "Action": [
+                        "sts:AssumeRole",
+                        "sts:TagSession",
+                        "sts:SetSourceIdentity",
+                    ],
+                    "Condition": {
+                        "StringLikeIfExists": {
+                            "sts:SourceIdentity": "acm-acme-*"
+                        }
+                    },
+                }
+            ],
+        },
+        policies=[
+            iam.CfnRole.PolicyProperty(
+                policy_name="DcvGatewayAcmeIssuance",
+                policy_document={
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {
+                            "Effect": "Allow",
+                            "Action": [
+                                "acm:RequestCertificate",
+                                "acm:RevokeCertificate",
+                            ],
+                            "Resource": "*",
+                        },
+                        # The endpoint's CertificateTags are applied as a
+                        # separate call, and issuance fails if it is denied.
+                        {
+                            "Effect": "Allow",
+                            "Action": "acm:AddTagsToCertificate",
+                            "Resource": "*",
+                            "Condition": {
+                                "StringEquals": {
+                                    "acm:CertificateKeyPairOrigin": "ACME",
+                                    "aws:RequestTag/edh:ClusterId":
+                                        user_specified_variables.cluster_id,
+                                }
+                            },
+                        },
+                    ],
+                },
+            )
+        ],
+        tags=[
+            {"key": "edh:ClusterId", "value": user_specified_variables.cluster_id},
+            {
+                "key": "Name",
+                "value": f"EDH {user_specified_variables.cluster_id} ACME issuance",
+            },
+        ],
+    )
+    scope.soca_resources["dcv_gateway_acme_eab_role"] = _gw_eab_role
+    _gw_eab_secret = secretsmanager.Secret(
+        scope,
+        "DcvGatewayAcmeEabSecret",
+        secret_name=(
+            f"/edh/{user_specified_variables.cluster_id}"
+            "/tls_certs/acme/eab"
+        ),
+        description=(
+            "External account binding credentials and the lego account "
+            "for the ACM ACME endpoint. Written by edhctl cert acm-setup; "
+            "the private key for the certificate itself never leaves the "
+            "gateway."
+        ),
+        encryption_key=_gw_cert_key,
+    )
+    scope.soca_resources["dcv_gateway_acme_eab_secret"] = _gw_eab_secret
+
+    _acme_endpoint_arn = (
+        f"arn:{Aws.PARTITION}:acm:{user_specified_variables.region}:"
+        f"{Aws.ACCOUNT_ID}:acme-endpoint/*"
+    )
+    _zone_arn = (
+        f"arn:{Aws.PARTITION}:route53:::hostedzone/{_gw_acme_zone}"
+        if _gw_acme_zone
+        else f"arn:{Aws.PARTITION}:route53:::hostedzone/*"
+    )
+
+    # Every provider's controller grants exist on every cluster, so the
+    # provider can be changed with `edhctl config set` instead of a reinstall.
+    _tls_policy = _controller_tls_cert_policy(scope=scope)
+    if _tls_policy is not None:
+        _tls_policy.add_statements(
+            iam.PolicyStatement(
+                actions=[
+                    "secretsmanager:PutSecretValue",
+                    "secretsmanager:UpdateSecret",
+                    "secretsmanager:UpdateSecretVersionStage",
+                ],
+                resources=[_gw_cert_secret.secret_arn, _gw_eab_secret.secret_arn],
+            ),
+            iam.PolicyStatement(
+                actions=[
+                    "secretsmanager:GetSecretValue",
+                    "secretsmanager:DescribeSecret",
+                ],
+                resources=[_gw_eab_secret.secret_arn],
+            ),
+            iam.PolicyStatement(
+                actions=[
+                    "kms:Decrypt",
+                    "kms:Encrypt",
+                    "kms:ReEncrypt*",
+                    "kms:GenerateDataKey*",
+                ],
+                resources=[_gw_cert_key.key_arn],
+            ),
+            iam.PolicyStatement(
+                actions=["ssm:GetParameter", "ssm:PutParameter"],
+                resources=[
+                    f"arn:{Aws.PARTITION}:ssm:{user_specified_variables.region}:"
+                    f"{Aws.ACCOUNT_ID}:parameter/edh/"
+                    f"{user_specified_variables.cluster_id}/tls_certs/*"
+                ],
+            ),
+            # acm: `edhctl cert set --from-acm` exports the certificate.
+            iam.PolicyStatement(
+                actions=[
+                    "acm:ExportCertificate",
+                    "acm:DescribeCertificate",
+                    "acm:ListTagsForCertificate",
+                ],
+                resources=[
+                    f"arn:{Aws.PARTITION}:acm:{user_specified_variables.region}:"
+                    f"{Aws.ACCOUNT_ID}:certificate/*"
+                ],
+                conditions={
+                    "StringEquals": {
+                        "aws:ResourceTag/edh:ClusterId":
+                            user_specified_variables.cluster_id
+                    }
+                },
+            ),
+            # acm_acme: `edhctl cert acm-setup` builds the endpoint, its domain
+            # validation and the EAB, and passes the issuance role to ACM.
+            iam.PolicyStatement(
+                actions=["acm:CreateAcmeEndpoint"],
+                resources=["*"],
+                conditions={
+                    "StringEquals": {
+                        "aws:RequestTag/edh:ClusterId":
+                            user_specified_variables.cluster_id
+                    }
+                },
+            ),
+            # Each ACME create passes Tags, which ACM also authorizes as
+            # TagResource. Like the endpoint create, it has no ARN yet.
+            iam.PolicyStatement(
+                actions=["acm:TagResource"],
+                resources=["*"],
+                conditions={
+                    "StringEquals": {
+                        "aws:RequestTag/edh:ClusterId":
+                            user_specified_variables.cluster_id
+                    }
+                },
+            ),
+            iam.PolicyStatement(
+                actions=[
+                    "acm:DescribeAcmeEndpoint",
+                    "acm:UpdateAcmeEndpoint",
+                    "acm:CreateAcmeDomainValidation",
+                    "acm:CreateAcmeExternalAccountBinding",
+                ],
+                resources=[_acme_endpoint_arn],
+            ),
+            iam.PolicyStatement(
+                actions=[
+                    "acm:ListAcmeEndpoints",
+                    "acm:ListAcmeDomainValidations",
+                    "acm:ListAcmeExternalAccountBindings",
+                ],
+                resources=["*"],
+            ),
+            iam.PolicyStatement(
+                actions=[
+                    "acm:DescribeAcmeDomainValidation",
+                    "acm:DescribeAcmeExternalAccountBinding",
+                    "acm:GetAcmeExternalAccountBindingCredentials",
+                ],
+                resources=[
+                    f"{_acme_endpoint_arn}/acme-domain-validation/*",
+                    f"{_acme_endpoint_arn}/acme-external-account-binding/*",
+                ],
+            ),
+            # No iam:PassedToService condition: CreateAcmeExternalAccountBinding
+            # is denied with the value AWS documents. The role trusts only the
+            # ACME service, so passing it anywhere else grants nothing.
+            iam.PolicyStatement(
+                actions=["iam:PassRole"],
+                resources=[_gw_eab_role.attr_arn],
+            ),
+            # letsencrypt: DNS-01 writes only _acme-challenge TXT records.
+            iam.PolicyStatement(
+                actions=["route53:ChangeResourceRecordSets"],
+                resources=[_zone_arn],
+                conditions={
+                    "ForAllValues:StringLike": {
+                        "route53:ChangeResourceRecordSetsNormalizedRecordNames": [
+                            "_acme-challenge.*"
+                        ]
+                    },
+                    "ForAllValues:StringEquals": {
+                        "route53:ChangeResourceRecordSetsRecordTypes": ["TXT"]
+                    },
+                },
+            ),
+            iam.PolicyStatement(
+                actions=["route53:ListResourceRecordSets"],
+                resources=[_zone_arn],
+            ),
+            iam.PolicyStatement(
+                actions=["route53:GetChange"],
+                resources=[f"arn:{Aws.PARTITION}:route53:::change/*"],
+            ),
+            iam.PolicyStatement(
+                actions=["route53:ListHostedZonesByName"],
+                resources=["*"],
+            ),
+        )
+
+    # Renewal automation for the acm provider. The Lambda reads the provider
+    # and the ARN from SSM at invoke time and does nothing unless provider is
+    # acm, so it exists on every cluster.
+    _gw_crypto_layer = scope.soca_resources.get("cryptography_layer")
+    _gw_acm_arn_param = (
+        f"/edh/{user_specified_variables.cluster_id}/tls_certs/dcv_gateway/acm_certificate_arn"
+    )
+    _gw_provider_param = (
+        f"/edh/{user_specified_variables.cluster_id}/tls_certs/dcv_gateway/provider"
+    )
+    if _gw_crypto_layer is not None:
+        _gw_renew_role = iam.Role(
+            scope,
+            "DcvGatewayCertRenewalRole",
+            description="Role for the DCV gateway cert export/renewal Lambda",
+            assumed_by=iam.ServicePrincipal(principals_suffix["lambda"]),
+            managed_policies=[
+                iam.ManagedPolicy.from_aws_managed_policy_name(
+                    "service-role/AWSLambdaBasicExecutionRole"
+                )
+            ],
+        )
+        # Sole writer of the gateway cert secret + encrypt/decrypt on the CMK.
+        _gw_cert_secret.grant_write(_gw_renew_role)
+        _gw_cert_key.grant_encrypt_decrypt(_gw_renew_role)
+        # Tag-scoped so a certificate set after install is exportable.
+        _gw_renew_role.add_to_policy(iam.PolicyStatement(
+            actions=[
+                "acm:ExportCertificate",
+                "acm:DescribeCertificate",
+                "acm:ListTagsForCertificate",
+            ],
+            resources=[
+                f"arn:{Aws.PARTITION}:acm:{user_specified_variables.region}:"
+                f"{Aws.ACCOUNT_ID}:certificate/*"
+            ],
+            conditions={
+                "StringEquals": {
+                    "aws:ResourceTag/edh:ClusterId":
+                        user_specified_variables.cluster_id
+                }
+            },
+        ))
+        _gw_renew_role.add_to_policy(iam.PolicyStatement(
+            actions=["ssm:GetParameter"],
+            resources=[
+                f"arn:{Aws.PARTITION}:ssm:{user_specified_variables.region}:"
+                f"{Aws.ACCOUNT_ID}:parameter{_gw_acm_arn_param}",
+                f"arn:{Aws.PARTITION}:ssm:{user_specified_variables.region}:"
+                f"{Aws.ACCOUNT_ID}:parameter{_gw_provider_param}",
+            ],
+        ))
+        _gw_renew_lambda = aws_lambda.Function(
+            scope,
+            "DcvGatewayCertRenewal",
+            function_name=f"{user_specified_variables.cluster_id}-DcvGatewayCertRenewal",
+            description="Export the ACM exportable cert into the DCV gateway TLS secret (deploy + on ACM renewal)",
+            runtime=typing.cast(aws_lambda.Runtime, get_lambda_runtime_version()),
+            architecture=aws_lambda.Architecture.X86_64,
+            handler="DcvGatewayCertRenewal.handler",
+            code=aws_lambda.Code.from_asset("../functions/DcvGatewayCertRenewal"),
+            layers=[_l for _l in [_gw_crypto_layer, scope.soca_resources.get("boto3_layer")] if _l] or None,
+            timeout=Duration.minutes(2),
+            memory_size=256,
+            role=_gw_renew_role,
+            log_group=scope.generate_log_group(name="DcvGatewayCertRenewalLambda"),
+            environment={
+                "CERT_SECRET_ARN": _gw_cert_secret.secret_arn,
+                "ACM_CERTIFICATE_ARN": _gw_cert_arn,
+                "ACM_ARN_SSM_PARAM": _gw_acm_arn_param,
+                "PROVIDER_SSM_PARAM": _gw_provider_param,
+                "EDH_CLUSTER_ID": user_specified_variables.cluster_id,
+            },
+        )
+        # Not pinned to a cert ARN: the ARN can change after install. The
+        # Lambda filters to the configured ARN; the tag-scoped grant above is
+        # the authorization boundary.
+        _gw_cert_rule = events.Rule(
+            scope,
+            "DcvGatewayCertRenewalRule",
+            description="Re-export the DCV gateway ACM cert into Secrets Manager on renewal",
+            event_pattern=events.EventPattern(
+                source=["aws.acm"],
+                detail_type=["ACM Certificate Available"],
+            ),
+        )
+        _gw_cert_rule.add_target(
+            aws_events_targets.LambdaFunction(_gw_renew_lambda)
+        )
+        # Initial export at deploy so the secret is populated before the
+        # first gateway boots. Re-runs if the ARN changes (CFN diffs props).
+        # With a deferred ARN the Lambda answers SUCCESS/"deferred" so the
+        # deploy is never blocked.
+        _gw_cert_init = CustomResource(
+            scope,
+            "DcvGatewayCertInit",
+            service_token=_gw_renew_lambda.function_arn,
+            properties={
+                "acm_certificate_arn": _gw_cert_arn or "deferred",
+                "provider": _gw_cert_provider,
+            },
+        )
+        _gw_cert_init.node.add_dependency(_gw_renew_lambda)
+        _gw_cert_init.node.add_dependency(_gw_cert_secret)
+    else:
+        logger.warning(
+            "Config.lambda_layers.CryptographyVersion is empty -- "
+            "DcvGatewayCertRenewal not wired; provider acm cannot auto-renew."
+        )
+
     # Store DCV infrastructure endpoints in SSM for UserData discovery
     _dcv_ssm_prefix = f"/edh/{user_specified_variables.cluster_id}/dcv"
     _dcv_ssm_params = {
         "backend_nlb_dns": scope.soca_resources[
             "dcv_backend_nlb"
         ].load_balancer_dns_name,
+        # Session URLs use tls_certs/dcv_gateway/hostname instead whenever a
+        # managed provider is set (utils/dcv_gateway_host.py).
         "frontend_nlb_dns": scope.soca_resources[
             "dcv_frontend_nlb"
         ].load_balancer_dns_name,
@@ -936,10 +1616,45 @@ def dcv_infrastructure(
         _dcv_ssm_params["broker/ca_secret_arn"] = scope.soca_resources[
             "dcv_broker_ca_secret"
         ].secret_arn
+    # Gateway TLS-cert discovery: an empty secret means self-signed. hostname is
+    # the expected SAN; strict controls fail-vs-fallback on a bad cert.
+    #
+    # These sit under their own /tls_certs prefix rather than under /dcv: a
+    # certificate target is not a DCV-only concept, and the shared acme/*
+    # settings are read by every target that uses an external CA.
+    _cert_ssm_params = {
+        "dcv_gateway/secret_arn": _gw_cert_secret.secret_arn,
+        "dcv_gateway/strict": str(_gw_cert_strict).lower(),
+        "dcv_gateway/provider": _gw_cert_provider,
+        # "~" is the SOCA null convention; SSM rejects empty values.
+        "dcv_gateway/acm_certificate_arn": _gw_cert_arn or "~",
+        "acme/key_type": _gw_acme_key_type,
+        "acme/dns_provider": _gw_acme_provider,
+        "acme/renew_days": str(_gw_acme_renew_days),
+        "acme/directory_url": _gw_acme_directory,
+        "acme/mode": _gw_acme_mode,
+        "acme/aws_renew_days": str(_gw_aws_acme_renew_days),
+        "acme/aws_eab_role_arn": _gw_eab_role.attr_arn,
+        "acme/aws_eab_secret_arn": _gw_eab_secret.secret_arn,
+    }
+    if _gw_cert_hostname:
+        _cert_ssm_params["dcv_gateway/hostname"] = _gw_cert_hostname
+    if _gw_acme_email:
+        _cert_ssm_params["acme/email"] = _gw_acme_email
+    if _gw_acme_zone:
+        _cert_ssm_params["acme/hosted_zone_id"] = _gw_acme_zone
+    if _gw_acme_resolvers:
+        _cert_ssm_params["acme/dns_resolvers"] = _gw_acme_resolvers
     _bulk_dcv_params = {
         f"{_dcv_ssm_prefix}/{k}": str(v)
         for k, v in _dcv_ssm_params.items()
     }
+    _bulk_dcv_params.update(
+        {
+            f"/edh/{user_specified_variables.cluster_id}/tls_certs/{k}": str(v)
+            for k, v in _cert_ssm_params.items()
+        }
+    )
     # Values include CDK tokens (load_balancer_dns_name, target_group_arn)
     # so route through resolved_params for deploy-time resolution.
     scope._write_bulk_ssm_params(
@@ -1222,7 +1937,8 @@ def dcv_infrastructure(
             },
             vpc=scope.soca_resources["vpc"],
             vpc_subnets=ec2_helper.private_subnet_type_selection(
-                scope.soca_resources["vpc"]
+                scope.soca_resources["vpc"],
+                user_specified_variables=user_specified_variables,
             ),
             # Dedicated SG for the Lambda ENI -- least privilege.
             # Allow_all_outbound covers backend NLB:8443, S3, KMS,
@@ -1459,7 +2175,8 @@ def dcv_event_relay(
         # _outbound + existing controller :8443 ingress rule).
         vpc=scope.soca_resources["vpc"],
         vpc_subnets=ec2_helper.private_subnet_type_selection(
-            scope.soca_resources["vpc"]
+            scope.soca_resources["vpc"],
+            user_specified_variables=user_specified_variables,
         ),
         security_groups=[scope.soca_resources["dcv_event_relay_lambda_sg"]],
     )
@@ -1572,7 +2289,8 @@ def dcv_event_relay(
         # do not accept inbound traffic.
         vpc=scope.soca_resources["vpc"],
         vpc_subnets=ec2_helper.private_subnet_type_selection(
-            scope.soca_resources["vpc"]
+            scope.soca_resources["vpc"],
+            user_specified_variables=user_specified_variables,
         ),
         security_groups=[scope.soca_resources["dcv_event_relay_lambda_sg"]],
     )
@@ -1719,11 +2437,30 @@ def dcv_event_relay(
     # call. The same Lambda subscribes and forwards
     # CREATE_IN_PROGRESS for the stack itself as the stack-launching
     # checkpoint.
+    # Encrypted at rest and TLS-only, matching the cluster notification topic.
+    # This topic was the one messaging resource in the cluster with neither, so
+    # stack lifecycle events sat unencrypted inside SNS and the topic accepted
+    # plain HTTP publishes.
+    #
+    # The key is the cluster notification CMK where one exists, falling back to
+    # the AWS managed SNS key. The fallback matters: notifications.py only
+    # creates a CMK when the installer principal holds kms:CreateKey, so a
+    # hard dependency on it would fail synth on a least-privilege install.
+    _cfn_events_key = scope.soca_resources.get("sns_cluster_notification_key")
+    if _cfn_events_key is None:
+        _cfn_events_key = kms.Alias.from_alias_name(
+            scope,
+            "DcvEventRelayCfnEventsKeyAlias",
+            alias_name="alias/aws/sns",
+        )
+
     _cfn_events_topic = sns.Topic(
         scope,
         "DcvEventRelayCfnEventsTopic",
         topic_name=f"{_cluster_id}-cfn-events",
         display_name=f"{_cluster_id} CFN stack lifecycle events",
+        master_key=_cfn_events_key,
+        enforce_ssl=True,
     )
     _cfn_events_topic.add_subscription(
         sns_subscriptions.LambdaSubscription(_relay_lambda)
@@ -2410,6 +3147,15 @@ def viewer(
         ),
     )
 
+    from helpers.alb_access_logs import configure_alb_access_logs
+
+    configure_alb_access_logs(
+        scope,
+        alb=scope.soca_resources["alb"],
+        get_config_key=get_config_key,
+        user_specified_variables=user_specified_variables,
+    )
+
     # TODO - FIXME - customize port via config
     soca_webui_target_group = elbv2.ApplicationTargetGroup(
         scope,
@@ -2450,8 +3196,13 @@ def viewer(
     _configured_ssl_policy_name: str = get_config_key(
         key_name="Config.network.alb_tls_policy",
         required=False,
-        default="ELBSecurityPolicy-TLS13-1-2-2021-06",
+        default=_ALB_TLS_POLICY_FALLBACK,
         expected_type=str,
+    )
+    _configured_ssl_policy_name = _offered_alb_tls_policy(
+        policy_name=_configured_ssl_policy_name,
+        profile_name=user_specified_variables.profile,
+        region_name=user_specified_variables.region,
     )
 
     logger.debug(f"Using SSL policy name: {_configured_ssl_policy_name}")
@@ -2482,6 +3233,186 @@ def viewer(
     _https_cdk_override.add_property_override(
         "SslPolicy", _configured_ssl_policy_name
     )
+
+    # Runtime mirror of the CDK-time key, following the pattern ssm_config_sync
+    # uses for Config.services.ssm_elasticache_config_sync.enabled.
+    #
+    # Two things need this on a running cluster. `edhctl crypto report` reads it
+    # to say what the policy is SUPPOSED to be and compares that with what the
+    # listener is actually serving, which is the only way an operator sees drift
+    # on a product that never performs a stack update. And `edhctl config set`
+    # needs a key to write, so a TLS policy can be rolled back for a client
+    # compatibility problem without a reinstall.
+    #
+    # Writing this key does not re-point the listener. The listener property is
+    # owned by CloudFormation; this records intent and is what the report
+    # compares against.
+    ssm.StringParameter(
+        scope,
+        "AlbTlsPolicyParam",
+        parameter_name=(
+            f"/edh/{user_specified_variables.cluster_id}"
+            "/configuration/network/alb_tls_policy"
+        ),
+        string_value=_configured_ssl_policy_name,
+        description=(
+            "TLS security policy the viewer ALB HTTPS listener was built with. "
+            "Runtime mirror of the CDK-time config key "
+            "Config.network.alb_tls_policy. Read by 'edhctl crypto report' to "
+            "detect drift between configured intent and the live listener."
+        ),
+    )
+
+    # ---- web_ui TLS target -------------------------------------------------
+    # The listener's DEFAULT certificate is the one --tls-certificate set and is
+    # never touched here. When this target is configured, the controller attaches
+    # a certificate for `hostname` to the listener's SNI list, which is what a
+    # browser receives, and the default stays as the catch-all.
+    #
+    # Publishing the listener ARN is what makes that reachable at runtime: the
+    # controller cannot look up a listener it was never told about, and EDH never
+    # performs stack updates, so this has to be written at install.
+    _webui_cert_provider = (get_config_key(
+        key_name="Config.tls_certs.web_ui.provider",
+        required=False, default="existing", expected_type=str,
+    ) or "existing").strip().lower()
+    _webui_cert_hostname = (
+        get_config_key(
+            key_name="Config.tls_certs.web_ui.hostname",
+            required=False, default="", expected_type=str,
+        )
+        or ""
+    ).strip().lower()
+    _webui_known_providers = {"existing", "byo", "letsencrypt"}
+    if _webui_cert_provider not in _webui_known_providers:
+        raise ValueError(
+            "Config.tls_certs.web_ui.provider must be one of "
+            f"{sorted(_webui_known_providers)} (got '{_webui_cert_provider}'). "
+            "There is no 'acm' or 'self_signed' here: an ALB listener already "
+            "takes an ACM ARN directly via --tls-certificate, which is also what "
+            "produces the self-signed default."
+        )
+    if _webui_cert_provider != "existing" and not _webui_cert_hostname:
+        raise ValueError(
+            f"Config.tls_certs.web_ui.provider is '{_webui_cert_provider}' but "
+            "Config.tls_certs.web_ui.hostname is empty. Set it to the name "
+            "browsers use to reach the web UI; the attached certificate's SAN "
+            "must cover it, and no public CA will issue for the raw ALB DNS name."
+        )
+
+    _webui_ssm_params = {
+        "web_ui/provider": _webui_cert_provider,
+        "web_ui/listener_arn": scope.soca_resources["https_listener"].listener_arn,
+    }
+    if _webui_cert_hostname:
+        _webui_ssm_params["web_ui/hostname"] = _webui_cert_hostname
+    if _webui_cert_provider == "letsencrypt":
+        # The renewer groups every letsencrypt target, so validate them together.
+        _le_hostnames = [_webui_cert_hostname]
+        if (get_config_key(
+            key_name="Config.tls_certs.dcv_gateway.provider",
+            required=False, default="self_signed", expected_type=str,
+        ) or "").strip().lower() == "letsencrypt":
+            _le_hostnames.insert(0, get_config_key(
+                key_name="Config.tls_certs.dcv_gateway.hostname",
+                required=False, default="", expected_type=str,
+            ) or "")
+        try:
+            _webui_certs = acme_requested_names(
+                get_config_key(
+                    key_name="Config.tls_certs.acme.mode",
+                    required=False, default=AcmeMode.DISCRETE.value, expected_type=str,
+                ) or AcmeMode.DISCRETE.value,
+                _le_hostnames,
+            )
+        except ValueError as _e:
+            raise ValueError(str(_e))
+
+    scope._write_bulk_ssm_params(
+        "BulkSSMWebUiCertParams",
+        resolved_params={
+            f"/edh/{user_specified_variables.cluster_id}/tls_certs/{_k}": str(_v)
+            for _k, _v in _webui_ssm_params.items()
+        },
+    )
+
+    # Controller permissions for this target, on every cluster, so the provider
+    # can be changed with `edhctl config set` instead of a reinstall.
+    _webui_tls_policy = _controller_tls_cert_policy(scope=scope)
+    if _webui_tls_policy is not None:
+        # ImportCertificate is two operations and needs a statement each.
+        #
+        # CREATE: a new certificate has no ARN to scope to, so the cluster
+        # tag the import sets is what bounds it. ImportCertificate with Tags
+        # authorizes against acm:AddTagsToCertificate as well, so both
+        # actions belong here: without the tagging action the import is
+        # refused outright, and the tag it would have set is the only
+        # thing bounding the grant.
+        _webui_tls_policy.add_statements(iam.PolicyStatement(
+            actions=[
+                "acm:ImportCertificate",
+                "acm:AddTagsToCertificate",
+            ],
+            resources=[
+                f"arn:{Aws.PARTITION}:acm:{user_specified_variables.region}:"
+                f"{Aws.ACCOUNT_ID}:certificate/*"
+            ],
+            conditions={
+                "StringEquals": {
+                    "aws:RequestTag/edh:ClusterId":
+                        user_specified_variables.cluster_id
+                }
+            },
+        ))
+        # UPDATE: a renewal re-imports over the certificate this cluster
+        # already manages. ACM rejects Tags when CertificateArn is supplied,
+        # so that request carries none and matches no aws:RequestTag
+        # condition. The certificate exists by then and keeps its tags
+        # across a re-import, so aws:ResourceTag bounds this to the
+        # certificates this cluster created. Without this statement every
+        # renewal is denied, falls back to minting, and leaves its
+        # predecessor in ACM for good.
+        _webui_tls_policy.add_statements(iam.PolicyStatement(
+            actions=["acm:ImportCertificate"],
+            resources=[
+                f"arn:{Aws.PARTITION}:acm:{user_specified_variables.region}:"
+                f"{Aws.ACCOUNT_ID}:certificate/*"
+            ],
+            conditions={
+                "StringEquals": {
+                    "aws:ResourceTag/edh:ClusterId":
+                        user_specified_variables.cluster_id
+                }
+            },
+        ))
+        _webui_tls_policy.add_statements(iam.PolicyStatement(
+            actions=["acm:DescribeCertificate", "acm:ListTagsForCertificate"],
+            resources=[
+                f"arn:{Aws.PARTITION}:acm:{user_specified_variables.region}:"
+                f"{Aws.ACCOUNT_ID}:certificate/*"
+            ],
+        ))
+        # Scoped to THIS listener. Note there is no ModifyListener: the
+        # default certificate is deliberately out of reach, so the worst a
+        # compromised controller can do here is change which certificate is
+        # offered for its own hostname.
+        _webui_tls_policy.add_statements(iam.PolicyStatement(
+            actions=[
+                "elasticloadbalancing:AddListenerCertificates",
+                "elasticloadbalancing:RemoveListenerCertificates",
+            ],
+            resources=[scope.soca_resources["https_listener"].listener_arn],
+        ))
+        # DescribeListenerCertificates supports no resource types, so a
+        # listener-scoped grant can never be satisfied and the read is
+        # denied however the ARN is written. Resource "*" is AWS's
+        # requirement here, not a widening for convenience: the action
+        # reads certificate ARNs off a listener and changes nothing. The
+        # write actions above stay scoped to this cluster's listener.
+        _webui_tls_policy.add_statements(iam.PolicyStatement(
+            actions=["elasticloadbalancing:DescribeListenerCertificates"],
+            resources=["*"],
+        ))
 
     # Determine our Analytics configuration based on the selected engine
     if (

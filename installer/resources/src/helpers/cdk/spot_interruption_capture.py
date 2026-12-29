@@ -8,8 +8,8 @@ Deploys the EventBridge-triggered Lambda that auto-captures a Spot VDI on the
 EC2 Spot Interruption Warning (2-min notice): NoReboot CreateImage + a
 vdi_saved_images registry row so the desktop is resumable after reclaim.
 
-Always deployed; behaviour is gated at runtime by the AllowSavedDesktops flag
-(the Lambda reads it and no-ops when off), so the feature can be enabled
+Always deployed; behavior is gated at runtime by the SAVED_DESKTOPS flag (the
+Lambda reads its overlay and no-ops when off), so the feature can be enabled
 post-deployment via config alone -- no new infra. Mirrors the in-VPC, Aurora +
 Secrets Manager pattern in usb_allowlist_resolver.py and the EventBridge->Lambda
 pattern in vdi_pools.py. psycopg comes from the shared PsycopgLayer (x86_64).
@@ -40,6 +40,7 @@ def build_spot_interruption_capture(
     cluster_id: str,
     database_name: str,
     get_lambda_runtime_version,
+    user_specified_variables=None,
 ):
     """Create the Spot interruption auto-capture Lambda + EventBridge rule.
 
@@ -48,6 +49,8 @@ def build_spot_interruption_capture(
         cluster_id: EDH cluster id (for resource/SSM naming + tag scoping).
         database_name: Aurora default database name.
         get_lambda_runtime_version: shared runtime helper (keeps the fleet on one version).
+        user_specified_variables: installer CLI variables; pins the subnet
+            selection to the operator's private subnets in an existing VPC.
 
     Returns:
         The created aws_lambda.Function.
@@ -106,14 +109,14 @@ def build_spot_interruption_capture(
             resources=["*"],
         )
     )
-    # Runtime feature-flag read (AllowSavedDesktops), scoped to this cluster.
+    # Runtime feature-flag read (SAVED_DESKTOPS overlay), scoped to this cluster.
     capture_role.add_to_policy(
         iam.PolicyStatement(
             effect=iam.Effect.ALLOW,
             actions=["ssm:GetParameter"],
             resources=[
                 f"arn:{Aws.PARTITION}:ssm:{Aws.REGION}:{Aws.ACCOUNT_ID}:"
-                f"parameter/edh/{cluster_id}/configuration/FeatureFlags/VirtualDesktops/*"
+                f"parameter/edh/{cluster_id}/configuration/FeatureFlags/SAVED_DESKTOPS/*"
             ],
         )
     )
@@ -124,7 +127,7 @@ def build_spot_interruption_capture(
         scope,
         f"{cluster_id}-SpotInterruptionCapture",
         function_name=f"{cluster_id}-SpotInterruptionCapture",
-        description="Auto-capture a Spot VDI on EC2 Spot Interruption Warning (gated by AllowSavedDesktops)",
+        description="Auto-capture a Spot VDI on EC2 Spot Interruption Warning (gated by SAVED_DESKTOPS)",
         runtime=get_lambda_runtime_version(),
         architecture=aws_lambda.Architecture.X86_64,
         handler="SpotInterruptionCapture.lambda_handler",
@@ -137,7 +140,9 @@ def build_spot_interruption_capture(
         log_group=scope.generate_log_group(name="SpotInterruptionCaptureLambda"),
         role=capture_role,
         vpc=vpc,
-        vpc_subnets=ec2_helper.private_subnet_type_selection(vpc),
+        vpc_subnets=ec2_helper.private_subnet_type_selection(
+            vpc, user_specified_variables=user_specified_variables
+        ),
         security_groups=[capture_sg],
         environment={
             # Writer endpoint -- the Lambda INSERTs the vdi_saved_images row.

@@ -29,7 +29,8 @@ function build_scratch () {
         if [[ ${CHECK_IF_PARTITION_EXIST} -eq 0 ]] && [[ ${CHECK_PARTITION_SIZE} -eq ${SOCA_SCRATCH_SIZE_IN_BYTES} ]]; then
             log_info "Detected /dev/${disk} with no partition as scratch device"
             mkfs -t ext4 /dev/${disk}
-            echo "/dev/${disk} ${SCRATCH_MOUNT} ext4 defaults 0 0" >> /etc/fstab
+            # nofail: scratch is never worth holding up a boot for.
+            echo "/dev/${disk} ${SCRATCH_MOUNT} ext4 defaults,nofail 0 0" >> /etc/fstab
         fi
     done
 
@@ -70,7 +71,7 @@ function build_scratch () {
             echo "$VOLUME_LIST ${SCRATCH_MOUNT} ext4 defaults,nofail 0 0" >> /etc/fstab
         elif [[ $VOLUME_COUNT -gt 1 ]]; then
             # if more than 1 instance store disks, raid them !
-            log_info "Detected more than 1 NVMe device available, creating XFS fs ..."
+            log_info "Detected more than 1 NVMe device available, creating ext4 fs ..."
             local DEVICE_NAME="md0"
             for dev in ${VOLUME_LIST[@]} ; do dd if=/dev/zero of=$dev bs=1M count=1 ; done
             echo yes | mdadm --create -f --verbose --level=0 --raid-devices=${VOLUME_COUNT} /dev/${DEVICE_NAME} ${VOLUME_LIST[@]}
@@ -88,6 +89,200 @@ function build_scratch () {
   fi
   log_info "End: Configure Scratch Partition"
 }
+
+function install_scratch_resume_hook () {
+  local SCRATCH_MOUNT="/scratch"
+  local HOOK="/usr/local/sbin/edh-scratch-prepare.sh"
+  local UNIT="/etc/systemd/system/edh-scratch-prepare.service"
+
+  if ! awk -v m="${SCRATCH_MOUNT}" '$1 !~ /^#/ && $2 == m' /etc/fstab | grep -q .; then
+    log_info "No ${SCRATCH_MOUNT} entry in /etc/fstab, skipping the resume hook"
+    return 0
+  fi
+
+  if ! command -v systemctl >/dev/null 2>&1; then
+    log_warning "systemd is not available, ${SCRATCH_MOUNT} will not be rebuilt after a stop/start"
+    return 0
+  fi
+
+  log_info "Installing the scratch resume hook at ${HOOK}"
+
+  # EC2 discards instance-store content on stop, so the filesystem built above
+  # is gone on the next start while its /etc/fstab line survives on the root
+  # volume. This hook rebuilds whatever that line names.
+  install -m 0755 /dev/stdin "${HOOK}" << 'SCRATCH_HOOK_EOF'
+#!/bin/bash
+# Installed by the EDH bootstrap. See
+# templates/linux/configure_scratch_partition.sh.j2.
+set -u
+
+MOUNT_POINT="/scratch"
+MDADM_CONF="/etc/mdadm.conf"
+INSTANCE_STORE_PATHS="/dev/nvme*n1 /dev/xvdc[a-z]"
+
+log () { echo "edh-scratch-prepare: ${*}"; }
+
+is_block_device () { [[ -b "${1}" ]]; }
+
+# A device carrying a filesystem, a partition table or a RAID superblock is
+# intact and is never reformatted. This is what keeps the root volume and any
+# attached EBS volume out of reach.
+device_in_use () {
+  blkid -p "${1}" >/dev/null 2>&1 && return 0
+  findmnt -rno TARGET --source "${1}" >/dev/null 2>&1 && return 0
+  return 1
+}
+
+# Instance-store devices that came back blank.
+blank_instance_store () {
+  local _d
+  for _d in ${INSTANCE_STORE_PATHS}; do
+    is_block_device "${_d}" || continue
+    device_in_use "${_d}" && continue
+    echo "${_d}"
+  done
+}
+
+if findmnt -rno TARGET "${MOUNT_POINT}" >/dev/null 2>&1; then
+  log "${MOUNT_POINT} is already mounted, nothing to do"
+  exit 0
+fi
+
+TARGET_DEV=$(awk -v m="${MOUNT_POINT}" '$1 !~ /^#/ && $2 == m { print $1 }' /etc/fstab | tail -1)
+if [[ -z "${TARGET_DEV}" ]]; then
+  log "no ${MOUNT_POINT} entry in /etc/fstab, nothing to do"
+  exit 0
+fi
+
+# Instance-store block devices can take a moment to appear after a start.
+for _try in $(seq 1 15); do
+  is_block_device "${TARGET_DEV}" && break
+  sleep 2
+done
+
+MOUNT_UNIT=$(systemd-escape -p --suffix=mount "${MOUNT_POINT}")
+
+start_mount_unit () {
+  systemctl reset-failed "${MOUNT_UNIT}" >/dev/null 2>&1
+  if systemctl start "${MOUNT_UNIT}"; then
+    log "${MOUNT_POINT} mounted from ${TARGET_DEV}"
+  else
+    log "WARNING ${MOUNT_UNIT} did not start for ${TARGET_DEV}"
+  fi
+}
+
+# An intact filesystem only needs mounting: a transient early-boot failure of
+# scratch.mount is not a reason to reformat anything.
+if is_block_device "${TARGET_DEV}" && device_in_use "${TARGET_DEV}"; then
+  log "${TARGET_DEV} already holds a filesystem"
+  start_mount_unit
+  exit 0
+fi
+
+CANDIDATES=($(blank_instance_store))
+# Counted through the positional parameters: wc pads its output on BSD,
+# and an array-length expansion would open a jinja comment in this template.
+set -- ${CANDIDATES[*]:-}
+CANDIDATE_COUNT=$#
+log "fstab names ${TARGET_DEV}; blank instance-store devices: ${CANDIDATES[*]:-none}"
+
+REBUILT=false
+case "${TARGET_DEV}" in
+  /dev/md*)
+    # A wiped member set has no superblocks left to assemble, so the array is
+    # created again rather than re-assembled.
+    if [[ ${CANDIDATE_COUNT} -lt 2 ]]; then
+      log "WARNING ${TARGET_DEV} needs at least 2 blank devices, found ${CANDIDATE_COUNT}; leaving ${MOUNT_POINT} unmounted"
+      exit 0
+    fi
+    mdadm --stop "${TARGET_DEV}" >/dev/null 2>&1
+    if ! echo yes | mdadm --create --force --run --level=0 \
+        --raid-devices="${CANDIDATE_COUNT}" "${TARGET_DEV}" "${CANDIDATES[@]}"; then
+      log "WARNING could not create ${TARGET_DEV}; leaving ${MOUNT_POINT} unmounted"
+      exit 0
+    fi
+    if [[ -f "${MDADM_CONF}" ]]; then
+      grep -v "^ARRAY ${TARGET_DEV} " "${MDADM_CONF}" > "${MDADM_CONF}.edh-new" \
+        && mv "${MDADM_CONF}.edh-new" "${MDADM_CONF}"
+    fi
+    mdadm --detail --scan | grep "^ARRAY ${TARGET_DEV} " >> "${MDADM_CONF}"
+    REBUILT=true
+    ;;
+  *)
+    if is_block_device "${TARGET_DEV}"; then
+      REBUILT=true
+    elif [[ ${CANDIDATE_COUNT} -eq 1 ]]; then
+      # The device was renamed across the stop. Point fstab at the one blank
+      # device this instance has.
+      log "${TARGET_DEV} is gone; repointing ${MOUNT_POINT} at ${CANDIDATES[0]}"
+      if ! awk -v old="${TARGET_DEV}" -v dev="${CANDIDATES[0]}" -v m="${MOUNT_POINT}" \
+          '$1 == old && $2 == m { $1 = dev } { print }' /etc/fstab > /etc/fstab.edh-new \
+          || ! awk -v d="${CANDIDATES[0]}" -v m="${MOUNT_POINT}" \
+          '$1 == d && $2 == m' /etc/fstab.edh-new | grep -q .; then
+        log "WARNING could not rewrite the ${MOUNT_POINT} line in /etc/fstab; leaving it alone"
+        rm -f /etc/fstab.edh-new
+        exit 0
+      fi
+      # Written in place rather than moved, so /etc/fstab keeps its inode.
+      cat /etc/fstab.edh-new > /etc/fstab
+      rm -f /etc/fstab.edh-new
+      TARGET_DEV="${CANDIDATES[0]}"
+      systemctl daemon-reload
+      REBUILT=true
+    else
+      log "WARNING ${TARGET_DEV} is missing and no single blank device is available; leaving ${MOUNT_POINT} unmounted"
+      exit 0
+    fi
+    ;;
+esac
+
+if [[ "${REBUILT}" != "true" ]]; then
+  exit 0
+fi
+
+log "building ext4 on ${TARGET_DEV}"
+if ! mkfs -t ext4 -F "${TARGET_DEV}"; then
+  log "WARNING mkfs failed on ${TARGET_DEV}; leaving ${MOUNT_POINT} unmounted"
+  exit 0
+fi
+
+# Mode 777 belongs to the filesystem root, not the mount point underneath it,
+# so it is set on the fresh filesystem before systemd mounts it.
+STAGE=$(mktemp -d)
+if mount "${TARGET_DEV}" "${STAGE}"; then
+  chmod 777 "${STAGE}"
+  umount "${STAGE}"
+fi
+rmdir "${STAGE}"
+
+log "rebuilt ${MOUNT_POINT} on ${TARGET_DEV}"
+start_mount_unit
+SCRATCH_HOOK_EOF
+
+  cat > "${UNIT}" << 'SCRATCH_UNIT_EOF'
+[Unit]
+Description=EDH scratch volume preparation
+After=local-fs.target
+Before=multi-user.target
+ConditionPathExists=/usr/local/sbin/edh-scratch-prepare.sh
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/edh-scratch-prepare.sh
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target
+SCRATCH_UNIT_EOF
+
+  systemctl daemon-reload
+  if ! systemctl enable edh-scratch-prepare.service; then
+    log_warning "Could not enable edh-scratch-prepare.service; ${SCRATCH_MOUNT} will not be rebuilt after a stop/start"
+  fi
+}
+
 build_scratch
 mount -a
+install_scratch_resume_hook
 # End: Configure Scratch Partition

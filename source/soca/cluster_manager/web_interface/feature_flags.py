@@ -25,7 +25,7 @@ from utils.validators import Validators
 # - VIRTUAL_DESKTOPS: Manage Virtual Desktops Views and APIs
 # - TARGET_NODES: Manage Target Nodes Views and APIs
 # - LOGIN_NODES: Manage Login Nodes Views and APIs (e.g: SSH section on the web UI)
-# - WEBSHELL: Enable the in-browser terminal tab on the SSH page. This requires the edh-webshell service to be running on the Login Nodes, which is configured via the login node bootstrap script (compute_node/extra/login_node.sh.j2). The webshell service listens on a configurable TCP port (default 7681) and the WebUI ALB is configured to forward traffic to that port on the Login Nodes when this feature is enabled.
+# - WEBSHELL: Enable the in-browser terminal tab on the SSH page. This requires the edh-webshell service to be running on the Login Nodes, which is configured via the login node bootstrap script (compute_node/extra/login_node.sh.j2). The webshell service listens on a configurable TCP port (default 918) and the WebUI ALB is configured to forward traffic to that port on the Login Nodes when this feature is enabled.
 # - HPC: Manage HPC Views and APIs, including My Jobs Queue, and web based job submission
 # - RUN_REMOTE_COMMAND: Allow to run Remote Command on the Controller
 # - FILE_BROWSER: Manage File Browser (My Files) Views and APIs
@@ -119,6 +119,24 @@ FEATURE_FLAGS = {
     # /configuration/FeatureFlags/PCS/* SSM overlay (no redeploy).
     "PCS": {"enabled": True, "allowed_users": [], "denied_users": []},
     "AI_ASSISTANT": {"enabled": True, "allowed_users": [], "denied_users": []},
+    # AWS Service Quota monitoring + increase-request admin page. Admin-gated
+    # (WebUI view and all APIs). Monitoring reads use controller-role IAM; the
+    # increase submit is separately IAM-gated
+    # (servicequotas:RequestServiceQuotaIncrease) with runtime AccessDenied
+    # handling. Ships enabled; scope per cluster via allowed_users /
+    # denied_users, or set enabled=False to ship it dark.
+    "SERVICE_QUOTAS": {"enabled": True, "allowed_users": [], "denied_users": []},
+    # Write capability for Service Quotas: submitting increase requests.
+    # Depends on SERVICE_QUOTAS (view). Disable to make the console read-only
+    # even where the controller role holds
+    # servicequotas:RequestServiceQuotaIncrease. The submit path is separately
+    # IAM-gated regardless of this flag.
+    "SERVICE_QUOTAS_WRITE": {
+        "enabled": True,
+        "allowed_users": [],
+        "denied_users": [],
+        "depends_on": ["SERVICE_QUOTAS"],
+    },
     # Golden Image Publish: self-service nomination and publish workflow for
     # software stack AMIs. You nominate a SAVED desktop, so this depends on
     # SAVED_DESKTOPS -- which itself chains VIRTUAL_DESKTOPS -- ensuring both the
@@ -478,13 +496,47 @@ def get_effective_flags():
     return SocaResponse(success=True, message=_flags)
 
 
+def user_listed(user, users) -> bool:
+    """Whether `user` is named in `users`, compared case-insensitively.
+
+    The directory lowercases a login before it binds, so two spellings of one
+    account must not read as two different subjects here.
+    """
+    if not user or not users:
+        return False
+    _subject = user.strip().lower()
+    return any(
+        Validators.is_string(value=_entry) and _entry.strip().lower() == _subject
+        for _entry in users
+    )
+
+
+def user_denied(user, denied_users) -> bool:
+    """Whether `user` is denied, as typed and as its bare account name.
+
+    A caller may present a login the directory accepts but a deny entry does
+    not spell the same way -- "ALICE", or a userPrincipalName whose prefix is
+    the account name. Both forms are tested against the list, so a deny entry
+    holds for every spelling that reaches the same account.
+    """
+    if not user or not denied_users:
+        return False
+    if user_listed(user=user, users=denied_users):
+        return True
+    _local, _at, _domain = user.strip().rpartition("@")
+    if not _at or not _local:
+        return False
+    return user_listed(user=_local, users=denied_users)
+
+
 def is_user_allowed(flag_name, user):
     """Whether `user` passes `flag_name` (enabled + deny/allow across users AND
     groups), returned as SocaResponse(success=True, message=<bool>). Mirrors the
-    API decorator so UI/template gates match it. Does not walk depends_on (UI
-    gates gate the parent separately). Group refs resolve via
-    utils.group_resolver (fail-closed). Consumed in-process (via .get("message")),
-    never an HTTP response, so intentionally not .as_flask()-wrapped.
+    API decorator so UI/template gates match it, user lists included: both read
+    them through user_denied/user_listed. Does not walk depends_on (UI gates
+    gate the parent separately). Group refs resolve via utils.group_resolver
+    (fail-closed). Consumed in-process (via .get("message")), never an HTTP
+    response, so intentionally not .as_flask()-wrapped.
     """
     from utils.group_resolver import resolve_membership
 
@@ -500,7 +552,7 @@ def is_user_allowed(flag_name, user):
     _denied_groups = _feature.get("denied_groups", []) or []
     _allowed_groups = _feature.get("allowed_groups", []) or []
 
-    if user in _denied_users:
+    if user_denied(user=user, denied_users=_denied_users):
         return SocaResponse(success=True, message=False)
     for _g in _denied_groups:
         _m = resolve_membership(user, _g)
@@ -509,7 +561,7 @@ def is_user_allowed(flag_name, user):
 
     if not _allowed_users and not _allowed_groups:
         return SocaResponse(success=True, message=True)
-    if user in _allowed_users:
+    if user_listed(user=user, users=_allowed_users):
         return SocaResponse(success=True, message=True)
     for _g in _allowed_groups:
         _m = resolve_membership(user, _g)

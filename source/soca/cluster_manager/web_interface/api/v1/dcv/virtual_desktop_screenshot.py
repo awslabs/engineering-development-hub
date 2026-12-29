@@ -164,13 +164,6 @@ class VirtualDesktopScreenshot(Resource):
             bucket = SocaConfig(key="/configuration/S3Bucket").get_value().get("message")
             use_dedicated_bucket = False
 
-        # Determine the right S3 key. In high-scale mode, screenshots are
-        # named by the broker session Id (DcvScreenshotPoller saves
-        # `<broker_session_id>.jpg`), but the frontend passes our SOCA
-        # session_uuid as `session_id`. Resolve the broker handle from DB
-        # via `authentication_token` (reused column) when HS is enabled.
-        # In non-HS mode, the local DCV session id == SOCA session_uuid,
-        # so the input is already correct.
         is_high_scale = (
             str(
                 SocaConfig(key="/dcv/high_scale_enabled")
@@ -180,50 +173,41 @@ class VirtualDesktopScreenshot(Resource):
             .lower()
             == "true"
         )
-        s3_session_id = args["session_id"]
-        if is_high_scale:
-            try:
-                from models import VirtualDesktopSessions
-                _row = VirtualDesktopSessions.query.filter_by(
-                    session_uuid=args["session_id"], is_active=True
-                ).first()
-                if _row and _row.authentication_token:
-                    s3_session_id = _row.authentication_token
-                # Ownership check: the session owner, or a user holding an
-                # active sharing grant on this session, may view its screenshot.
-                _requesting_user = request.headers.get("X-EDH-USER", "") or session.get("user", "")
-                if (
-                    _row
-                    and _row.session_owner != _requesting_user
-                    and not _is_active_shared_guest(_row.authentication_token, _requesting_user)
-                ):
-                    return SocaError.VIRTUAL_DESKTOP_AUTHENTICATION_ERROR(
-                        helper="Not authorized to view this screenshot",
-                        status_code=403,
-                    ).as_flask()
-            except Exception as err:
-                logger.warning(
-                    f"VirtualDesktopScreenshot: lookup of broker session id failed: {err}"
+        # No active row means no owner to check, so refuse.
+        try:
+            from models import VirtualDesktopSessions
+            _row = VirtualDesktopSessions.query.filter_by(
+                session_uuid=args["session_id"], is_active=True
+            ).first()
+        except Exception as err:
+            logger.warning(
+                f"VirtualDesktopScreenshot: session lookup failed: {err}"
+            )
+            _row = None
+
+        _requesting_user = request.headers.get("X-EDH-USER", "") or session.get(
+            "user", ""
+        )
+        if (
+            _row is None
+            or not _requesting_user
+            or (
+                _row.session_owner != _requesting_user
+                and not _is_active_shared_guest(
+                    broker_session_id=_row.authentication_token,
+                    username=_requesting_user,
                 )
-        else:
-            # Non-HS: still enforce ownership.
-            try:
-                from models import VirtualDesktopSessions
-                _row = VirtualDesktopSessions.query.filter_by(
-                    session_uuid=args["session_id"], is_active=True
-                ).first()
-                _requesting_user = request.headers.get("X-EDH-USER", "") or session.get("user", "")
-                if (
-                    _row
-                    and _row.session_owner != _requesting_user
-                    and not _is_active_shared_guest(_row.authentication_token, _requesting_user)
-                ):
-                    return SocaError.VIRTUAL_DESKTOP_AUTHENTICATION_ERROR(
-                        helper="Not authorized to view this screenshot",
-                        status_code=403,
-                    ).as_flask()
-            except Exception:
-                pass  # fail-open on lookup error (legacy clusters may not have the column)
+            )
+        ):
+            return SocaError.VIRTUAL_DESKTOP_AUTHENTICATION_ERROR(
+                helper="Not authorized to view this screenshot",
+                status_code=403,
+            ).as_flask()
+
+        # In high-scale mode screenshots are named by the broker session id.
+        s3_session_id = _row.session_uuid
+        if is_high_scale and _row.authentication_token:
+            s3_session_id = _row.authentication_token
 
         # Dedicated bucket has flat keys (no prefix). Legacy shared
         # bucket nests under <cluster>/dcv/screenshots/.

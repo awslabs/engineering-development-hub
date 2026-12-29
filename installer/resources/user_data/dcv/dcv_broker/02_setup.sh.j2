@@ -10,6 +10,7 @@
 
 # Validate umask
 {% include "templates/linux/umask.sh.j2" %}
+{% include "templates/linux/crypto_policy.sh.j2" %}
 
 # Verify previous EDH Bootstrap lock presence
 if [[ -f "/root/.edh_bootstrap_dcv_{{ context.get('/configuration/ClusterId') }}_completed" ]]; then
@@ -17,6 +18,9 @@ if [[ -f "/root/.edh_bootstrap_dcv_{{ context.get('/configuration/ClusterId') }}
 fi
 
 {% include "templates/linux/system_packages/packages_management.sh.j2" %}
+
+# EDH bootstrap folder (this script runs from it). Set before awscli.sh.j2, which stages its download in it.
+EDH_BOOTSTRAP_ASSETS_FOLDER="/root/edh_bootstrap_$(instance_id)"
 
 {% include "templates/linux/aws_ssm_agent.sh.j2" %}
 
@@ -46,57 +50,70 @@ DCV_STAGING="/root/edh_bootstrap_$(instance_id)/dcv_staging"
 mkdir -p ${DCV_STAGING}
 pushd ${DCV_STAGING}
 
-{% if context.get("/configuration/BaseOS") == "amazonlinux2" %}
-  {% set BROKER_OS = "al2" %}
-{% elif context.get("/configuration/BaseOS") == "amazonlinux2023" %}
-  {% set BROKER_OS = "al2023" %}
-{% elif context.get("/configuration/BaseOS") in ("rhel8", "rocky8") %}
-  {% set BROKER_OS = "el8" %}
-{% elif context.get("/configuration/BaseOS") in ("rhel9", "rocky9") %}
-  {% set BROKER_OS = "el9" %}
-{% elif context.get("/configuration/BaseOS") == "ubuntu2204" %}
-  {% set BROKER_OS = "ubuntu2204" %}
-{% elif context.get("/configuration/BaseOS") == "ubuntu2404" %}
-  {% set BROKER_OS = "ubuntu2404" %}
-{% else %}
-  exit_fail "Unsupported OS for DCV Broker: {{ context.get("/configuration/BaseOS") }}"
+{% set _dcv_base_os = context.get("/configuration/BaseOS") %}
+{% set BROKER_OS = context.get("/system/dcv/family_map/session_manager_broker/" ~ _dcv_base_os)
+                   or context.get("/system/dcv/family_map/default/" ~ _dcv_base_os) %}
+{% if not BROKER_OS %}
+  exit_fail "No DCV package family mapped for base OS {{ _dcv_base_os }}. Add it under system.dcv.family_map.default in default_config.yml"
 {% endif %}
 
 BROKER_URL="{{ context.get("/system/dcv/session_manager_broker/" ~ BROKER_OS ~ "/url") }}"
 BROKER_SHA256="{{ context.get("/system/dcv/session_manager_broker/" ~ BROKER_OS ~ "/sha256") }}"
 
+if [[ -z "${BROKER_URL}" ]]; then
+    exit_fail "No DCV Session Manager Broker artifact configured at system.dcv.session_manager_broker.{{ BROKER_OS }} (base OS {{ _dcv_base_os }})"
+fi
+
 {% if BROKER_OS == "al2023" %}
-    if ! verify_package_installed java-11-amazon-corretto; then
-        packages_install java-11-amazon-corretto
-    fi
-{% elif BROKER_OS in ("el8", "el9") %}
-    if ! verify_package_installed java-11-openjdk; then
-        packages_install java-11-openjdk
-    fi
-{% elif BROKER_OS in ("ubuntu2204", "ubuntu2404") %}
-    if ! verify_package_installed openjdk-11-jdk; then
-        packages_install openjdk-11-jdk
-    fi
+  {% set _broker_jre = ["java-11-amazon-corretto", "java-17-amazon-corretto", "java-21-amazon-corretto"] %}
+{% elif BROKER_OS in ("el8", "el9", "el10") %}
+  {% set _broker_jre = ["java-11-openjdk", "java-17-openjdk", "java-21-openjdk"] %}
+{% elif BROKER_OS in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
+  {% set _broker_jre = ["openjdk-11-jdk", "openjdk-17-jdk", "openjdk-21-jdk"] %}
 {% else %}
-    exit_fail "Unsupported DCV Broker package family for the Java runtime: {{ BROKER_OS | default(context.get('/configuration/BaseOS'), true) }}"
+  exit_fail "Unsupported DCV Broker package family for the Java runtime: {{ BROKER_OS | default(context.get('/configuration/BaseOS'), true) }}"
 {% endif %}
+
+# The broker needs Java 11 or newer; take the oldest the distro still carries.
+_BROKER_JRE_READY=false
+for _jre in {{ _broker_jre | join(" ") }}; do
+    if verify_package_installed "${_jre}"; then
+        _BROKER_JRE_READY=true
+        break
+    fi
+done
+if [[ "${_BROKER_JRE_READY}" != "true" ]]; then
+    for _jre in {{ _broker_jre | join(" ") }}; do
+        if packages_available "${_jre}"; then
+            packages_install "${_jre}"
+            _BROKER_JRE_READY=true
+            break
+        fi
+    done
+fi
+if [[ "${_BROKER_JRE_READY}" != "true" ]]; then
+    exit_fail "No Java runtime available for the DCV broker on {{ _dcv_base_os }}; tried {{ _broker_jre | join(' ') }}"
+fi
 
 
 if ! verify_package_installed dcv-session-manager-broker; then
     log_info "DCV Session Manager Broker not found, installing it from $BROKER_URL..."
     file_download --download-url="{{context.get("/system/dcv/gpg_key_url")}}" --save-as="NICE-GPG-KEY"
-    {% if context.get("/configuration/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+    {% set _dcv_format = context.get("/system/dcv/family_format/" ~ BROKER_OS) %}
+    {% if _dcv_format == "deb" %}
         gpg --import NICE-GPG-KEY
         file_download --download-url="${BROKER_URL}" --save-as="nice-dcv-session-manager-broker.deb" --sha256-checksum="${BROKER_SHA256}"
         if ! packages_install_file ./nice-dcv-session-manager-broker.deb; then
             exit_fail "Unable to Install NICE DCV Session Manager Broker package. Please check the logs for more details."
         fi
-    {% else %}
+    {% elif _dcv_format == "rpm" %}
         rpm --import "NICE-GPG-KEY"
         file_download --download-url="${BROKER_URL}" --save-as="nice-dcv-session-manager-broker.rpm" --sha256-checksum="${BROKER_SHA256}"
         if ! packages_install_file ./nice-dcv-session-manager-broker.rpm; then
             exit_fail "Unable to Install NICE DCV Session Manager Broker package. Please check the logs for more details."
         fi
+    {% else %}
+        exit_fail "No packaging format for DCV family {{ BROKER_OS }}. Add it under system.dcv.family_format in default_config.yml"
     {% endif %}
 else
     log_info "DCV Session Manager Broker already installed, skipping installation"
@@ -121,7 +138,7 @@ if [[ -f /etc/dcv-session-manager-broker/session-manager-broker.properties ]]; t
 fi
 
 cat > /etc/dcv-session-manager-broker/session-manager-broker.properties << BROKER_EOF
-# EDH DCV Broker Configuration — generated at ${TIMESTAMP}
+# EDH DCV Broker Configuration -- generated at ${TIMESTAMP}
 enable-authorization-server = false
 enable-authorization = false
 enable-agent-authorization = false
@@ -225,17 +242,29 @@ if [[ -n "${CA_SECRET_ARN}" ]]; then
     fi
 fi
 
-# Start broker
+# Start broker. Restart, not start: the broker deb's postinst already brings
+# the service up, and install_shared_broker_ca above deletes the keystores the
+# running broker generated from the old CA. A plain start is then a no-op on an
+# already-active unit and the broker dies on the missing
+# keystore_broker2broker.jks. A restart makes the launcher regenerate all four
+# keystores from whichever CA is now on disk.
 systemctl enable dcv-session-manager-broker
-systemctl start dcv-session-manager-broker
+systemctl restart dcv-session-manager-broker
 
 # Install + start CloudWatch Agent for host-level metrics (mem, swap,
 # disk, procstat). Config lives in SSM Parameter Store at
 # /edh/${EDH_CLUSTER_ID}/cwagent/dcv-host-config -- single source of
 # truth so config changes don't require redeploy. Best-effort: never
 # fail the broker boot if cwagent install hiccups.
+# Best-effort for real: packages_install is fatal after its retries, and
+# amazon-cloudwatch-agent is not in Ubuntu's archive at all (it ships as a
+# downloaded deb), so asking for it unconditionally killed the broker boot.
 if ! verify_package_installed amazon-cloudwatch-agent-ctl; then
-    packages_install amazon-cloudwatch-agent
+    if packages_available amazon-cloudwatch-agent; then
+        packages_install amazon-cloudwatch-agent
+    else
+        log_warning "amazon-cloudwatch-agent is not published for this distro; host metrics will be unavailable"
+    fi
 fi
 
 if command -v amazon-cloudwatch-agent-ctl >/dev/null 2>&1; then
@@ -249,10 +278,10 @@ fi
 # broker honors regardless of authorization mode (HTTP 200 + JSON body
 # containing "Sessions" key once Ignite/Jetty are fully wired). Earlier
 # revisions polled GET /sessionConnectionData/aSession/aOwner expecting the
-# string "No authorization header" — but enable-authorization=false (as
+# string "No authorization header" -- but enable-authorization=false (as
 # configured here) never returns that string, so the probe never matched.
 #
-# Allow up to 20 minutes total (40 attempts × 30s) for first-boot Ignite
+# Allow up to 20 minutes total (40 attempts x 30s) for first-boot Ignite
 # cluster bootstrap. If the probe fails we log loudly but DO NOT exit;
 # subsequent bootstrap steps (screenshot rule enable, CLI install) are still
 # valuable for operator follow-up debug, and the broker may come up shortly
@@ -260,12 +289,14 @@ fi
 VERIFY_MAX_ATTEMPTS=40
 VERIFY_COUNT=0
 BROKER_READY=false
+# Private file rather than a fixed /tmp path: root writes it on every attempt.
+BROKER_PROBE=$(edh_temp_file) || exit_fail "Unable to stage the broker readiness probe response"
 while [[ ${VERIFY_COUNT} -lt ${VERIFY_MAX_ATTEMPTS} ]]; do
-    HTTP_CODE=$(curl -k -s -o /tmp/dcv_broker_probe.json -w "%{http_code}" \
+    HTTP_CODE=$(curl -k -s -o "${BROKER_PROBE}" -w "%{http_code}" \
         -X POST -H "Content-Type: application/json" \
         --data '{}' \
         "https://localhost:${BROKER_CLIENT_PORT}/describeSessions" 2>/dev/null || echo "000")
-    if [[ "${HTTP_CODE}" == "200" ]] && grep -q '"Sessions"' /tmp/dcv_broker_probe.json 2>/dev/null; then
+    if [[ "${HTTP_CODE}" == "200" ]] && grep -q '"Sessions"' "${BROKER_PROBE}" 2>/dev/null; then
         log_info "DCV Broker verification succeeded (attempt $((VERIFY_COUNT + 1)))"
         BROKER_READY=true
         break
@@ -278,7 +309,7 @@ done
 if [[ "${BROKER_READY}" != "true" ]]; then
     log_error "DCV Broker failed to verify after ${VERIFY_MAX_ATTEMPTS} attempts; continuing bootstrap so dependent steps (screenshot rule enable, CLI install) still execute"
 fi
-rm -f /tmp/dcv_broker_probe.json
+rm -f "${BROKER_PROBE}"
 
 # ----------------------------------------------------------------------
 # DCV Session Manager CLI (admin convenience tool)
@@ -295,7 +326,10 @@ CLI_URL="{{ context.get('/system/dcv/session_manager_cli/noarch/url') }}"
 CLI_SHA256="{{ context.get('/system/dcv/session_manager_cli/noarch/sha256') }}"
 CLI_VERSION="{{ context.get('/system/dcv/session_manager_cli/noarch/version') }}"
 CLI_INSTALL_DIR="/opt/edh/{{context.get("/configuration/ClusterId")}}/dcv-session-manager-cli"
-CLI_ZIP="/tmp/dcv-session-manager-cli.zip"
+# The download is sha256-verified below, but the staging path still has to
+# be one no other user can pre-create or swap between verify and unzip.
+CLI_STAGING=$(edh_temp_dir) || exit_fail "Unable to stage the DCV Session Manager CLI download"
+CLI_ZIP="${CLI_STAGING}/dcv-session-manager-cli.zip"
 
 file_download --download-url="${CLI_URL}" --save-as="${CLI_ZIP}" --sha256-checksum="${CLI_SHA256}"
 
@@ -307,7 +341,7 @@ mkdir -p "${CLI_INSTALL_DIR}"
 unzip -q -o "${CLI_ZIP}" -d "${CLI_INSTALL_DIR}"
 
 # The zip extracts to a versioned subfolder (e.g.
-#   nice-dcv-session-manager-cli-2025.0.0-159/
+#   nice-dcv-session-manager-cli-2026.0.0-160/
 #     dcvsmcli/         <- python package (not the launcher)
 #     dcvsm             <- the CLI launcher (this is what we want)
 #     conf/dcvsmcli.conf

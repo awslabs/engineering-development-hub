@@ -26,9 +26,13 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+from collections import Counter
 from typing import List, Optional
 
-from .models import DOMAIN_SUFFIX, Health, Lifecycle, Peer
+from utils.response import SocaResponse
+
+from .models import DOMAIN_SUFFIX, Health, Lifecycle, MeshMeta, Peer
+from .peer_validation import validate_peer_plan
 
 logger = logging.getLogger("soca_logger")
 
@@ -53,6 +57,7 @@ def render_block(
     *,
     mesh_id: str,
     peers: List[Peer],
+    meta: Optional[MeshMeta] = None,
     health_by_cluster: Optional[dict] = None,
 ) -> str:
     """
@@ -74,30 +79,47 @@ def render_block(
         "",
     ]
 
+    # First pass: keep only rows that earn a hostname. A row qualifies if it is
+    # trustworthy: its prefixes must be the slot the mesh plan assigns to its
+    # site_seq, re-derived from the mesh metadata rather than read from the row,
+    # and its string fields must carry no CR/LF. This is the same predicate the
+    # tunnel renderer uses, so both agree on which rows are usable and neither
+    # can be fed a foreign or malformed prefix (the finding's ensure-interface.sh
+    # / hosts consumer). Unguarded, one unusable row made controller_v6 raise and
+    # dropped the names of every other peer.
+    candidates: List[Peer] = []
     for peer in peers:
         if peer.lifecycle != Lifecycle.ACTIVE:
             continue
         if health_by_cluster.get(peer.cluster_id) == Health.UNAVAILABLE:
             continue
-        # The schema validator defaults a missing prefix to the empty string and
-        # never rejects a malformed one, so an ACTIVE row without a usable address
-        # plan reaches here and makes controller_v6 raise. Unguarded, that aborted
-        # the whole block and dropped the names of every other peer, so one bad
-        # row cost name resolution across the mesh.
-        #
-        # Asked as "does the plan parse", not "is it non-empty". The emptiness
-        # form let a hand-edited ':3::/64' through, and that raised in exactly the
-        # way this guard was written to prevent. Peer.address_plan_error is shared
-        # with the tunnel renderer so both agree on which rows are usable.
-        plan_error = peer.address_plan_error
-        if plan_error is not None:
+        _check = validate_peer_plan(peer=peer, meta=meta)
+        if _check.success is not True:
             logger.warning(
                 "skipping peer %s in the hosts block: %s",
                 peer.cluster_id,
-                plan_error,
+                _check.message,
             )
             continue
+        candidates.append(peer)
 
+    # Second pass: site_seq is the slot index, so two ACTIVE rows sharing one
+    # resolve to the SAME slot (each passes plan validation on its own) and would
+    # map one hostname to one address while another cluster's hostname maps to a
+    # colliding one. This mirrors the tunnel's collision guard: drop every row in
+    # a colliding slot and log it, rather than publishing a name that resolves to
+    # whichever row sorted last. There is no self row here (the local cluster does
+    # not resolve itself through the mesh block), so no self slot is seeded.
+    seq_counts = Counter(p.site_seq for p in candidates)
+    for peer in candidates:
+        if seq_counts[peer.site_seq] > 1:
+            logger.warning(
+                "skipping peer %s in the hosts block: site_seq %s collides with "
+                "another active row, so the slot is ambiguous",
+                peer.cluster_id,
+                peer.site_seq,
+            )
+            continue
         # Built from the peer's own property rather than assembled here, so the
         # rendered name and Peer.hostname cannot diverge.
         hostname = peer.hostname
@@ -224,22 +246,27 @@ def write_for_peers(
     *,
     mesh_id: str,
     peers: List[Peer],
+    meta: Optional[MeshMeta] = None,
     health_by_cluster: Optional[dict] = None,
     hosts_path: str = HOSTS_FILE,
     dry_run: bool = False,
-) -> bool:
+) -> SocaResponse:
     """
-    Render and apply in one call. Returns whether the file changed.
+    Render and apply in one call.
+
+    Returns SocaResponse(success=True, message=<changed>); read .message for
+    whether the file changed.
 
     `dry_run` is forwarded rather than dropped. apply_to_hosts_file has always
     supported it and this wrapper did not accept it, so `serve --dry-run`
     suppressed the tunnel changes and rewrote /etc/hosts for real, against the
     flag's documented contract of applying nothing.
     """
-    return apply_to_hosts_file(
+    changed = apply_to_hosts_file(
         render_block(
-            mesh_id=mesh_id, peers=peers, health_by_cluster=health_by_cluster
+            mesh_id=mesh_id, peers=peers, meta=meta, health_by_cluster=health_by_cluster
         ),
         hosts_path=hosts_path,
         dry_run=dry_run,
     )
+    return SocaResponse(success=True, message=changed)

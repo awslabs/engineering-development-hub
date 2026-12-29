@@ -19,8 +19,11 @@
         CACHE_CMD="/usr/local/bin/redis-cli"
         if [[ ! -f ${CACHE_CMD} ]]; then
           log_info "Building redis-cli client with --tls support"
-          file_download --download-url="{{ context.get("/system/cache_client/redis/url") }}"  --save-as="redis-stable.tar.gz"
-          tar xvzf redis-stable.tar.gz --strip-components=1 -C .
+          {% if not context.get("/system/cache_client/redis/sha256") %}
+          exit_fail "/system/cache_client/redis/sha256 not set; redis-cli download unverified"
+          {% endif %}
+          file_download --download-url="{{ context.get("/system/cache_client/redis/url") }}" --save-as="redis.tar.gz" --sha256-checksum="{{ context.get("/system/cache_client/redis/sha256") }}"
+          tar xvzf redis.tar.gz --strip-components=1 -C .
           make distclean
           make redis-cli BUILD_TLS=yes
           sudo install -m 755 src/redis-cli /usr/local/bin/

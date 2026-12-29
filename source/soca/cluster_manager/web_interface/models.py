@@ -89,6 +89,26 @@ project_application_profile_association = Table(
     ),
 )
 
+# Association table linking software stacks and VDI capacity groups. A group is
+# reusable across stacks; a stack may offer more than one group. Mirrors
+# project_software_stack_association above.
+software_stack_capacity_group_association = Table(
+    "software_stack_capacity_group",
+    db.Model.metadata,
+    db.Column(
+        "software_stack_id",
+        db.Integer,
+        ForeignKey("software_stacks.id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    db.Column(
+        "capacity_group_id",
+        db.Integer,
+        ForeignKey("virtual_desktop_capacity_groups.id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+)
+
 
 class BaseModel(db.Model):
     __abstract__ = True
@@ -132,6 +152,8 @@ class ApiKeys(BaseModel):
     scope = db.Column(db.String(255), nullable=False)
     created_on = db.Column(db.DateTime, nullable=False)
     deactivated_on = db.Column(db.DateTime)
+    # Set while the account is missing from or disabled in the directory.
+    suspended_at = db.Column(db.DateTime, nullable=True)
 
 
 class ApiTokens(BaseModel):
@@ -152,6 +174,8 @@ class ApiTokens(BaseModel):
     created_at = db.Column(db.DateTime, nullable=False)
     revoked_at = db.Column(db.DateTime, nullable=True)
     created_by = db.Column(db.String(255), nullable=False)
+    # Set while the account is missing from or disabled in the directory.
+    suspended_at = db.Column(db.DateTime, nullable=True)
 
     __table_args__ = (
         db.Index("idx_api_tokens_user", "user", "token_type", "revoked_at"),
@@ -243,9 +267,17 @@ class VirtualDesktopSessions(BaseModel):
     session_uuid = db.Column(
         db.String(36), nullable=False, index=True
     )  # Manage EC2 tag edh:DCVSessionUUID as well as session ID
+    # The title the owner typed, Unicode, stored as entered (see
+    # utils.session_naming). The ONLY authority for the name: tag values carry
+    # session_uuid[:8] instead. Updated by api/v1/dcv/rename_virtual_desktop.
     session_name = db.Column(
         db.String(255), nullable=False
     )  # Session name specified by the user
+    # JSON: what this launch was ASKED for, so it can be launched again.
+    # Written once at create and never updated -- it records a request, not
+    # current state. Nullable: rows predating the column have none, and
+    # api/v1/dcv/session_launch_parameters reconstructs for those.
+    launch_parameters = db.Column(db.Text, nullable=True)
     session_project = db.Column(db.String(255), nullable=False)  # Project
     session_state = db.Column(SessionState, nullable=False)
     session_type = db.Column(db.String(255), nullable=False)  # console or virtual
@@ -288,9 +320,31 @@ class VirtualDesktopSessions(BaseModel):
     support_hibernation = db.Column(
         db.Boolean, nullable=False
     )  # If EC2 host has hibernation turned on/off
+    is_hibernated = db.Column(
+        db.Boolean, nullable=False, default=False, server_default="false"
+    )  # Whether EC2 accepted the desktop's last stop as a hibernation.
+    # Distinct from support_hibernation, which is only the launch-time INTENT:
+    # EC2 performs an ordinary shutdown when hibernation fails, so an instance
+    # launched with HibernationOptions can still stop without a RAM image. The
+    # session_state_watcher sets this from the EC2 state transition reason
+    # (Client.UserInitiatedHibernate) on the transition to stopped, and clears
+    # it on the transition back to running. That reason code does NOT prove an
+    # image was written -- see EC2_HIBERNATED_STATE_REASON -- so this is the
+    # strongest signal available, not a guarantee. Read by the stopped-session
+    # reaper, which must not destroy a preserved session, and by the WebUI tile.
     is_spot = db.Column(
         db.Boolean, nullable=False, default=False, server_default="false"
     )  # EC2 Spot-backed desktop: ephemeral, not idle-stopped or resumed
+    stopped_by = db.Column(
+        db.String(255)
+    )  # Login of whoever asked for the last stop, NULL when the platform
+    # stopped it (schedule, idle-stop, error recovery). The scheduler refuses to
+    # auto-start a desktop whose stop was somebody's decision: restarting it
+    # overrides that, and for a hibernated desktop it spends the memory image
+    # the owner was preserving. Set by the stop API, cleared by the
+    # session_state_watcher on the transition back to running -- not at start
+    # time, because a start that fails leaves the desktop stopped and the
+    # owner's decision still standing.
     resume_saved_image_id = db.Column(
         db.Integer, index=True
     )  # If this session was launched by resuming a saved image, the vdi_saved_images.id;
@@ -416,6 +470,17 @@ class SoftwareStacks(BaseModel):
     ami_arch = db.Column(db.String(255), nullable=False)
     ami_base_os = db.Column(db.String(255), nullable=False)
     ami_root_disk_size = db.Column(db.Integer, nullable=False)
+    # AMI firmware requirements, read from describe_images at registration.
+    # EC2 refuses RunInstances when the instance type cannot satisfy either, so
+    # these drive the launch picker's compatibility state.
+    # Nullable for backward-compat with rows created before these columns
+    # existed (same added-column pattern as share_scope), and because most AMIs
+    # declare neither: a Windows Server 2022 base AMI has no BootMode and no
+    # TpmSupport at all. NULL therefore means "no known constraint" whether the
+    # row is old or the AMI simply never declared one, and both read the same
+    # way -- the compatibility check fails OPEN on NULL.
+    ami_boot_mode = db.Column(db.String(20), nullable=True, default=None)
+    ami_tpm_support = db.Column(db.String(20), nullable=True, default=None)
     # Stack Info
     created_on = db.Column(db.DateTime, nullable=False)
     created_by = db.Column(db.String(255), nullable=False)
@@ -474,6 +539,23 @@ class SoftwareStacks(BaseModel):
         back_populates="software_stacks",
     )
 
+    # Ordered instance-type fallback lists offered for this stack. Empty list
+    # means the stack offers only the per-type picker (today's behavior).
+    capacity_groups = relationship(
+        "VirtualDesktopCapacityGroups",
+        secondary=software_stack_capacity_group_association,
+        back_populates="software_stacks",
+    )
+
+    # Optional launch-form policy row. Absent means "both" -- a user may pick
+    # either an instance type or a capacity group.
+    launch_policy = relationship(
+        "SoftwareStackLaunchPolicy",
+        back_populates="software_stack",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
+
     def as_dict(self, exclude_columns=None, allowed_project_ids=None):
         exclude_columns = exclude_columns or []
         result = super().as_dict(exclude_columns=exclude_columns)
@@ -513,6 +595,41 @@ class SoftwareStacks(BaseModel):
         else:
             result["profile"] = {}
 
+        # Active capacity groups offered for this stack, each with its ranked
+        # list. The launch picker reads this from the same payload it already
+        # reads profile.allowed_instance_types from.
+        #
+        # instance_types and lifecycles are PARALLEL and instance_types may
+        # repeat a type: an entry is a shape plus a lifecycle, so one group can
+        # hold the same shape on-demand and on spot. has_spot drives the "may
+        # be interruptible" disclosure on the picker, because a spot desktop
+        # can be reclaimed by AWS and the UI already refuses to pause or
+        # schedule one.
+        result["capacity_groups"] = [
+            {
+                "id": _group.id,
+                "group_name": _group.group_name,
+                "description": _group.description,
+                "instance_types": [_e.instance_type for _e in _group.entries],
+                "lifecycles": [
+                    _e.lifecycle or "on-demand" for _e in _group.entries
+                ],
+                "has_spot": any(
+                    (_e.lifecycle or "on-demand") == "spot"
+                    for _e in _group.entries
+                ),
+            }
+            for _group in self.capacity_groups
+            if _group.is_active and _group.entries
+        ]
+        # What the launch form may offer: both | group | type. No row means
+        # "both", so an unconfigured stack keeps today's behaviour.
+        result["instance_type_selection"] = (
+            self.launch_policy.instance_type_selection
+            if self.launch_policy
+            else "both"
+        )
+
         return result
 
 
@@ -538,6 +655,265 @@ class VirtualDesktopProfiles(BaseModel):
     max_root_size = db.Column(db.Integer, nullable=False)  # max root size in GB
 
     software_stacks = relationship("SoftwareStacks", back_populates="profile")
+
+
+class VirtualDesktopCapacityGroups(BaseModel):
+    """Admin-assembled, ordered list of instance types tried in rank order.
+
+    A capacity group turns a hard capacity refusal into a walk down a ladder
+    the admin chose, instead of the user re-submitting the launch form one size
+    at a time. It is a PREFERENCE ORDER, never a grant: every member must also
+    be inside the bound stack profile's allowed_instance_types, which is
+    checked when the group is saved or bound (see utils.capacity_group_service).
+
+    Deliberately explicit entries rather than a wildcard pattern. A pattern
+    expands to a SET and carries no rank, and a pattern re-expanded after a new
+    instance family is registered would silently add an unranked rung to a live
+    ladder. The pattern lives on the profile, which decides what is permissible.
+
+    Nothing about a group is copied onto a desktop row -- the group is policy,
+    evaluated live at request time, so editing a ladder changes the next launch
+    without touching desktops that already exist.
+    """
+
+    __tablename__ = "virtual_desktop_capacity_groups"
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    group_name = db.Column(db.String(255), nullable=False)
+    description = db.Column(db.String(500))
+    created_on = db.Column(db.DateTime, nullable=False)
+    created_by = db.Column(db.String(255), nullable=False)
+    deactivated_on = db.Column(db.DateTime)
+    deactivated_by = db.Column(db.String(255))
+    is_active = db.Column(db.Boolean, nullable=False, index=True)
+
+    # When True the end user may TRUNCATE the ladder from the bottom at launch
+    # ("do not go below this size"). A user can only narrow the admin's ladder,
+    # never extend it.
+    allow_user_floor = db.Column(db.Boolean, nullable=False, default=True)
+
+    # Relationships
+    entries = relationship(
+        "VirtualDesktopCapacityGroupEntries",
+        back_populates="capacity_group",
+        cascade="all, delete-orphan",
+        order_by="VirtualDesktopCapacityGroupEntries.rank",
+    )
+    # Optional start-preference row. Absent means "strict_order".
+    start_policy = relationship(
+        "VirtualDesktopCapacityGroupPolicy",
+        back_populates="capacity_group",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
+    # Optional permit row. Absent means the group permits its own types.
+    permit_policy = relationship(
+        "VirtualDesktopCapacityGroupPermit",
+        back_populates="capacity_group",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
+    software_stacks = relationship(
+        "SoftwareStacks",
+        secondary=software_stack_capacity_group_association,
+        back_populates="capacity_groups",
+    )
+
+
+class VirtualDesktopCapacityGroupEntries(BaseModel):
+    """One entry in a capacity group's priority list. rank 1 is attempted first.
+
+    An entry is a SHAPE PLUS A WAY OF BUYING IT: (instance_type, lifecycle).
+    The same instance type may appear twice in one group, once on-demand and
+    once on spot, which is the whole point of carrying lifecycle here rather
+    than as a per-launch flag -- "c8i.2xlarge on-demand, else c8i.2xlarge spot"
+    is an admin cost policy, and lifecycle has no other per-type home in EDH.
+    Hence the uniqueness below is on (group, type, lifecycle); a constraint on
+    (group, type) alone would forbid exactly that pattern.
+
+    Ranks are dense (1..N) and renumbered by the service on every write, so the
+    stored order always matches what the admin submitted. Reorders are applied
+    as a delete-then-insert inside one transaction rather than as in-place
+    UPDATEs: swapping two ranks with row-by-row UPDATEs transiently duplicates a
+    rank and trips the unique constraint below.
+    """
+
+    __tablename__ = "virtual_desktop_capacity_group_entries"
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    capacity_group_id = db.Column(
+        db.Integer,
+        ForeignKey("virtual_desktop_capacity_groups.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    instance_type = db.Column(db.String(64), nullable=False)
+    # "on-demand" or "spot". Validated against capacity_group_service.LIFECYCLES
+    # on write; a default keeps every pre-lifecycle row readable as on-demand.
+    lifecycle = db.Column(
+        db.String(16), nullable=False, default="on-demand", server_default="on-demand"
+    )
+    rank = db.Column(db.Integer, nullable=False)
+
+    capacity_group = relationship(
+        "VirtualDesktopCapacityGroups", back_populates="entries"
+    )
+    # Absent means ordinary on-demand or spot capacity.
+    odcr = relationship(
+        "VirtualDesktopCapacityGroupEntryOdcr",
+        back_populates="entry",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
+
+    __table_args__ = (
+        db.UniqueConstraint(
+            "capacity_group_id", "rank", name="uq_vd_capacity_group_rank"
+        ),
+        db.UniqueConstraint(
+            "capacity_group_id",
+            "instance_type",
+            "lifecycle",
+            name="uq_vd_capacity_group_type_lifecycle",
+        ),
+    )
+
+
+class VirtualDesktopCapacityGroupEntryOdcr(BaseModel):
+    """Optional Capacity Reservation backing one capacity group entry.
+
+    A separate table because create_all only creates missing TABLES, so a new
+    column would need a manual ALTER on every existing cluster.
+
+    odcr_fallback_to_od_when_full carries the same meaning as on a pool entry:
+    True takes ordinary on-demand capacity when the reservation is full, False
+    treats it as the rung's cap.
+    """
+
+    __tablename__ = "virtual_desktop_capacity_group_entry_odcr"
+    entry_id = db.Column(
+        db.Integer,
+        ForeignKey(
+            "virtual_desktop_capacity_group_entries.id", ondelete="CASCADE"
+        ),
+        primary_key=True,
+    )
+    capacity_reservation_id = db.Column(db.String(32), nullable=False)
+    odcr_fallback_to_od_when_full = db.Column(
+        db.Boolean, nullable=False, default=True, server_default="true"
+    )
+
+    entry = relationship(
+        "VirtualDesktopCapacityGroupEntries", back_populates="odcr"
+    )
+
+
+class VirtualDesktopCapacityGroupPermit(BaseModel):
+    """Whether a group's own instance types count as permitted on its stacks.
+
+    A separate table because create_all only creates missing TABLES. True, and
+    a missing row, permits the group's rungs on the stacks it is bound to even
+    when the profile does not list them; False holds the profile as the only
+    authority.
+    """
+
+    __tablename__ = "virtual_desktop_capacity_group_permit"
+    capacity_group_id = db.Column(
+        db.Integer,
+        ForeignKey("virtual_desktop_capacity_groups.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    auto_permit_instance_types = db.Column(
+        db.Boolean, nullable=False, default=True, server_default="true"
+    )
+
+    capacity_group = relationship(
+        "VirtualDesktopCapacityGroups", back_populates="permit_policy"
+    )
+
+
+class VirtualDesktopCapacityGroupPolicy(BaseModel):
+    """Per-group start preference: speed first, or the admin's order first.
+
+    A SEPARATE TABLE rather than a column on virtual_desktop_capacity_groups,
+    for the same reason SoftwareStackLaunchPolicy below is one: EDH has no
+    column-migration mechanism, so adding a column to a table that already
+    exists on a cluster would need a manual ALTER everywhere, while a new
+    table appears on its own from create_all.
+
+    Per GROUP, not per entry. The decision is "when a lower priority can
+    start sooner, does speed win or does my order win", which is one fact
+    about the whole list. Per-entry it would be unanswerable: the comparison
+    is between two entries.
+
+    start_preference:
+      "ready_first"  -- try a ready (hot) pool member of EVERY
+                      priority before warming or launching anything. A hot
+                      claim is instant, costs nothing and consumes no new
+                      capacity, and picking a group says these shapes are
+                      interchangeable, so a cold priority 1 while a ready
+                      priority 3 sits idle is the wait the group exists to
+                      remove.
+      "strict_order" -- honour the order literally: for each priority, try
+                      hot then warm before moving down. Trades about a minute
+                      (a warm promotion was measured at 67s) for getting the
+                      preferred shape.
+
+    A group with no row here behaves as "strict_order", so the absence of a
+    row is the default and nothing has to be backfilled. strict_order is the
+    default because the ordered list is what the admin actually configured:
+    the entries are NOT interchangeable (they differ in vCPU, RAM, GPU, CPU
+    vendor and hibernation, which is why the editor flags those differences),
+    so handing out a lower priority to save about a minute is a trade the
+    admin should opt into rather than inherit.
+    """
+
+    __tablename__ = "virtual_desktop_capacity_group_policy"
+    capacity_group_id = db.Column(
+        db.Integer,
+        ForeignKey("virtual_desktop_capacity_groups.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    start_preference = db.Column(
+        db.String(16), nullable=False, default="strict_order"
+    )
+
+    capacity_group = relationship(
+        "VirtualDesktopCapacityGroups", back_populates="start_policy"
+    )
+
+
+class SoftwareStackLaunchPolicy(BaseModel):
+    """Per-stack launch-form policy: what a user may choose from.
+
+    A SEPARATE TABLE rather than a column on software_stacks, deliberately.
+    EDH has no column-migration mechanism -- create_all only creates missing
+    TABLES -- so adding a column to a table that already exists on every
+    cluster would mean a manual ALTER everywhere. A new table appears on its
+    own, and this gives later launch-form policy an obvious home.
+
+    Per STACK, not per binding: "no raw instance types on this stack" is one
+    fact about the stack, and putting it on the stack-to-group binding would
+    let two bindings contradict each other.
+
+    instance_type_selection:
+      "both"  (default) -- an instance type OR a capacity group
+      "group" -- capacity groups only; the per-type picker is not offered
+      "type"  -- instance types only; groups are configured but not offered
+
+    A stack with no row here behaves as "both", so the absence of a row is the
+    current behaviour and nothing has to be backfilled.
+    """
+
+    __tablename__ = "software_stack_launch_policy"
+    software_stack_id = db.Column(
+        db.Integer,
+        ForeignKey("software_stacks.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    instance_type_selection = db.Column(
+        db.String(16), nullable=False, default="both"
+    )
+
+    software_stack = relationship("SoftwareStacks", back_populates="launch_policy")
 
 
 class Projects(BaseModel):
@@ -622,8 +998,13 @@ class Projects(BaseModel):
     ) -> Set[int]:
         """
         Returns set of allowed project IDs for a given user based on allow/deny rules
-        matching their user identity or group memberships.
+        matching their user identity or group memberships, compared case-insensitively.
         """
+        from utils.validators import Validators
+
+        _users = [(user_name or "").lower(), "*"]
+        _groups = [_g.lower() for _g in (groups or []) if Validators.is_string(value=_g)]
+        _name = func.lower(ProjectMemberships.identity_name)
 
         # DENY subquery: if there's *any* deny match for user_name, "*", or any group (checked by type)
         deny_subquery = (
@@ -634,12 +1015,12 @@ class Projects(BaseModel):
                     # Deny matches for user
                     and_(
                         ProjectMemberships.identity_type == "user",
-                        ProjectMemberships.identity_name.in_([user_name, "*"]),
+                        _name.in_(_users),
                     ),
                     # Deny matches for groups
                     and_(
                         ProjectMemberships.identity_type == "group",
-                        ProjectMemberships.identity_name.in_(groups),
+                        _name.in_(_groups),
                     ),
                 ),
                 ProjectMemberships.state == "deny",
@@ -655,11 +1036,11 @@ class Projects(BaseModel):
                 or_(
                     and_(
                         ProjectMemberships.identity_type == "user",
-                        ProjectMemberships.identity_name.in_([user_name, "*"]),
+                        _name.in_(_users),
                     ),
                     and_(
                         ProjectMemberships.identity_type == "group",
-                        ProjectMemberships.identity_name.in_(groups),
+                        _name.in_(_groups),
                     ),
                 ),
                 ProjectMemberships.state == "allow",
@@ -1198,3 +1579,70 @@ class SoftwareStackVersion(BaseModel):
     __table_args__ = (
         db.UniqueConstraint("stack_id", "version", name="uq_stack_version"),
     )
+
+
+# Columns added to tables that already exist on a deployed cluster. create_all
+# creates missing TABLES only, and SQLAlchemy puts every mapped column in its
+# SELECT, so an absent column breaks every query against that table.
+PENDING_COLUMN_ADDITIONS = (
+    ("api_tokens", "suspended_at", "TIMESTAMP"),
+    ("api_keys", "suspended_at", "TIMESTAMP"),
+)
+
+
+def deactivate_non_canonical_api_keys() -> "SocaResponse":
+    """Deactivate active legacy API keys stored under a username that is not lowercase."""
+    from datetime import datetime, timezone
+
+    from sqlalchemy.exc import SQLAlchemyError
+    from utils.error import SocaError
+    from utils.response import SocaResponse
+
+    try:
+        _keys = [
+            _candidate
+            for _candidate in ApiKeys.query.filter(ApiKeys.is_active.is_(True)).all()
+            if _candidate.user and _candidate.user != _candidate.user.lower()
+        ]
+        for _key in _keys:
+            _key.is_active = False
+            _key.deactivated_on = datetime.now(timezone.utc)
+        db.session.commit()
+    except SQLAlchemyError as _err:
+        db.session.rollback()
+        return SocaError.DB_ERROR(
+            query="deactivate non-canonical API keys", helper=str(_err)
+        )
+    return SocaResponse(success=True, message=len(_keys))
+
+
+def apply_pending_column_additions() -> "SocaResponse":
+    """Add any PENDING_COLUMN_ADDITIONS column the live schema is missing.
+
+    Names are from the tuple above, never from a request, so the DDL cannot
+    carry caller input.
+    """
+    from sqlalchemy import inspect as _sa_inspect
+    from sqlalchemy.exc import SQLAlchemyError
+    from utils.error import SocaError
+    from utils.response import SocaResponse
+
+    _added = []
+    _inspector = _sa_inspect(db.engine)
+    _tables = set(_inspector.get_table_names())
+    for _table, _column, _type in PENDING_COLUMN_ADDITIONS:
+        if _table not in _tables:
+            continue
+        if _column in {_c["name"] for _c in _inspector.get_columns(_table)}:
+            continue
+        try:
+            with db.engine.begin() as _connection:
+                _connection.execute(
+                    text(f"ALTER TABLE {_table} ADD COLUMN {_column} {_type}")
+                )
+        except SQLAlchemyError as err:
+            return SocaError.GENERIC_ERROR(
+                helper=f"Unable to add {_table}.{_column} due to {err}"
+            )
+        _added.append(f"{_table}.{_column}")
+    return SocaResponse(success=True, message=_added)

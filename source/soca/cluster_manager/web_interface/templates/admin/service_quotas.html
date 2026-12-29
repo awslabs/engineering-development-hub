@@ -1,0 +1,450 @@
+<!-- Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ SPDX-License-Identifier: Apache-2.0 -->
+
+<!DOCTYPE html>
+<html lang="{{ current_lang }}">
+
+<head>
+    {% include 'common/header.html' %}
+    <style>
+    .quota-usage-wrap { min-width: 160px; }
+    .quota-usage-bar { height: 14px; }
+    .quota-usage-na { color: #6c757d; font-style: italic; }
+    .quota-mono { font-family: monospace; font-size: 0.85rem; }
+    .quota-adjustable-yes { color: #28a745; }
+    .quota-adjustable-no { color: #6c757d; }
+    .quota-sep { display: inline-block; width: 1px; height: 1.25rem; background-color: #dee2e6; margin: 0 0.75rem; }
+    .quota-filter-wrap { max-width: 420px; }
+    .quota-console-link { font-size: 0.75rem; margin-top: 0.25rem; }
+    </style>
+</head>
+
+<body id="page-top">
+{% include 'common/horizontal_menu_bar.html' %}
+
+<div id="wrapper">
+    {% include 'common/vertical_menu_bar.html' %}
+    <div id="content-wrapper" class="d-flex flex-column">
+
+        <div id="content" style="margin-top: 20px;">
+            <div class="container-fluid">
+
+                <div class="card shadow mb-4">
+                    <div class="card-header py-3 d-flex justify-content-between align-items-center">
+                        <h3 class="mb-0">{{ _("AWS Service Quotas") }}</h3>
+                        <div class="d-flex align-items-center">
+                            <span id="quotaLastLoaded" class="text-muted" style="font-size:0.85rem;"></span>
+                            <span class="quota-sep"></span>
+                            <div class="text-right">
+                                <button class="btn btn-primary btn-sm" id="quotaRefreshBtn" onclick="loadServiceQuotas()">
+                                    <i class="fas fa-sync"></i> {{ _("Refresh") }}
+                                </button>
+                                <div class="quota-console-link">
+                                    <a href="https://{{ region }}.console.aws.amazon.com/servicequotas/home/dashboard"
+                                       target="_blank" rel="noopener noreferrer">
+                                        {{ _("AWS console") }} <i class="fas fa-external-link-alt"></i>
+                                    </a>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="card-body">
+                        <p class="text-muted" style="font-size:0.9rem;">
+                            {{ _("Monitored AWS service quotas for this cluster. Usage is refreshed at most every 5 minutes.") }}
+                        </p>
+
+                        <div id="quotaLoading" class="text-center py-4">
+                            <div class="spinner-border spinner-border-sm text-primary" role="status"></div>
+                            <span class="ml-2">{{ _("Loading quotas...") }}</span>
+                        </div>
+                        <div id="quotaError" class="alert alert-danger" style="display:none;"></div>
+                        <div id="quotaEmpty" class="text-center py-4 text-muted" style="display:none;">
+                            <p class="mb-0">{{ _("No monitored quotas resolved. Check controller IAM read permissions.") }}</p>
+                        </div>
+
+                        <div class="d-flex justify-content-between align-items-center mb-2" id="quotaFilterBar" style="display:none;">
+                            <div class="quota-filter-wrap w-100 mr-3">
+                                <input type="search" class="form-control form-control-sm" id="quotaFilter"
+                                       placeholder="{{ _('Filter by service, quota, code or region') }}" autocomplete="off">
+                            </div>
+                            <span class="text-muted text-nowrap" id="quotaFilterCount" style="font-size:0.85rem;"></span>
+                        </div>
+                        <div id="quotaNoMatch" class="text-center py-4 text-muted" style="display:none;">
+                            <p class="mb-0">{{ _("No quota matches this filter.") }}</p>
+                        </div>
+
+                        <div class="table-responsive" id="quotaTableWrapper" style="display:none;">
+                            <table class="table table-sm table-hover align-middle">
+                                <thead class="table-light">
+                                    <tr>
+                                        <th>{{ _("Service") }}</th>
+                                        <th>{{ _("Quota") }}</th>
+                                        <th>{{ _("Region") }}</th>
+                                        <th style="min-width:180px;">{{ _("Usage") }}</th>
+                                        <th class="text-right">{{ _("Limit") }}</th>
+                                        <th class="text-right">{{ _("Default") }}</th>
+                                        <th class="text-center">{{ _("Adjustable") }}</th>
+                                        <th class="text-right">{{ _("Actions") }}</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="quotaTableBody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Request increase modal -->
+<div class="modal fade" id="quotaRequestModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ _("Request Quota Increase") }}</h5>
+        <button type="button" class="close" data-bs-dismiss="modal" aria-label="Close">
+          <span aria-hidden="true">&times;</span>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div id="quotaReqError" class="alert alert-danger" style="display:none;"></div>
+        <div id="quotaReqResult" class="alert alert-success" style="display:none;"></div>
+        <div id="quotaReqForm">
+            <p class="mb-1"><strong id="quotaReqLabel"></strong></p>
+            <p class="quota-mono text-muted mb-3"><span id="quotaReqCode"></span> &middot; <span id="quotaReqRegion"></span></p>
+            <div class="row align-items-end">
+                <div class="col">
+                    <label style="font-size:0.85rem;">{{ _("Current limit") }}</label>
+                    <input type="text" class="form-control form-control-sm" id="quotaReqCurrent" readonly>
+                </div>
+                <div class="col">
+                    <label style="font-size:0.85rem;">{{ _("Desired value") }}</label>
+                    <input type="number" class="form-control form-control-sm" id="quotaReqDesired" min="0" step="1">
+                </div>
+            </div>
+            <p class="text-muted mt-2" style="font-size:0.8rem;">
+                {{ _("This files an AWS Service Quotas increase request. Your identity is recorded in CloudTrail and the EDH audit log.") }}
+            </p>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">{{ _("Cancel") }}</button>
+        <button type="button" class="btn btn-primary btn-sm" id="quotaReqSubmitBtn" onclick="submitIncrease()">{{ _("Submit request") }}</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- History modal -->
+<div class="modal fade" id="quotaHistoryModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ _("Increase Request History") }}</h5>
+        <button type="button" class="close" data-bs-dismiss="modal" aria-label="Close">
+          <span aria-hidden="true">&times;</span>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p class="quota-mono text-muted" id="quotaHistLabel"></p>
+        <div id="quotaHistLoading" class="text-center py-3">
+            <div class="spinner-border spinner-border-sm text-primary" role="status"></div>
+        </div>
+        <div id="quotaHistError" class="alert alert-danger" style="display:none;"></div>
+        <div id="quotaHistEmpty" class="text-muted" style="display:none;">{{ _("No prior increase requests.") }}</div>
+        <div class="table-responsive" id="quotaHistWrapper" style="display:none;">
+            <table class="table table-sm">
+                <thead class="table-light"><tr>
+                    <th>{{ _("Status") }}</th><th class="text-right">{{ _("Desired") }}</th>
+                    <th>{{ _("Created") }}</th><th>{{ _("Last Updated") }}</th><th>{{ _("Request ID") }}</th>
+                </tr></thead>
+                <tbody id="quotaHistBody"></tbody>
+            </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+{% include 'common/footer.html' %}
+
+{% set sqw_flag = feature_flags.get("SERVICE_QUOTAS_WRITE", {}) %}
+{% set sqw_allowed = sqw_flag.get("allowed_users", []) %}
+{% set sqw_denied = sqw_flag.get("denied_users", []) %}
+{% set sqw_show = sqw_flag.get("enabled", False) and (sqw_allowed == [] or user in sqw_allowed) and user not in sqw_denied %}
+<script>
+const QUOTA_CSRF = "{{ csrf_token() | safe }}";
+const QUOTA_WRITE = {{ 'true' if sqw_show else 'false' }};
+let QUOTA_AMBER = 80;
+let QUOTA_RED = 90;
+
+function quotaBarClass(pct) {
+    if (pct === null || pct === undefined) return "bg-secondary";
+    if (pct >= QUOTA_RED) return "bg-danger";
+    if (pct >= QUOTA_AMBER) return "bg-warning";
+    return "bg-success";
+}
+function fmtNum(v) {
+    if (v === null || v === undefined) return "&ndash;";
+    return Number(v).toLocaleString();
+}
+function esc(s) {
+    if (s === null || s === undefined) return "";
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+function txt(v) {
+    if (v === null || v === undefined) return "";
+    return String(v);
+}
+
+// Row action buttons are built as DOM nodes with their values on data-*
+// attributes and their handler bound by addEventListener. They used to be
+// concatenated into single-quoted JS string literals inside an inline onclick,
+// where esc() was not enough: it escapes & < > and the double quote but NOT
+// the single quote, so a value containing one -- a quota label, which the
+// curated_quotas SSM overlay lets an operator edit -- closed the literal and
+// the remainder of the value was parsed as code. Nothing below builds
+// executable text out of a value.
+function quotaActionButton(className, iconClass, text, row) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = className;
+    const icon = document.createElement("i");
+    icon.className = iconClass;
+    btn.appendChild(icon);
+    if (text) {
+        btn.appendChild(document.createTextNode(" " + text));
+    }
+    btn.dataset.service = txt(row.service_code);
+    btn.dataset.quota = txt(row.quota_code);
+    btn.dataset.region = txt(row.region);
+    btn.dataset.label = txt(row.label);
+    btn.dataset.limit = txt(row.limit);
+    return btn;
+}
+
+function renderQuotaRows(rows) {
+    const body = document.getElementById("quotaTableBody");
+    body.innerHTML = "";
+    rows.forEach(function (r) {
+        const tr = document.createElement("tr");
+
+        let usageCell;
+        if (r.usage_pct === null || r.usage_pct === undefined) {
+            usageCell = '<span class="quota-usage-na">' + (r.usage_source === "n/a" ? "usage n/a" : "&ndash;") + '</span>';
+        } else {
+            const pct = Math.min(100, r.usage_pct);
+            usageCell =
+                '<div class="quota-usage-wrap">' +
+                  '<div class="d-flex justify-content-between" style="font-size:0.8rem;">' +
+                    '<span>' + fmtNum(r.usage) + '</span><span>' + r.usage_pct + '%</span>' +
+                  '</div>' +
+                  '<div class="progress quota-usage-bar">' +
+                    '<div class="progress-bar ' + quotaBarClass(r.usage_pct) + '" role="progressbar" style="width:' + pct + '%;"></div>' +
+                  '</div>' +
+                '</div>';
+        }
+
+        const adj = r.adjustable
+            ? '<i class="fas fa-check quota-adjustable-yes" title="Adjustable"></i>'
+            : '<i class="fas fa-minus quota-adjustable-no" title="Not adjustable"></i>';
+
+        const svc = esc(r.service_code), code = esc(r.quota_code), region = esc(r.region), label = esc(r.label);
+
+        tr.innerHTML =
+            '<td>' + svc + '</td>' +
+            '<td>' + label + '<div class="quota-mono text-muted">' + code + '</div></td>' +
+            '<td>' + region + '</td>' +
+            '<td>' + usageCell + '</td>' +
+            '<td class="text-right">' + fmtNum(r.limit) + '</td>' +
+            '<td class="text-right">' + fmtNum(r.default) + '</td>' +
+            '<td class="text-center">' + adj + '</td>' +
+            '<td class="text-right quota-actions"></td>';
+
+        const actionsCell = tr.querySelector("td.quota-actions");
+        if (r.adjustable && QUOTA_WRITE) {
+            const requestBtn = quotaActionButton(
+                "btn btn-outline-primary btn-sm mr-1",
+                "fas fa-plus",
+                "{{ _('Request') }}",
+                r
+            );
+            requestBtn.addEventListener("click", function () {
+                openRequest(
+                    this.dataset.service,
+                    this.dataset.quota,
+                    this.dataset.region,
+                    this.dataset.label,
+                    this.dataset.limit
+                );
+            });
+            actionsCell.appendChild(requestBtn);
+        }
+        const historyBtn = quotaActionButton(
+            "btn btn-outline-secondary btn-sm", "fas fa-history", "", r
+        );
+        historyBtn.addEventListener("click", function () {
+            openHistory(
+                this.dataset.service,
+                this.dataset.quota,
+                this.dataset.region,
+                this.dataset.label
+            );
+        });
+        actionsCell.appendChild(historyBtn);
+        body.appendChild(tr);
+    });
+}
+
+let QUOTA_ROWS = [];
+
+function quotaHaystack(r) {
+    return [r.service_code, r.quota_code, r.label, r.region].map(txt).join(" ").toLowerCase();
+}
+
+function applyQuotaFilter() {
+    const input = document.getElementById("quotaFilter");
+    const bar = document.getElementById("quotaFilterBar");
+    const count = document.getElementById("quotaFilterCount");
+    const noMatch = document.getElementById("quotaNoMatch");
+    const wrap = document.getElementById("quotaTableWrapper");
+    const terms = (input.value || "").toLowerCase().split(/\s+/).filter(Boolean);
+    const matched = QUOTA_ROWS.filter(function (r) {
+        const hay = quotaHaystack(r);
+        return terms.every(function (t) { return hay.indexOf(t) !== -1; });
+    });
+    renderQuotaRows(matched);
+    bar.style.display = "";
+    count.textContent = matched.length === QUOTA_ROWS.length
+        ? QUOTA_ROWS.length + " {{ _('quotas') }}"
+        : matched.length + " / " + QUOTA_ROWS.length + " {{ _('quotas') }}";
+    noMatch.style.display = matched.length === 0 ? "" : "none";
+    wrap.style.display = matched.length === 0 ? "none" : "";
+}
+
+async function loadServiceQuotas() {
+    const loading = document.getElementById("quotaLoading");
+    const err = document.getElementById("quotaError");
+    const empty = document.getElementById("quotaEmpty");
+    const wrap = document.getElementById("quotaTableWrapper");
+    const bar = document.getElementById("quotaFilterBar");
+    const noMatch = document.getElementById("quotaNoMatch");
+    const btn = document.getElementById("quotaRefreshBtn");
+    loading.style.display = ""; err.style.display = "none"; empty.style.display = "none"; wrap.style.display = "none";
+    bar.style.display = "none"; noMatch.style.display = "none"; btn.disabled = true;
+    try {
+        const resp = await fetch("/admin/service_quotas/data", {
+            method: "GET", credentials: "same-origin", headers: { "X-Requested-With": "XMLHttpRequest" }
+        });
+        const payload = await resp.json();
+        if (!resp.ok || payload.success === false) {
+            throw new Error((payload && payload.message) ? payload.message : ("HTTP " + resp.status));
+        }
+        const data = payload.message || {};
+        const thresholds = data.thresholds || {};
+        if (thresholds.amber !== undefined) QUOTA_AMBER = thresholds.amber;
+        if (thresholds.red !== undefined) QUOTA_RED = thresholds.red;
+        QUOTA_ROWS = data.quotas || [];
+        if (QUOTA_ROWS.length === 0) { empty.style.display = ""; } else { applyQuotaFilter(); }
+        document.getElementById("quotaLastLoaded").textContent = "{{ _('Last loaded') }}: " + new Date().toLocaleTimeString();
+    } catch (e) {
+        err.textContent = "{{ _('Failed to load quotas') }}: " + e.message; err.style.display = "";
+    } finally {
+        loading.style.display = "none"; btn.disabled = false;
+    }
+}
+
+let QUOTA_REQ_CTX = {};
+function openRequest(svc, code, region, label, current) {
+    QUOTA_REQ_CTX = { service_code: svc, quota_code: code, region: region };
+    document.getElementById("quotaReqLabel").textContent = label;
+    document.getElementById("quotaReqCode").textContent = code;
+    document.getElementById("quotaReqRegion").textContent = region;
+    document.getElementById("quotaReqCurrent").value = current;
+    document.getElementById("quotaReqDesired").value = current;
+    document.getElementById("quotaReqError").style.display = "none";
+    document.getElementById("quotaReqResult").style.display = "none";
+    document.getElementById("quotaReqForm").style.display = "";
+    document.getElementById("quotaReqSubmitBtn").disabled = false;
+    new bootstrap.Modal(document.getElementById("quotaRequestModal")).show();
+}
+
+async function submitIncrease() {
+    const errBox = document.getElementById("quotaReqError");
+    const okBox = document.getElementById("quotaReqResult");
+    const btn = document.getElementById("quotaReqSubmitBtn");
+    errBox.style.display = "none"; okBox.style.display = "none"; btn.disabled = true;
+    const desired = document.getElementById("quotaReqDesired").value;
+    try {
+        const resp = await fetch("/admin/service_quotas/request", {
+            method: "POST", credentials: "same-origin",
+            headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest", "X-CSRFToken": QUOTA_CSRF },
+            body: JSON.stringify(Object.assign({}, QUOTA_REQ_CTX, { desired_value: desired }))
+        });
+        const payload = await resp.json();
+        if (!resp.ok || payload.success === false) {
+            throw new Error((payload && payload.message) ? payload.message : ("HTTP " + resp.status));
+        }
+        const m = payload.message || {};
+        let msg;
+        if (m.status === "already_pending") {
+            msg = "{{ _('An increase request is already open for this quota') }} (id " + esc((m.request || {}).id) + ").";
+        } else {
+            msg = "{{ _('Request submitted') }}: status " + esc(m.status) + ", id " + esc(m.request_id) + ".";
+        }
+        okBox.innerHTML = msg; okBox.style.display = "";
+        document.getElementById("quotaReqForm").style.display = "none";
+        loadServiceQuotas();
+    } catch (e) {
+        errBox.textContent = e.message; errBox.style.display = ""; btn.disabled = false;
+    }
+}
+
+async function openHistory(svc, code, region, label) {
+    document.getElementById("quotaHistLabel").textContent = label + " (" + code + " / " + region + ")";
+    const loading = document.getElementById("quotaHistLoading");
+    const err = document.getElementById("quotaHistError");
+    const empty = document.getElementById("quotaHistEmpty");
+    const wrap = document.getElementById("quotaHistWrapper");
+    loading.style.display = ""; err.style.display = "none"; empty.style.display = "none"; wrap.style.display = "none";
+    new bootstrap.Modal(document.getElementById("quotaHistoryModal")).show();
+    try {
+        const qs = "?service_code=" + encodeURIComponent(svc) + "&quota_code=" + encodeURIComponent(code) + "&region=" + encodeURIComponent(region);
+        const resp = await fetch("/admin/service_quotas/history" + qs, {
+            method: "GET", credentials: "same-origin", headers: { "X-Requested-With": "XMLHttpRequest" }
+        });
+        const payload = await resp.json();
+        if (!resp.ok || payload.success === false) {
+            throw new Error((payload && payload.message) ? payload.message : ("HTTP " + resp.status));
+        }
+        const rows = payload.message || [];
+        if (rows.length === 0) { empty.style.display = ""; }
+        else {
+            const body = document.getElementById("quotaHistBody"); body.innerHTML = "";
+            rows.forEach(function (r) {
+                const tr = document.createElement("tr");
+                tr.innerHTML = '<td>' + esc(r.status) + '</td>' +
+                    '<td class="text-right">' + fmtNum(r.desired_value) + '</td>' +
+                    '<td>' + esc(r.created) + '</td>' + '<td>' + esc(r.last_updated) + '</td>' +
+                    '<td class="quota-mono">' + esc(r.id) + '</td>';
+                body.appendChild(tr);
+            });
+            wrap.style.display = "";
+        }
+    } catch (e) {
+        err.textContent = e.message; err.style.display = "";
+    } finally {
+        loading.style.display = "none";
+    }
+}
+
+document.addEventListener("DOMContentLoaded", function () {
+    document.getElementById("quotaFilter").addEventListener("input", applyQuotaFilter);
+    loadServiceQuotas();
+});
+</script>
+
+</body>
+</html>

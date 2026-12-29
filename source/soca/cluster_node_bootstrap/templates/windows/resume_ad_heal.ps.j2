@@ -4,21 +4,28 @@
 # --- Warm-resume AD secure-channel heal (Saved Desktops / Resume-From) --------------------
 # A resumed VDI is launched from a specialized create-image AMI, so it carries the SAME AD
 # identity as the captured desktop (computer name + SID + machine secret as-of-capture). Live
-# proof (edh-devnew3, 2026-07-08) showed the secure channel is broken on resume even minutes
+# proof showed the secure channel is broken on resume even minutes
 # after capture, so it MUST be healed before the desktop is usable. Unlike the cold-join path,
 # resume NEVER creates a new object and NEVER renames -- it re-establishes trust for the
 # EXISTING identity. This script is sourced ONLY by the warm-resume user_data, never by the
 # cold provisioning path.
 #
 # Two tiers (idempotent, object-state-agnostic):
-#   Tier 1 (reset) : the AD computer object still exists (preserved at capture via the
-#                    edh:PreserveAdObject tag + ADComputerCleaner skip-guard) ->
-#                    Test-ComputerSecureChannel -Repair re-syncs the machine secret. No reboot.
-#   Tier 2 (ODJ)   : the object is gone (never preserved / cleaned / machine password rotated
-#                    past tolerance) -> re-provision via offline domain join (Samba
-#                    `net offlinejoin provision` on the controller -> djoin /loadfile -> reboot),
-#                    the no-NTLM path proven on edh-adotp5. STUBBED here; flags for follow-up.
+#   Tier 1 (reset) : self_join clusters only -- Test-ComputerSecureChannel -Repair re-syncs the
+#                    machine secret with the service-account credential. No reboot.
+#   Tier 2 (ODJ)   : odj clusters -- no node role holds the service-account secret, so the host
+#                    drops to WORKGROUP locally (no AD auth) and applies a fresh authority-minted
+#                    provisioning blob, then reboots to commit it.
 #   Healthy channel -> no-op.
+#
+# Tier 2 re-joins under the name the authority derives from THIS instance, which is a new
+# instance, so the desktop comes back under a new computer object. That only happens on a
+# resume whose channel is already broken; a healthy resume keeps its identity and never
+# reaches Tier 2.
+
+{% if context.get("/configuration/UserDirectory/join_method") == "odj" %}
+{% include "templates/windows/ad_join_helpers.ps.j2" %}
+{% endif %}
 
 function Get-SocaImdsInfo {
     $tok = Invoke-RestMethod -Method PUT -Uri 'http://169.254.169.254/latest/api/token' -Headers @{ 'X-aws-ec2-metadata-token-ttl-seconds' = '21600' }
@@ -31,15 +38,126 @@ function Get-SocaImdsInfo {
 
 function Set-SocaResumeHealTag {
     # Best-effort telemetry tag so the resume orchestration / operators can see the heal outcome
-    # (healthy | reset | needs-odj) on the instance. Non-fatal if it fails.
+    # (healthy | reset | odj | disputed) on the instance. Must not fail the caller: a native
+    # command's non-zero exit does not throw, so stderr is swallowed and $LASTEXITCODE reset --
+    # otherwise a denied CreateTags aborts the whole user_data under EC2Launch/SSM.
     param([Parameter(Mandatory=$true)][string]$Key, [Parameter(Mandatory=$true)][string]$Value)
     try {
         $imds = Get-SocaImdsInfo
-        aws ec2 create-tags --region $imds.Region --resources $imds.InstanceId --tags "Key=$Key,Value=$Value" | Out-Null
+        & aws ec2 create-tags --region $imds.Region --resources $imds.InstanceId --tags "Key=$Key,Value=$Value" 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Log-Warning -Message "Resume-heal: tag $Key=$Value not set (aws exit $LASTEXITCODE)"
+        }
     } catch {
-        Log-Warning -Message "Resume-heal: failed to set tag $Key=$Value (non-fatal): $($_.Exception.Message)"
+        Log-Warning -Message "Resume-heal: failed to set tag $Key=${Value}: $($_.Exception.Message)"
     }
+    $global:LASTEXITCODE = 0
 }
+
+function Get-SocaAdChannelVerdict {
+    # Two signals, because they disagree and each misses a case:
+    #   nltest /sc_verify re-authenticates with the machine password. It is the only one that
+    #     catches a reset account password (Trust Verification Status = 86 0x56
+    #     ERROR_INVALID_PASSWORD) -- Test-ComputerSecureChannel returns True on that host.
+    #   Test-ComputerSecureChannel catches a channel that cannot be established at all, but
+    #     can return a transient False on a host whose password verifies.
+    # EVERY round must report a definite password failure. A multi-DC directory answers
+    # /sc_verify from whichever controller netlogon is bound to, so during replication lag the
+    # same host alternates between ERROR_INVALID_PASSWORD and NERR_Success; one bad round is
+    # not grounds for dropping it out of the domain.
+    #
+    # Three verdicts, not a boolean: "inconclusive" is neither healthy nor broken, and
+    # collapsing it into $false made the caller label a possibly-broken desktop healthy.
+    param([int]$Attempts = 5, [int]$DelaySeconds = 30)
+    $bad = 0
+    $verdict = 'unknown'
+    for ($i = 1; $i -le $Attempts; $i++) {
+        $chan = $false
+        try { $chan = Test-ComputerSecureChannel } catch { $chan = $false }
+        $out = ""
+        try { $out = & nltest "/sc_verify:{{ context.get('/configuration/UserDirectory/domain_name') }}" 2>&1 | Out-String } catch { $out = "" }
+        $m = [regex]::Match($out, 'Trust Verification Status = (\d+)')
+        $dc = [regex]::Match($out, 'Trusted DC Name\s+(\S+)')
+        if (-not $m.Success) { $verdict = 'unreadable' }
+        elseif ($m.Groups[1].Value -eq '0') { $verdict = 'password-ok' }
+        else { $verdict = "password-bad:$($m.Groups[1].Value)"; $bad++ }
+        if ($chan -and $verdict -eq 'password-ok') {
+            if ($i -gt 1) { Log-Info -Message "Resume-heal: trust verified on attempt $i" }
+            return 'healthy'
+        }
+        Log-Warning -Message "Resume-heal: trust check ${i}/${Attempts} -- secureChannel=$chan nltest=$verdict dc=$(if($dc.Success){$dc.Groups[1].Value}else{'unknown'})"
+        if ($i -lt $Attempts) { Start-Sleep -Seconds $DelaySeconds }
+    }
+    if ($bad -lt $Attempts) {
+        # At least one round authenticated, so the account password is not uniformly rejected.
+        Log-Warning -Message "Resume-heal: inconclusive ($bad/$Attempts rounds reported a bad password) -- NOT re-provisioning."
+        Set-SocaResumeHealTag -Key 'edh:ResumeHealNeedsOdj' -Value 'disputed'
+        return 'disputed'
+    }
+    Log-Warning -Message "Resume-heal: trust BROKEN for $env:COMPUTERNAME -- $bad/$Attempts rounds rejected the machine password"
+    return 'broken'
+}
+
+{% if context.get("/configuration/UserDirectory/join_method") == "odj" %}
+function Invoke-SocaResumeOdjReprovision {
+    # Tier 2. No service-account secret on an odj cluster, so nothing here authenticates to AD:
+    # the WORKGROUP drop is the local WMI call and the join is an offline blob.
+    # djoin /requestODJ cannot apply to a domain-joined host, hence the drop first.
+    # The resume user_data is <persist>true</persist> and the completion marker is written at the
+    # END of it, so the reboot below re-runs the whole stub and finishes the DCV steps.
+    param(
+        [Parameter(Mandatory=$true)][string]$QueueUrl,
+        [Parameter(Mandatory=$true)][string]$Table
+    )
+    $attemptFile = Join-Path $env:EDHBootstrapAssetsFolder 'resume_odj_attempts.txt'
+    $attempts = 0
+    if (Test-Path $attemptFile) {
+        try { $attempts = [int]((Get-Content $attemptFile -Raw).Trim()) } catch { $attempts = 0 }
+    }
+    if ($attempts -ge 2) {
+        Write-Error "Resume-heal: ODJ re-provision already attempted $attempts times without healing the channel. Not rebooting again; manual intervention required."
+        Set-SocaResumeHealTag -Key 'edh:ResumeHealNeedsOdj' -Value 'true'
+        return $false
+    }
+
+    $otp = Request-SocaAdOtp -QueueUrl $QueueUrl -Table $Table -NodeType 'vdi'
+    if (-not $otp -or -not $otp.OdjBlob) {
+        Write-Error "Resume-heal: the authority returned no provisioning blob; cannot re-provision."
+        Set-SocaResumeHealTag -Key 'edh:ResumeHealNeedsOdj' -Value 'true'
+        return $false
+    }
+
+    # Counter is incremented BEFORE the reboot so a blob that stages but does not heal cannot
+    # loop. Both arms below have already consumed an authority credential.
+    Set-Content -Path $attemptFile -Value ([string]($attempts + 1)) -Force
+
+    $wmi = Get-WmiObject Win32_ComputerSystem
+    if ($wmi.PartOfDomain) {
+        $lr = $wmi.UnjoinDomainOrWorkgroup($null, $null, 0)
+        if ($lr.ReturnValue -ne 0) {
+            Write-Error "Resume-heal: local WORKGROUP drop failed (WMI $($lr.ReturnValue)); cannot apply the ODJ blob."
+            Set-SocaResumeHealTag -Key 'edh:ResumeHealNeedsOdj' -Value 'true'
+            return $false
+        }
+        $wmi.JoinDomainOrWorkgroup("WORKGROUP") | Out-Null
+        Log-Info -Message "Resume-heal: dropped to WORKGROUP locally; applying the ODJ blob as $($otp.Hostname)"
+    }
+
+    if (-not (Invoke-SocaOdjDomainJoin -OdjBlob $otp.OdjBlob)) {
+        Write-Error "Resume-heal: ODJ provisioning FAILED after the WORKGROUP drop -- the host is in WORKGROUP and not joined."
+        Set-SocaResumeHealTag -Key 'edh:ResumeHealNeedsOdj' -Value 'true'
+        return $false
+    }
+
+    # Correlates this instance to its new object so ADComputerCleaner reaps it on terminate
+    # (mirrors the cold Windows path's self-tag).
+    Set-SocaResumeHealTag -Key 'edh:ADComputerName' -Value $otp.Hostname
+    Set-SocaResumeHealTag -Key 'edh:ResumeAdHealed' -Value 'odj'
+    Invoke-EdhReboot -Reason "Resume-heal: ODJ re-provision staged as $($otp.Hostname), rebooting to commit the join"
+    Start-Sleep -Seconds 120   # hold while the reboot is pending
+    exit 0
+}
+{% endif %}
 
 function Invoke-SocaResumeAdHeal {
     Log-Info -Message "Warm-resume AD heal: starting for $env:COMPUTERNAME"
@@ -51,21 +169,34 @@ function Invoke-SocaResumeAdHeal {
         return $true
     }
 
-    # Idempotent no-op: already healthy (e.g. a benign re-run).
-    $healthy = $false
-    try { $healthy = Test-ComputerSecureChannel } catch { $healthy = $false }
-    if ($healthy) {
-        Log-Info -Message "Resume-heal: secure channel already healthy for $env:COMPUTERNAME -- no heal needed"
+    # Idempotent no-op: already healthy (e.g. a benign re-run). Retried, because a transient
+    # failure here would otherwise send a healthy desktop down the repair path.
+    $channel = Get-SocaAdChannelVerdict
+    if ($channel -eq 'healthy') {
+        Log-Info -Message "Resume-heal: secure channel healthy for $env:COMPUTERNAME -- no heal needed"
         Set-SocaResumeHealTag -Key 'edh:ResumeAdHealed' -Value 'healthy'
+{% if context.get("/configuration/UserDirectory/join_method") == "odj" %}
+        Send-SocaAdJoinComplete -QueueUrl "{{ context.get('/configuration/UserDirectory/ad_otp_join/request_queue_url') }}"
+{% endif %}
         return $true
     }
-    Log-Warning -Message "Resume-heal: secure channel BROKEN for $env:COMPUTERNAME -- attempting Tier 1 (reset)"
+    if ($channel -ne 'broken') {
+        # Neither verdict. Re-provisioning drops a possibly-working desktop out of the
+        # domain, so this host is left alone and labeled for review -- including on
+        # edh:ResumeAdHealed, which is the tag an operator scans.
+        Set-SocaResumeHealTag -Key 'edh:ResumeAdHealed' -Value 'disputed'
+        return $true
+    }
 
+{% if context.get("/configuration/UserDirectory/join_method") == "odj" %}
+    {#- No OU: the web tier decides placement and bakes it into the blob. -#}
+    return (Invoke-SocaResumeOdjReprovision -QueueUrl "{{ context.get('/configuration/UserDirectory/ad_otp_join/request_queue_url') }}" -Table "{{ context.get('/configuration/UserDirectory/ad_otp_join/response_table') }}")
+{% else %}
     # Directory service-account credential -- fetched locally on the box from Secrets Manager via
     # its instance role, so the password never crosses the wire (mirrors the cold-join path).
     $secret = Get-Secret -SecretId "{{ context.get('/configuration/UserDirectory/service_account_secret_arn') }}"
     if (-not $secret) {
-        Log-Warning -Message "Resume-heal: could not retrieve the directory service-account secret -- cannot run Tier 1. Flagging for ODJ."
+        Write-Error "Resume-heal: could not retrieve the directory service-account secret -- cannot run Tier 1."
         Set-SocaResumeHealTag -Key 'edh:ResumeHealNeedsOdj' -Value 'true'
         return $false
     }
@@ -101,14 +232,11 @@ function Invoke-SocaResumeAdHeal {
         Log-Warning -Message "Resume-heal: Tier 1 issued but the channel is still not healthy"
     }
 
-    # --- Tier 2: ODJ re-provision (STUBBED -- not yet implemented) -----------------------------
-    # Authoritative fix when the object is gone or a bare reset was insufficient: offline domain
-    # join re-provision for THIS computer name (controller `net offlinejoin provision` ->
-    # djoin /requestODJ /loadfile -> reboot), the no-NTLM path proven on edh-adotp5. Wiring
-    # pending ODJ authority completion. Until then, flag the instance for follow-up.
-    Log-Warning -Message "Resume-heal: Tier 1 could not heal (objectMissing=$objectMissing). Tier 2 ODJ re-provision is NOT YET IMPLEMENTED -- flagging edh:ResumeHealNeedsOdj=true."
+    # --- Tier 2 is not available on a self_join cluster: there is no authority to mint a blob.
+    Write-Error "Resume-heal: Tier 1 could not heal (objectMissing=$objectMissing) on a self_join cluster. Flagging edh:ResumeHealNeedsOdj=true."
     Set-SocaResumeHealTag -Key 'edh:ResumeHealNeedsOdj' -Value 'true'
     return $false
+{% endif %}
 }
 Invoke-SocaResumeAdHeal
 # End - Warm-resume AD secure-channel heal

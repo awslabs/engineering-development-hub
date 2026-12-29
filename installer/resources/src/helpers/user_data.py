@@ -8,10 +8,11 @@ import re
 # returns InvalidUserData.Malformed at deploy time if exceeded.
 EC2_USER_DATA_CAP_BYTES = 16384
 
-# Raw-size drift alarm for assert_user_data_size. Not the deploy gate: the LT
+# Raw-size drift alarm for assert_user_data_size, measured on the script before
+# compression. Not the deploy gate and not a fraction of the cap above: the LT
 # call sites go through encode_for_lt, which gzips, so EC2 measures the encoded
 # size against EC2_USER_DATA_CAP_BYTES.
-EC2_USER_DATA_SOFT_CAP_BYTES = 14336
+EC2_USER_DATA_SOFT_CAP_BYTES = 17408
 
 
 def remove_text(text_to_remove: list, data: str) -> str:
@@ -77,9 +78,8 @@ def assert_user_data_size(data: str, label: str, soft_cap: int = EC2_USER_DATA_S
     Returns the byte count for logging.
 
     Use this wherever a UserData string is about to be base64'd into a
-    CfnLaunchTemplate. The soft cap (default 14848 bytes = 16KB - 1.5KB
-    headroom) leaves room for per-deploy token substitution variance
-    without surprises.
+    CfnLaunchTemplate. The soft cap sits above the current rendered
+    baseline so it alarms on drift rather than on the baseline itself.
     """
     nbytes = len(data.encode("utf-8"))
     if nbytes > soft_cap:

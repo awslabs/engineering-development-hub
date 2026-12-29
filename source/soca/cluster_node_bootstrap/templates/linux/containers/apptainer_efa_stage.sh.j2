@@ -81,7 +81,7 @@ function edh_apptainer_efa_is_published () {
 # version-keyed directory, so a job that resolved it cannot have the tree swapped
 # underneath it mid-build. That is also why failing to publish the link warns
 # rather than failing the node: the primary path still works.
-function edh_apptainer_efa_publish_link () {
+function edh_apptainer_efa_publish_one_link () {
   local LINK="${1}"
   local TARGET="${2}"
   local LINK_DIR LINK_TMP LEGACY_DIR
@@ -127,14 +127,51 @@ function edh_apptainer_efa_publish_link () {
   log_info "${LINK} now points at ${TARGET}"
 }
 
+{# Resolved exactly as in efa.sh.j2, which runs immediately before this include:
+   a base_os group under /system/efa overrides all three values together, and
+   the prefix is picked once so the three can never come from two groups. #}
+{% set _efa_base_os = context.get("/job/BaseOS") %}
+{% set _efa_os_key = "/system/efa/" ~ _efa_base_os %}
+{% set _efa_prefix = _efa_os_key if context.get(_efa_os_key ~ "/version") else "/system/efa" %}
+{% set _efa_version = context.get(_efa_prefix ~ "/version") or "" %}
+{% set _efa_url = context.get(_efa_prefix ~ "/url") or "" %}
+{% set _efa_sha256 = context.get(_efa_prefix ~ "/sha256") or "" %}
+
+# Publish the per-base-OS link ${2} and, on the cluster default pin, the shared
+# link ${1}, both at ${3}.
+#
+# Base OSes resolve different EFA versions when a base_os group overrides the
+# pin, and the images path is shared by every node of the cluster, so one link
+# name cannot serve them all: nodes would retarget it at each other's versions
+# and a build that resolved it would get a tree whose libfabric does not
+# ABI-match its own host. ${2} is per base OS, so only nodes that resolved the
+# same version ever write it.
+#
+# ${1} keeps the literal path the sample and edh-efa.def carry working. Only
+# nodes on the default pin publish it, so an overridden base OS leaves it at the
+# default rather than taking it over.
+function edh_apptainer_efa_publish_links () {
+  local SHARED_LINK="${1}"
+  local OS_LINK="${2}"
+  local TARGET="${3}"
+
+  edh_apptainer_efa_publish_one_link "${OS_LINK}" "${TARGET}"
+
+{% if _efa_prefix == "/system/efa" %}
+  edh_apptainer_efa_publish_one_link "${SHARED_LINK}" "${TARGET}"
+{% else %}
+  log_info "Base OS {{ _efa_base_os }} pins EFA {{ _efa_version }}, not the cluster default; ${SHARED_LINK} left untouched. Build from EDH_EFA_INSTALLER_DIR or ${OS_LINK}"
+{% endif %}
+}
+
 function edh_apptainer_stage_efa_installer () {
   local IMAGES_PATH="{{ APPTAINER_CFG.get("images_path") }}"
   local INSTALL_PREFIX="{{ APPTAINER_CFG.get("install_prefix") }}"
-  local EFA_VERSION="{{ context.get("/system/efa/version") }}"
-  local EFA_URL="{{ context.get("/system/efa/url") }}"
-  local EFA_SHA256="{{ context.get("/system/efa/sha256") }}"
+  local EFA_VERSION="{{ _efa_version }}"
+  local EFA_URL="{{ _efa_url }}"
+  local EFA_SHA256="{{ _efa_sha256 }}"
   local EFA_SRC="${EDH_BOOTSTRAP_ASSETS_FOLDER}/efa/aws-efa-installer"
-  local EFA_DEST EFA_LINK EFA_LINK_NAME EFA_STAGE EFA_REFETCH_DIR
+  local EFA_DEST EFA_LINK EFA_LINK_NAME EFA_OS_LINK EFA_STAGE EFA_REFETCH_DIR
 
   log_info "[BEGIN] edh_apptainer_stage_efa_installer"
 
@@ -168,10 +205,11 @@ function edh_apptainer_stage_efa_installer () {
   EFA_LINK_NAME="efa-installer-${EFA_VERSION}"
   EFA_DEST="${IMAGES_PATH}/${EFA_LINK_NAME}"
   EFA_LINK="${IMAGES_PATH}/efa-installer"
+  EFA_OS_LINK="${IMAGES_PATH}/efa-installer-{{ _efa_base_os }}"
 
   if edh_apptainer_efa_is_published "${EFA_DEST}" "${EFA_VERSION}"; then
     log_info "EFA installer ${EFA_VERSION} is already staged at ${EFA_DEST}"
-    edh_apptainer_efa_publish_link "${EFA_LINK}" "${EFA_LINK_NAME}"
+    edh_apptainer_efa_publish_links "${EFA_LINK}" "${EFA_OS_LINK}" "${EFA_LINK_NAME}"
     set_environment_variable "EDH_EFA_INSTALLER_DIR" "${EFA_DEST}"
     log_info "[COMPLETED] Staged the EFA installer for container builds at ${EFA_DEST}"
     return 0
@@ -255,7 +293,7 @@ function edh_apptainer_stage_efa_installer () {
   fi
 
   chmod 755 "${IMAGES_PATH}" 2>/dev/null || true
-  edh_apptainer_efa_publish_link "${EFA_LINK}" "${EFA_LINK_NAME}"
+  edh_apptainer_efa_publish_links "${EFA_LINK}" "${EFA_OS_LINK}" "${EFA_LINK_NAME}"
   set_environment_variable "EDH_EFA_INSTALLER_DIR" "${EFA_DEST}"
   log_info "[COMPLETED] Staged the EFA installer for container builds at ${EFA_DEST}"
 }

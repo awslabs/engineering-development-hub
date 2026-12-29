@@ -126,7 +126,9 @@ def _get_recent_events_for_session(session_uuid: str) -> list:
     """
     from utils.dcv_event_store import recent_events as ddb_recent_events
     try:
-        events = ddb_recent_events(f"dcv#{session_uuid}", limit=_RECENT_EVENTS_LIMIT)
+        events = ddb_recent_events(
+            scope=f"dcv#{session_uuid}", limit=_RECENT_EVENTS_LIMIT
+        )
     except Exception:
         events = []
     return [
@@ -185,7 +187,7 @@ class ListVirtualDesktops(Resource):
               minLength: 1
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: "john.doe"
           - name: X-EDH-TOKEN
             in: header
@@ -194,7 +196,7 @@ class ListVirtualDesktops(Resource):
               type: string
               minLength: 1
               maxLength: 256
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "abc123token456"
           - name: is_active
             in: query
@@ -338,7 +340,7 @@ class ListVirtualDesktops(Resource):
                       example: 500
                     message:
                       type: string
-                      example: "Unable to retrieve SOCA Parameters"
+                      example: "Unable to retrieve EDH Parameters"
         """
         parser = reqparse.RequestParser()
         parser.add_argument("is_active", type=str, location="args")
@@ -412,12 +414,17 @@ class ListVirtualDesktops(Resource):
         _get_soca_parameters = SocaConfig(key="/").get_value(return_as=dict)
         if _get_soca_parameters.get("success") is False:
             return SocaError.GENERIC_ERROR(
-                helper=f"Unable to retrieve SOCA Parameters: {_get_soca_parameters.get('message')}"
+                helper=f"Unable to retrieve EDH Parameters: {_get_soca_parameters.get('message')}"
             ).as_flask()
         else:
             _soca_parameters = _get_soca_parameters.get("message")
 
         _thumbnails = {}
+
+        # group id -> display name, for the whole request.
+        import utils.capacity_group_service as _cg_svc
+
+        _capacity_group_names = {}
 
         # Session sharing: build the grant service once (per request) so the
         # tile badge can show the active-share count. None when not enabled.
@@ -465,7 +472,10 @@ class ListVirtualDesktops(Resource):
                 _is_high_scale = str(_soca_parameters.get("/dcv/high_scale_enabled", "false")).lower() == "true"
 
                 if _is_high_scale:
-                    _frontend_nlb = _soca_parameters.get("/dcv/frontend_nlb_dns", "")
+                    from utils.dcv_gateway_host import get_dcv_gateway_host
+                    _frontend_nlb = get_dcv_gateway_host(
+                        parameters=_soca_parameters
+                    ).message
                     # Fetch a fresh ConnectionToken from the broker each time
                     # the list is rendered. Token TTL is ~1h, scoped to
                     # (broker_session_id, owner). The watcher persists the
@@ -512,6 +522,10 @@ class ListVirtualDesktops(Resource):
                         # use external authenticator
                         _connection_string = f"https://{_soca_parameters.get('/configuration/DCVEntryPointDNSName')}/{session_info.instance_private_dns}/?authToken={session_info.authentication_token}#{session_info.session_id}"
 
+                _launch_group = _cg_svc.describe_launch(
+                    placement_context=session_info.placement_context,
+                    name_cache=_capacity_group_names,
+                ).message
                 _session_data = {
                     "session_uuid": session_info.session_uuid,
                     "session_name": session_info.session_name,
@@ -532,6 +546,12 @@ class ListVirtualDesktops(Resource):
                     "instance_private_ip": session_info.instance_private_ip,
                     "instance_id": session_info.instance_id,
                     "instance_type": session_info.instance_type,
+                    # Which capacity group chose the candidate list, and the
+                    # type it asked for first. Until the `placed` event writes
+                    # the real type back, instance_type still holds that first
+                    # candidate, so the tile names the group instead of
+                    # asserting a type the walk may never reach.
+                    "capacity_group_name": _launch_group["group_name"],
                     "instance_base_os": session_info.instance_base_os,
                     "os_family": session_info.os_family,
                     "ssm_ping_status": session_info.ssm_ping_status or "Unknown",
@@ -540,6 +560,7 @@ class ListVirtualDesktops(Resource):
                     "recent_events": _get_recent_events_for_session(session_info.session_uuid),
                     "eta": _get_eta_for_session(session_info),
                     "support_hibernation": session_info.support_hibernation,
+                    "is_hibernated": session_info.is_hibernated,
                     "is_spot": session_info.is_spot,
                     "stack_name": session_info.stack_name,
                     "software_stack_id": session_info.software_stack_id,

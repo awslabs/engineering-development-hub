@@ -1,0 +1,1931 @@
+<!-- Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ SPDX-License-Identifier: Apache-2.0 -->
+
+<!DOCTYPE html>
+<html lang="{{ current_lang }}">
+
+<head>
+    {% include 'common/header.html' %}
+    <!-- jQuery UI (for the drag-to-reorder sortable). common/header.html loads
+         this only for page == 'submit_job', so this page has to load it
+         itself -- the same thing admin/applications.html does. jQuery itself
+         IS unconditional in header.html, so this only adds the UI layer. -->
+    <script src="{{ url_for('static', filename='vendor/jquery-ui/jquery-ui.js') }}"></script>
+</head>
+<body id="page-top">
+    {% include 'common/horizontal_menu_bar.html' %}
+<div id="wrapper">
+    {% include 'common/vertical_menu_bar.html' %}
+    <div id="content-wrapper" class="d-flex flex-column">
+        <div id="content" style="margin-top: 20px;">
+            <div class="container-fluid">
+                {% include 'common/flashed_messages.html' %}
+
+                <div class="col-md-12">
+                    <h3>{{ _("Capacity Groups") }}</h3>
+                    <p class="text-muted">
+                        {{ _("An ordered list of instance types a launch tries in order, taking the first with capacity.") }}
+                    </p>
+
+                    
+                    {% if not async_placement_enabled %}
+                    <div class="alert alert-warning" id="cg-async-note">
+                        {{ _("AsyncPlacement is OFF. Capacity groups are walked only by the asynchronous placement pipeline.") }}
+                    </div>
+                    {% endif %}
+
+                    <style>
+                        #cg-primary .list-group-item.active,
+                        #cg-primary .list-group-item.active .text-muted,
+                        #cg-primary .list-group-item.active .small { color: #fff !important; }
+                        .cg-row td { vertical-align: middle; }
+                        /* A row whose capabilities differ from priority 1.
+                           Set on the cells, not the <tr>: Bootstrap paints
+                           the cell background itself, so a <tr> rule would be
+                           overpainted. This table carries no table-striped,
+                           so there is no zebra for the tint to fight. This is
+                           now the ONLY yellow fill in the row -- the chip
+                           marks its letter with an underline instead, so the
+                           two signals no longer compete for the same hue. */
+                        #cg-order-body tr.cg-row-delta > td {
+                            background-color: #fff8db;
+                        }
+                        /* Priority number: light text on a mid-tone fill so it
+                           stays legible in both the light and dark themes. A
+                           bare .bg-dark badge renders dark-on-dark here. */
+                        .cg-priority {
+                            display: inline-block;
+                            min-width: 2em;
+                            text-align: center;
+                            padding: .25em .5em;
+                            border-radius: .5rem;
+                            background-color: #0972d3;
+                            color: #ffffff !important;
+                            font-weight: 600;
+                        }
+                        #cg-order-body tr { cursor: grab; }
+                        #cg-order-body tr.cg-dragging { cursor: grabbing; }
+                        .cg-sort-placeholder td {
+                            background-color: #e9f2fb;
+                            height: 2.6rem;
+                        }
+                        .cg-grip { color: #8a9099; padding-right: .4rem; }
+
+                        .cg-settings {
+                            background-color: #f8f9fa;
+                            border-color: #e3e6ea;
+                        }
+                        #cr-browser-body tr { cursor: pointer; }
+                        /* Table-scale controls. */
+                        #cg-order-body .btn-group > .btn,
+                        #cg-order-body .btn {
+                            font-size: .72rem;
+                            padding: .08rem .35rem;
+                            line-height: 1.3;
+                        }
+                        #cg-order-body .btn-link {
+                            padding: 0 .15rem;
+                            font-size: .72rem;
+                        }
+
+                        #cg-order-body .cg-cr-id {
+                            padding: 0;
+                            text-decoration: none;
+                        }
+                        #cg-order-body .cg-cr-id code {
+                            font-size: .72rem;
+                            color: inherit;
+                        }
+                        #cg-order-body .cg-cr-id:hover code {
+                            text-decoration: underline;
+                        }
+                        #cg-order-body .cg-cr-plain { font-size: .72rem; }
+                        #cg-order-body .cg-cr-edit,
+                        #cg-order-body .cg-cr-x {
+                            padding: 0 .2rem;
+                            font-size: .72rem;
+                        }
+                        #cg-order-body .cg-cr-x { font-size: .9rem; }
+                        #cg-order-body .cg-life {
+                            font-size: .72rem;
+                            padding: .1rem 1.3rem .1rem .35rem;
+                            min-height: 0;
+                            width: auto;
+                        }
+                        /* Price comparison bar. Scaled to the most expensive
+                           entry in THIS group, so the gap between two adjacent
+                           bars IS the step between neighbouring priorities --
+                           which is the comparison this column exists for, read
+                           without a second number per row. */
+                        .cg-price-bar {
+                            height: 4px;
+                            width: 64px;
+                            background-color: #e9ebed;
+                            border-radius: 2px;
+                            overflow: hidden;
+                            margin-top: .25rem;
+                        }
+                        .cg-price-bar > span {
+                            display: block;
+                            height: 100%;
+                            background-color: #0972d3;
+                        }
+                        /* A spot row shows the ON-DEMAND rate, so its bar is
+                           muted to match its muted number: an emphatic bar
+                           would overstate what the row actually costs. */
+                        .cg-price-bar.cg-price-spot > span {
+                            background-color: #8a9099;
+                        }
+                        .cg-price-step { font-size: .8em; }
+                        /* Capability markers live in their own fixed-width
+                           column so they line up down the table instead of
+                           trailing a variable-length instance type. Every slot
+                           is always rendered; an inapplicable one is hidden but
+                           still occupies its width, which is what keeps the
+                           letters in a column. */
+                        .cg-caps { font-family: monospace; font-weight: 700; font-size: .95em; }
+                        .cg-caps span { display: inline-block; width: 1.1em; text-align: center; cursor: help; padding-bottom: 1px; }
+                        .cg-cap-off { visibility: hidden; }
+                        /* The ROW tint already says this row differs from
+                           priority 1. The chip's only remaining job is to say
+                           WHICH capability, so it must not use the row's own
+                           hue as a fill -- a yellow chip on a yellow row has
+                           nothing to contrast against. An amber underline is
+                           a different channel entirely: it reads at any row
+                           tint, and it cannot be confused with the diagonal
+                           slash on H, which crosses the glyph instead of
+                           sitting under it. An absent-and-differing
+                           capability also becomes visible (greyed), because
+                           .cg-cap-off hides the letter outright and a mark on
+                           an invisible letter would show nothing at all. */
+                        .cg-cap-delta {
+                            border-bottom: 2px solid #c79100;
+                        }
+                        .cg-cap-missing { color: #8a9099; }
+                        .cg-hib-yes { color: #037f0c; }
+                        /* "No hibernation" was a line-through, which sits
+                           exactly on the crossbar of an H and read as a
+                           slightly bold H. A diagonal slash crosses the
+                           letter's own geometry instead of hiding in it, and
+                           keeps the negation encoded by SHAPE as well as
+                           colour (red vs green alone is the worst pair for
+                           colour-blind readers). */
+                        .cg-hib-no { color: #d13212; position: relative; }
+                        .cg-hib-no::after {
+                            content: "";
+                            position: absolute;
+                            left: 8%;
+                            right: 8%;
+                            top: 50%;
+                            border-top: 2px solid currentColor;
+                            transform: rotate(-40deg);
+                            transform-origin: center;
+                            pointer-events: none;
+                        }
+                        .cg-cap-disk { color: #0972d3; }
+                        .cg-cap-gpu { color: #7d2dc4; }
+                        /* C (CPU vendor) is drawn only when it differs from
+                           priority 1, so it renders through the
+                           .cg-cap-missing + .cg-cap-delta pair above. This
+                           colour applies only if it is ever made
+                           always-visible. */
+                        .cg-cap-cpu { color: #b8541b; }
+                        /* Per-launch outcome strip under the History
+                           numbers. display:block so it sits on its own line
+                           rather than competing with them; line-height 0 so
+                           the marks do not inherit text leading. 20 marks at
+                           5px fit the 130px column. */
+                        .cg-strip {
+                            display: block;
+                            line-height: 0;
+                            margin-top: .25em;
+                            white-space: nowrap;
+                            cursor: help;
+                        }
+                        .cg-strip span {
+                            display: inline-block;
+                            width: 4px;
+                            height: 9px;
+                            margin-right: 1px;
+                            border-radius: 1px;
+                        }
+                        .cg-mk-served { background-color: #037f0c; }
+                        .cg-mk-refused { background-color: #d13212; }
+                        .cg-mk-pool { background-color: #8a9099; }
+                        /* A size gap against priority 1 (vCPU, RAM or
+                           effective GPUs), shown in the Notes column. Lives
+                           there rather than trailing the Specifications text
+                           because that cell DESCRIBES the type while this
+                           EVALUATES it, and a finding appended to the longest
+                           prose cell in the row is a finding nobody reads.
+                           Outlined rather than filled, and not yellow: the
+                           row tint and the chip underline already mean "a
+                           capability differs", and a size difference is a
+                           different kind of finding. Margin on the trailing
+                           side so a wrapped second chip lines up with the
+                           first in a narrow column. */
+                        .cg-mag {
+                            display: inline-block;
+                            border: 1px solid #c2c8d0;
+                            border-radius: .2em;
+                            padding: 0 .3em;
+                            margin: 0 .25em .15em 0;
+                            font-size: .85em;
+                            white-space: nowrap;
+                            cursor: help;
+                        }
+                        #cg-typeahead-results .list-group-item { cursor: pointer; }
+                        #cg-saving { font-size: .85em; }
+                    </style>
+
+                    <div class="card shadow mb-4">
+                        <div class="card-body">
+                            <!-- Reviewer convention: success/warning/danger belong in an
+                                 alert at the top of the card, not a floating toast. 26 of
+                                 the admin templates use an in-card alert; only a handful
+                                 use a toast container. -->
+                            <div id="cg-alerts"></div>
+                            <h4>{{ _("Capacity Groups") }}</h4>
+                            <form id="cg-create-form" class="row g-2 mb-3">
+                                <div class="col-md-3"><input class="form-control" id="cg-new-name" placeholder="{{ _('Group name') }}" required></div>
+                                <div class="col-md-5"><input class="form-control" id="cg-new-desc" placeholder="{{ _('Description') }}"></div>
+                                <div class="col-md-2 d-flex align-items-center">
+                                </div>
+                                <div class="col-md-2"><button class="btn btn-primary w-100" type="submit">{{ _("Create") }}</button></div>
+                            </form>
+                            <div class="row">
+                                <div class="col-md-3 col-xl-2">
+                                    <div class="list-group" id="cg-primary"></div>
+                                    <p class="text-muted mt-2" id="cg-empty" style="display:none;">{{ _("No capacity groups.") }}</p>
+                                </div>
+                                <div class="col-md-9 col-xl-10">
+                                    <div id="cg-detail-empty" class="text-muted p-3 border rounded" style="background:#f8f9fa;">{{ _("No capacity group selected.") }}</div>
+                                    <div id="cg-detail" style="display:none;"></div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="card shadow mb-4">
+                        <div class="card-body">
+                            <h4>{{ _("Capacity groups per stack") }}</h4>
+                            <p class="text-muted">{{ _("Set what users may choose per stack on the") }} <a href="/admin/virtual_desktops/software_stacks">{{ _("software stack") }}</a> {{ _("edit page.") }}</p>
+                            <table class="table table-sm table-striped align-middle">
+                                <thead><tr><th>{{ _("Software stack") }}</th><th>ID</th><th>{{ _("Arch") }}</th><th>{{ _("Capacity groups") }}</th><th style="width:230px;">{{ _("Users may choose") }}</th></tr></thead>
+                                <tbody id="cg-bindings-table"></tbody>
+                            </table>
+                            <p class="text-muted" id="cg-bindings-empty" style="display:none;">{{ _("None.") }}</p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="modal fade" id="cr-browser-modal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-xl">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="cr-browser-title">{{ _("Capacity reservations in this account") }}</h5>
+                <button type="button" class="close" data-bs-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+            </div>
+            <div class="modal-body">
+                <input class="form-control form-control-sm mb-2" id="cr-browser-filter"
+                       placeholder="{{ _('Filter by id, instance type or zone') }}" autocomplete="off">
+                <table class="table table-sm table-hover align-middle mb-1">
+                    <thead><tr>
+                        <th style="width:40px;"></th>
+                        <th>{{ _("Reservation") }}</th>
+                        <th>{{ _("Instance type") }}</th>
+                        <th>{{ _("Zone") }}</th>
+                        <th>{{ _("Platform") }}</th>
+                        <th>{{ _("Free") }}</th>
+                        <th>{{ _("Ends") }}</th>
+                        <th>{{ _("Status") }}</th>
+                    </tr></thead>
+                    <tbody id="cr-browser-body"></tbody>
+                </table>
+                <p class="text-muted small mb-0" id="cr-browser-empty" style="display:none;"></p>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">{{ _("Cancel") }}</button>
+                <button type="button" class="btn btn-primary" id="cr-browser-ok" disabled>{{ _("Add") }}</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="modal fade" id="confirm-modal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="confirm-modal-title">{{ _("Please confirm") }}</h5>
+                <button type="button" class="close" data-bs-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+            </div>
+            <div class="modal-body" id="confirm-modal-body"></div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">{{ _("Cancel") }}</button>
+                <button type="button" class="btn btn-danger" id="confirm-modal-ok">{{ _("Confirm") }}</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+{% include 'common/footer.html' %}
+<!-- The footer loads static/js/edh_instance_specs.js, the shared
+     instance-spec formatter this page renders its spec lines with, so the
+     page script has to come AFTER it. -->
+<script>
+const API = "/api/dcv";
+const TYPEAHEAD_URL = "/admin/virtual_desktops/instance_types";
+const MAX_TYPES = 8;
+
+let cgGroups = [];
+let cgStacks = {};          // id -> stack dict (the API returns an ID-keyed object)
+let selectedCgId = null;
+let orderWorking = [];      // [{instance_type, lifecycle}], in priority order
+let specCache = {};         // instance type -> spec dict from the typeahead
+let priceCache = {};        // instance type -> on-demand USD/hr (null = unknown)
+let priceUnavailable = "";  // set when the region has no Pricing API
+let reservations = [];      // capacity reservations this cluster can bind
+let reservationById = {};   // id -> reservation row
+let savingDepth = 0;
+
+function toForm(obj) {
+    const p = new URLSearchParams();
+    for (const k in obj) { if (obj[k] !== null && obj[k] !== undefined) p.append(k, obj[k]); }
+    return p;
+}
+// A network failure or a non-JSON body (a 500 HTML error page) must not escape
+// as a rejection: callers read .success, and an uncaught throw here left the
+// editor blank with no alert.
+async function apiGet(path) {
+    try {
+        const r = await fetch(API + path);
+        return await r.json();
+    } catch (e) {
+        return {success: false, message: {{ _('The server did not answer.')|tojson }}};
+    }
+}
+async function apiSend(path, method, body) {
+    try {
+        const r = await fetch(API + path, {method: method, body: body ? toForm(body) : undefined});
+        return await r.json();
+    } catch (e) {
+        return {success: false, message: {{ _('The server did not answer.')|tojson }}};
+    }
+}
+function escapeHtml(s){ return String(s === null || s === undefined ? "" : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+// Themed confirm dialog + in-card alerts (replace browser confirm()/alert()).
+const _confirmModal = new bootstrap.Modal(document.getElementById("confirm-modal"));
+const _crBrowserModal = new bootstrap.Modal(
+    document.getElementById("cr-browser-modal")
+);
+document.getElementById("cr-browser-filter")
+    .addEventListener("input", renderReservationBrowser);
+document.getElementById("cr-browser-ok")
+    .addEventListener("click", applyReservationPick);
+let _confirmResolve = null;
+document.getElementById("confirm-modal-ok").addEventListener("click", () => {
+    _confirmModal.hide();
+    if (_confirmResolve) { _confirmResolve(true); _confirmResolve = null; }
+});
+document.getElementById("confirm-modal").addEventListener("hidden.bs.modal", () => {
+    if (_confirmResolve) { _confirmResolve(false); _confirmResolve = null; }
+});
+function uiConfirm(bodyText, opts) {
+    opts = opts || {};
+    document.getElementById("confirm-modal-title").textContent = opts.title || {{ _('Please confirm')|tojson }};
+    document.getElementById("confirm-modal-body").textContent = bodyText;
+    const ok = document.getElementById("confirm-modal-ok");
+    ok.textContent = opts.okLabel || {{ _('Confirm')|tojson }};
+    ok.className = "btn " + (opts.okClass || "btn-danger");
+    return new Promise(res => { _confirmResolve = res; _confirmModal.show(); });
+}
+function uiNotice(message, kind) {
+    // Rendered as a dismissible alert at the TOP OF THE CARD, which is the
+    // convention across the admin templates. Bootstrap's `danger` is the
+    // error class, so callers passing `error` land there too.
+    const map = {success: "success", warning: "warning", danger: "danger",
+                 error: "danger", info: "info"};
+    const cls = map[kind || "info"] || "info";
+    const cont = document.getElementById("cg-alerts");
+    if (!cont) { return; }
+    const el = document.createElement("div");
+    el.className = "alert alert-" + cls + " alert-dismissible fade show py-2";
+    el.setAttribute("role", "alert");
+    el.innerHTML = '<span class="cg-alert-text"></span>' +
+        '<button type="button" class="close" data-bs-dismiss="alert" aria-label="Close">' +
+        '<span aria-hidden="true">&times;</span></button>';
+    // textContent, never innerHTML: a validation message can quote an
+    // admin-supplied group name or instance type.
+    el.querySelector(".cg-alert-text").textContent = message;
+    cont.prepend(el);
+    // Keep the region bounded -- a reorder can emit several in a row.
+    while (cont.children.length > 4) { cont.removeChild(cont.lastChild); }
+    // A success is transient; a warning or error stays until dismissed, since
+    // it is the thing the admin has to act on.
+    if (cls === "success") {
+        setTimeout(() => {
+            if (el.parentNode) { el.parentNode.removeChild(el); }
+        }, 5000);
+    }
+    cont.scrollIntoView({block: "nearest", behavior: "smooth"});
+}
+// The service returns advisory warnings alongside a successful write (a
+// hibernation root-volume figure above the profile cap, an unreadable profile
+// list). Surface every one -- they are the reason the admin would reorder.
+function showWarnings(warnings) {
+    (warnings || []).forEach(w => uiNotice(w, "warning"));
+}
+function errText(d, fallback) {
+    if (d && d.message) {
+        return typeof d.message === "string" ? d.message : JSON.stringify(d.message);
+    }
+    return fallback;
+}
+
+// ---------------------------------------------------------------- data loads
+
+async function loadStacks() {
+    // NOTE: this endpoint answers with an ID-KEYED OBJECT, not an array, and
+    // answers success:false when the cluster holds no active stack. Treating
+    // either as a list silently yields one bogus entry.
+    const d = await apiGet("/virtual_desktops/software_stacks");
+    cgStacks = (d && d.success && d.message && typeof d.message === "object") ? d.message : {};
+}
+
+async function loadGroups() {
+    const d = await apiGet("/capacity_groups?include_inactive=1");
+    cgGroups = (d && Array.isArray(d.message)) ? d.message : [];
+    renderPrimary();
+    if (selectedCgId !== null && cgGroups.some(g => g.id === selectedCgId)) {
+        selectGroup(selectedCgId);
+    } else {
+        selectedCgId = null;
+        document.getElementById("cg-detail").style.display = "none";
+        document.getElementById("cg-detail-empty").style.display = "";
+    }
+}
+
+// Capacity reservations this cluster can bind.
+async function loadReservations() {
+    const _scope = selectedCgId === null
+        ? ""
+        : `?capacity_group_id=${encodeURIComponent(selectedCgId)}`;
+    const d = await apiGet("/capacity_groups/reservations" + _scope);
+    reservations = (d && Array.isArray(d.message)) ? d.message : [];
+    reservationById = {};
+    reservations.forEach(r => { reservationById[r.id] = r; });
+}
+
+
+// ------------------------------------------------- reservation browser modal
+
+let crBrowserMode = "add";   // "add" | "attach"
+let crBrowserIdx = null;     // priority index when attaching
+let crBrowserType = null;    // instance type filter when attaching
+let crBrowserPick = null;    // selected reservation id
+
+function openReservationBrowser(mode, idx) {
+    crBrowserMode = mode;
+    crBrowserIdx = (idx === undefined || idx === null) ? null : idx;
+    crBrowserType = mode === "attach" && orderWorking[crBrowserIdx]
+        ? orderWorking[crBrowserIdx].instance_type
+        : null;
+    crBrowserPick = null;
+    document.getElementById("cr-browser-title").textContent = crBrowserType
+        ? CR_BROWSER_TITLE_FOR.replace("TYPE", crBrowserType)
+        : CR_BROWSER_TITLE;
+    document.getElementById("cr-browser-ok").textContent = mode === "attach"
+        ? CR_BROWSER_ATTACH
+        : CR_BROWSER_ADD;
+    document.getElementById("cr-browser-filter").value = "";
+    renderReservationBrowser();
+    _crBrowserModal.show();
+}
+
+function renderReservationBrowser() {
+    const _body = document.getElementById("cr-browser-body");
+    const _empty = document.getElementById("cr-browser-empty");
+    const _filter = (document.getElementById("cr-browser-filter").value || "")
+        .trim().toLowerCase();
+    const _rows = reservations.filter(r => {
+        if (crBrowserType && r.instance_type !== crBrowserType) { return false; }
+        if (!_filter) { return true; }
+        return reservationSearchText(r).toLowerCase().includes(_filter);
+    });
+    _body.innerHTML = "";
+    _rows.forEach(r => {
+        const _usable = r.usable;
+        const _status = r.reason
+            ? escapeHtml(r.reason)
+            : `<span class="text-success">${escapeHtml(CR_STATUS_READY)}</span>`;
+        const _ends = r.end_date_type === "limited"
+            ? escapeHtml(String(r.end_date).slice(0, 16))
+            : escapeHtml(CR_ENDS_NEVER);
+        _body.insertAdjacentHTML("beforeend",
+            `<tr${_usable ? "" : ' class="text-muted"'}>` +
+            `<td><input class="form-check-input" type="radio" name="cr-pick" ` +
+            `value="${escapeHtml(r.id)}"${_usable ? "" : " disabled"}></td>` +
+            `<td>${crConsoleUrl(r.id, r.region)
+                ? `<a href="${escapeHtml(crConsoleUrl(r.id, r.region))}" ` +
+                  `target="_blank" rel="noopener noreferrer" ` +
+                  `title="${escapeHtml(CR_CONSOLE_TITLE)}">` +
+                  `<code class="small">${escapeHtml(r.id)}</code></a>`
+                : `<code class="small">${escapeHtml(r.id)}</code>`}</td>` +
+            `<td><code class="small">${escapeHtml(r.instance_type)}</code></td>` +
+            `<td class="small">${escapeHtml(r.availability_zone)}</td>` +
+            `<td class="small">${escapeHtml(r.platform)}</td>` +
+            `<td class="small">${escapeHtml(r.available)}/${escapeHtml(r.total)}</td>` +
+            `<td class="small">${_ends}</td>` +
+            `<td class="small">${_status}</td></tr>`);
+    });
+    _empty.style.display = _rows.length ? "none" : "";
+    _empty.textContent = crBrowserType
+        ? CR_BROWSER_NONE_FOR.replace("TYPE", crBrowserType)
+        : CR_NO_RESERVATIONS;
+    document.getElementById("cr-browser-ok").disabled = true;
+    _body.querySelectorAll('input[name="cr-pick"]').forEach(_radio => {
+        _radio.addEventListener("change", () => {
+            crBrowserPick = _radio.value;
+            document.getElementById("cr-browser-ok").disabled = false;
+        });
+    });
+}
+
+async function applyReservationPick() {
+    const _r = reservationById[crBrowserPick];
+    if (!_r) { return; }
+    _crBrowserModal.hide();
+    if (crBrowserMode === "attach") {
+        if (!orderWorking[crBrowserIdx]) { return; }
+        orderWorking[crBrowserIdx].capacity_reservation_id = _r.id;
+        renderOrder();
+        await persistOrder();
+        return;
+    }
+    if (orderWorking.length >= MAX_TYPES) {
+        uiNotice({{ _('Maximum of 8 reached.')|tojson }}, "warning");
+        return;
+    }
+    const _existing = orderWorking.findIndex(
+        e => e.instance_type === _r.instance_type && e.lifecycle === "on-demand"
+    );
+    if (_existing !== -1) {
+        orderWorking[_existing].capacity_reservation_id = _r.id;
+        renderOrder();
+        await persistOrder(CR_ATTACHED_EXISTING);
+        return;
+    }
+    const _entry = {
+        instance_type: _r.instance_type,
+        lifecycle: "on-demand",
+        capacity_reservation_id: _r.id,
+        odcr_fallback_to_od_when_full: true,
+    };
+    const _firstSpot = orderWorking.findIndex(e => e.lifecycle === "spot");
+    if (_firstSpot === -1) {
+        orderWorking.push(_entry);
+    } else {
+        orderWorking.splice(_firstSpot, 0, _entry);
+    }
+    loadPrices([_r.instance_type]);
+    renderOrder();
+    await persistOrder();
+}
+
+// Switching a priority between On-Demand and Spot in place. The row moves so
+// the walk's rule still holds, and a reservation cannot follow it to Spot.
+async function setRowLifecycle(idx, value) {
+    const _entry = orderWorking[idx];
+    if (!_entry || _entry.lifecycle === value) { return; }
+    orderWorking.splice(idx, 1);
+    _entry.lifecycle = value;
+    if (value === "spot") {
+        _entry.capacity_reservation_id = null;
+        orderWorking.push(_entry);
+    } else {
+        const _firstSpot = orderWorking.findIndex(e => e.lifecycle === "spot");
+        if (_firstSpot === -1) {
+            orderWorking.push(_entry);
+        } else {
+            orderWorking.splice(_firstSpot, 0, _entry);
+        }
+    }
+    const _dupe = orderWorking.filter(
+        e => e.instance_type === _entry.instance_type && e.lifecycle === value
+    ).length > 1;
+    if (_dupe) {
+        uiNotice(LIFECYCLE_DUPLICATE, "warning");
+        await loadGroups();
+        return;
+    }
+    renderOrder();
+    await persistOrder();
+}
+
+// EC2 console links, same shape the base image page uses.
+function crConsoleUrl(id, region) {
+    if (!id || !region) { return ""; }
+    return "https://" + encodeURIComponent(region) +
+        ".console.aws.amazon.com/ec2/home?region=" + encodeURIComponent(region) +
+        "#CapacityReservationDetails:capacityReservationId=" +
+        encodeURIComponent(id);
+}
+
+function crConsoleListLink() {
+    const _region = (reservations[0] || {}).region || AWS_REGION;
+    if (!_region) { return ""; }
+    const _url = "https://" + encodeURIComponent(_region) +
+        ".console.aws.amazon.com/ec2/home?region=" + encodeURIComponent(_region) +
+        "#CapacityReservations:";
+    return `<a class="small" href="${escapeHtml(_url)}" target="_blank" ` +
+        `rel="noopener noreferrer">${escapeHtml(CR_CONSOLE_ALL)}</a>`;
+}
+
+// What the browser's filter matches against.
+function reservationSearchText(r) {
+    return [
+        r.id,
+        r.instance_type,
+        r.availability_zone,
+        r.platform,
+        r.tenancy,
+    ].filter(Boolean).join(" ");
+}
+
+
+
+
+
+
+async function loadBindings() {
+    const d = await apiGet("/capacity_groups/bindings");
+    const rows = (d && Array.isArray(d.message)) ? d.message : [];
+    const tbody = document.getElementById("cg-bindings-table");
+    tbody.innerHTML = "";
+    rows.forEach(r => {
+        const groups = (r.groups || []).map(g => {
+            const cls = g.is_active ? "bg-primary text-white" : "bg-secondary text-white";
+            const order = (g.instance_types || []).join(" > ");
+            return `<span class="badge ${cls}" title="${escapeHtml(order)}">${escapeHtml(g.group_name)}</span>`;
+        }).join(" ");
+        const sel = r.instance_type_selection || "both";
+        const selLabel = {
+            both: {{ _('Instance type or group')|tojson }},
+            group: {{ _('Capacity groups only')|tojson }},
+            type: {{ _('Instance types only')|tojson }},
+        }[sel] || sel;
+        const selBadge = sel === "both"
+            ? `<span class="text-muted">${escapeHtml(selLabel)}</span>`
+            : `<span class="badge bg-dark text-white">${escapeHtml(selLabel)}</span>`;
+        tbody.insertAdjacentHTML("beforeend",
+            `<tr><td>${escapeHtml(r.stack_name)}</td><td>${escapeHtml(r.stack_id)}</td>` +
+            `<td>${escapeHtml(r.ami_arch)}</td><td>${groups}</td>` +
+            `<td>${selBadge}</td></tr>`);
+    });
+    document.getElementById("cg-bindings-empty").style.display = rows.length ? "none" : "";
+}
+
+// ------------------------------------------------------------------ renderers
+
+function renderPrimary() {
+    const primary = document.getElementById("cg-primary");
+    primary.innerHTML = "";
+    cgGroups.forEach(g => {
+        const count = (g.instance_types || []).length;
+        const badge = g.is_active
+            ? ""
+            : ` <span class="badge bg-secondary text-white">{{ _("disabled") }}</span>`;
+        const warn = (g.is_active && count === 0)
+            ? ` <span class="badge bg-secondary text-white">{{ _("empty") }}</span>`
+            : "";
+        const short = count
+            ? (g.instance_types || []).map(function (t, i) {
+                  const _l = (g.lifecycles || [])[i];
+                  if (_l === "spot") { return t + " (spot)"; }
+                  return (g.reservations || [])[i] ? t + " (reserved)" : t;
+              }).join(" > ")
+            : {{ _('no instance types yet')|tojson }};
+        primary.insertAdjacentHTML("beforeend",
+            `<a href="#" class="list-group-item list-group-item-action${g.id === selectedCgId ? " active" : ""}" data-cgid="${g.id}">` +
+            `<div class="d-flex justify-content-between"><strong>${escapeHtml(g.group_name)}</strong>` +
+            `<span class="small">${count} {{ _("types") }}${badge}${warn}</span></div>` +
+            `<div class="small text-muted">${escapeHtml(short)}</div></a>`);
+    });
+    document.getElementById("cg-empty").style.display = cgGroups.length ? "none" : "";
+    primary.querySelectorAll("[data-cgid]").forEach(el => {
+        el.addEventListener("click", ev => {
+            ev.preventDefault();
+            selectGroup(parseInt(el.getAttribute("data-cgid"), 10));
+        });
+    });
+}
+
+function specLine(type) {
+    const s = specCache[type];
+    if (!s) return "";
+    // The house formatter (static/js/edh_instance_specs.js), so this page's
+    // spec line is byte-identical to the launch modal and the stack admin
+    // grid. Do NOT hand-roll a second one -- its own header says to keep the
+    // single formatter in sync with the server-side parser.
+    if (typeof edhFormatInstanceSpecs === "function") {
+        return edhFormatInstanceSpecs(s);
+    }
+    return "";
+}
+
+const HIB_YES_TITLE = {{ _('hibernation')|tojson }};
+const HIB_NO_TITLE = {{ _('no hibernation')|tojson }};
+const HIB_SPOT_TITLE = {{ _('no hibernation on spot')|tojson }};
+const DISK_TITLE = {{ _('local instance storage')|tojson }};
+const GPU_TITLE = {{ _('GPU')|tojson }};
+const CPU_TITLE = {{ _('CPU vendor')|tojson }};
+
+// Fixed-order, fixed-width capability markers: H hibernation, D local disk,
+// G GPU, C CPU vendor. Order never changes and an inapplicable slot is hidden
+// rather than omitted, so the letters line up down the column. C is the one
+// slot that is hidden unless it DIFFERS from priority 1 -- every type has a
+// CPU vendor, so drawing it always would say nothing.
+const PRICE_UNKNOWN_TITLE = {{ _('no rate returned for this region')|tojson }};
+const PRICE_COMPARISON_TITLE = {{ _('Linux on-demand retail rate')|tojson }};
+// Set by the group's instance types; gates which stacks it can bind to.
+const ARCH_TITLE = {{ _('Only stacks whose AMI uses this architecture')|tojson }};
+// Spot never bills above the on-demand rate, so the on-demand figure is a
+// genuine CEILING for a spot row rather than an irrelevant number. That is
+// worth more than "n/a" and needs no new API call.
+const SPOT_PRICE_TITLE = {{ _('spot bills at or below this')|tojson }};
+// Below this, a step between neighbours is not worth a number on screen.
+const PRICE_STEP_FLOOR_PCT = 5;
+
+// The most expensive KNOWN rate in the list, which the bars are scaled to.
+// Unknown rates are skipped rather than counted as zero, so one missing price
+// cannot silently stretch every other bar.
+function maxKnownPrice() {
+    let max = 0;
+    for (const e of orderWorking) {
+        const p = priceCache[e.instance_type];
+        if (typeof p === "number" && p > max) { max = p; }
+    }
+    return max;
+}
+
+// Rate, a bar, and the step to the row above. Three pieces, one of them
+// conditional, instead of three numbers:
+//   the rate   the only figure that has to be exact
+//   the bar    distance from priority 1 and the step to a neighbour, by eye
+//   the step   one signed number, and only when it is material
+// The share of priority 1 moves into the tooltip, beside the caveat that this
+// is for comparing candidates rather than predicting a bill.
+function priceCell(type, idx, lifecycle) {
+    if (priceUnavailable) {
+        return '<span class="text-muted">{{ _("n/a") }}</span>';
+    }
+    const p = priceCache[type];
+    const spot = lifecycle === "spot";
+    if (p === undefined) {
+        return '<span class="text-muted">...</span>';
+    }
+    if (p === null) {
+        // No rate came back. On a spot row that is doubly moot, so say "n/a"
+        // rather than "unknown" -- there is nothing missing to go and find.
+        return spot
+            ? '<span class="text-muted">{{ _("n/a") }}</span>'
+            : `<span class="text-muted" title="${escapeHtml(PRICE_UNKNOWN_TITLE)}">`
+              + '{{ _("n/a") }}</span>';
+    }
+    const _firstType = orderWorking.length ? orderWorking[0].instance_type : null;
+    const first = _firstType ? priceCache[_firstType] : null;
+    const max = maxKnownPrice();
+
+    const titleBits = [];
+    if (first && _firstType !== type) {
+        titleBits.push(
+            Math.round((p / first) * 100)
+            + "% " + {{ _('of the priority 1 rate')|tojson }}
+        );
+    }
+    if (spot) {
+        titleBits.push(SPOT_PRICE_TITLE);
+    } else {
+        titleBits.push(PRICE_COMPARISON_TITLE);
+    }
+    const title = titleBits.join(" -- ");
+
+    // Step against the row ABOVE, which is the neighbour comparison.
+    let step = "";
+    if (idx > 0) {
+        const prev = priceCache[orderWorking[idx - 1].instance_type];
+        if (typeof prev === "number" && prev > 0) {
+            const pct = Math.round(((p - prev) / prev) * 100);
+            if (Math.abs(pct) >= PRICE_STEP_FLOOR_PCT) {
+                const cls = pct > 0 ? "text-danger" : "text-success";
+                step = ` <span class="cg-price-step ${cls}" title="`
+                    + escapeHtml({{ _('versus the priority above')|tojson }})
+                    + `">${pct > 0 ? "+" : ""}${pct}%</span>`;
+            }
+        }
+    }
+
+    const pctOfMax = max > 0 ? Math.max(Math.round((p / max) * 100), 2) : 0;
+    const bar = max > 0
+        ? `<div class="cg-price-bar${spot ? " cg-price-spot" : ""}" role="img"`
+          + ` aria-label="${escapeHtml("$" + p.toFixed(3))}/hr">`
+          + `<span style="width:${pctOfMax}%"></span></div>`
+        : "";
+
+    const rate = spot
+        ? `<span class="text-muted">&le; $${p.toFixed(3)}/hr</span>`
+        : `$${p.toFixed(3)}/hr`;
+    return `<span title="${escapeHtml(title)}">${rate}${step}</span>${bar}`;
+}
+// The reason these say "stops at" rather than "a Spot attempt ends the walk":
+// the walk returns AT the first Spot priority, before any attempt is made.
+// Spot capacity cannot be reserved, so there is nothing to probe and no
+// outcome to branch on, and everything below it is simply never evaluated.
+// Whether the Spot launch later succeeds or fails has no bearing on it.
+const SPOT_ORDER_HINT = {{ _('Spot stays below On-Demand.')|tojson }};
+const SPOT_ORDER_REFUSAL = {{ _('On-Demand cannot sit below Spot.')|tojson }};
+const LIFECYCLE_SPOT_LABEL = {{ _('Spot')|tojson }};
+const LIFECYCLE_OD_LABEL = {{ _('On-Demand')|tojson }};
+const RESERVATION_FREE_ONE = {{ _('free')|tojson }};
+const CR_UNAVAILABLE_SUFFIX = {{ _('unavailable')|tojson }};
+const CR_NOT_LOADED = {{ _('not loaded')|tojson }};
+const AWS_REGION = {{ (aws_region or '')|tojson }};
+const CR_ATTACH_LABEL = {{ _('Attach')|tojson }};
+const CR_CHANGE_LABEL = {{ _('Change')|tojson }};
+const CR_CLEAR_LABEL = {{ _('Detach')|tojson }};
+const CR_CONSOLE_TITLE = {{ _('Open in AWS console')|tojson }};
+const CR_CONSOLE_ALL = {{ _('AWS console')|tojson }};
+const CR_BROWSER_TITLE = {{ _('Capacity reservations in this account')|tojson }};
+const CR_BROWSER_TITLE_FOR = {{ _('Capacity reservations for TYPE')|tojson }};
+const CR_BROWSER_ADD = {{ _('Add')|tojson }};
+const CR_BROWSER_ATTACH = {{ _('Attach')|tojson }};
+const CR_BROWSER_NONE_FOR = {{ _('No reservations for TYPE.')|tojson }};
+const CR_STATUS_READY = {{ _('ready')|tojson }};
+const CR_ENDS_NEVER = {{ _('no end date')|tojson }};
+const CR_ATTACHED_EXISTING = {{ _('Attached.')|tojson }};
+const LIFECYCLE_DUPLICATE = {{ _('Already a priority with that purchasing option.')|tojson }};
+const CR_ENDS_LABEL = {{ _('ends')|tojson }};
+const CR_FALLBACK_LABEL = {{ _('Overflow to On-Demand when full')|tojson }};
+const CR_SPOT_NOTE = {{ _('N/A')|tojson }};
+const CR_NO_RESERVATIONS = {{ _('No usable capacity reservations.')|tojson }};
+
+// Which lifecycle the next added instance type gets.
+function selectedLifecycle() {
+    const sel = document.getElementById("cg-type-lifecycle");
+    return (sel && sel.value === "spot") ? "spot" : "on-demand";
+}
+
+// True when any on-demand entry sits below a spot entry.
+function spotOrderBroken(entries) {
+    let seenSpot = false;
+    for (const e of entries || []) {
+        if (e.lifecycle === "spot") { seenSpot = true; }
+        else if (seenSpot) { return true; }
+    }
+    return false;
+}
+
+function lifecycleCell(lifecycle, idx) {
+    const _spot = lifecycle === "spot";
+    return `<select class="form-control form-control-sm cg-life" data-life="${idx}">` +
+        `<option value="on-demand"${_spot ? "" : " selected"}>` +
+        `${escapeHtml(LIFECYCLE_OD_LABEL)}</option>` +
+        `<option value="spot"${_spot ? " selected" : ""}>` +
+        `${escapeHtml(LIFECYCLE_SPOT_LABEL)}</option></select>`;
+}
+
+function reservationCell(entry, idx) {
+    if (entry.lifecycle === "spot") {
+        return `<span class="text-muted small">${escapeHtml(CR_SPOT_NOTE)}</span>`;
+    }
+    const _id = entry.capacity_reservation_id || "";
+    const _fallback = entry.odcr_fallback_to_od_when_full !== false;
+    const _selected = _id ? reservationById[_id] : null;
+    if (!_id) {
+        return `<button class="btn btn-sm btn-outline-secondary" data-crpick="${idx}">` +
+            `${escapeHtml(CR_ATTACH_LABEL)}</button>`;
+    }
+    const _ends = _selected && _selected.end_date_type === "limited"
+        ? ` | ${CR_ENDS_LABEL} ${escapeHtml(String(_selected.end_date).slice(0, 16))}`
+        : "";
+    // No row for a bound id means the list has not arrived (or does not scope
+    // to it), which says nothing about the reservation.
+    const _facts = _selected
+        ? (_selected.reason
+            ? escapeHtml(_selected.reason)
+            : `${escapeHtml(_selected.availability_zone)} | ` +
+              `${escapeHtml(_selected.available)}/${escapeHtml(_selected.total)} ` +
+              `${escapeHtml(RESERVATION_FREE_ONE)}${_ends}`)
+        : escapeHtml(CR_NOT_LOADED);
+    // The id links to the console; the pencil reopens the browser.
+    const _url = crConsoleUrl(_id, (_selected && _selected.region) || AWS_REGION);
+    const _link = _url
+        ? `<a class="cg-cr-id" href="${escapeHtml(_url)}" target="_blank" ` +
+          `rel="noopener noreferrer" title="${escapeHtml(CR_CONSOLE_TITLE)}">` +
+          `<code>${escapeHtml(_id)}</code></a>`
+        : `<code class="cg-cr-plain">${escapeHtml(_id)}</code>`;
+    return `<div class="d-flex align-items-center">${_link}` +
+        `<button class="btn btn-link cg-cr-edit" data-crpick="${idx}" ` +
+        `title="${escapeHtml(CR_CHANGE_LABEL)}">` +
+        `<i class="fa-solid fa-pen"></i></button>` +
+        `<button class="btn btn-link text-danger cg-cr-x" data-crclear="${idx}" ` +
+        `title="${escapeHtml(CR_CLEAR_LABEL)}">&times;</button></div>` +
+        `<div class="small text-muted text-nowrap">${_facts}</div>` +
+        `<div class="form-check form-switch mt-1 mb-0">` +
+        `<input class="form-check-input" type="checkbox" data-crfb="${idx}" ` +
+        `id="cg-crfb-${idx}" ${_fallback ? "checked" : ""}>` +
+        `<label class="form-check-label small text-muted text-nowrap" ` +
+        `for="cg-crfb-${idx}">${escapeHtml(CR_FALLBACK_LABEL)}</label></div>`;
+}
+
+// One call for every type currently in the list, then re-render. Prices are
+// cached server side for 6h, so this is cheap after the first load.
+async function loadPrices(types) {
+    const want = (types || []).filter(t => priceCache[t] === undefined);
+    if (!want.length) { return; }
+    try {
+        const r = await fetch(
+            "/admin/virtual_desktops/instance_pricing?instance_types=" +
+            encodeURIComponent(want.join(","))
+        );
+        const d = await r.json();
+        if (d && d.unavailable) { priceUnavailable = d.unavailable; }
+        const m = (d && d.message) || {};
+        want.forEach(t => { priceCache[t] = (t in m) ? m[t] : null; });
+    } catch (e) {
+        // Advisory figure: mark them unknown rather than breaking the editor.
+        want.forEach(t => { priceCache[t] = null; });
+    }
+    renderOrder();
+}
+
+// The capabilities this column tracks, as the row will actually behave.
+// Spot forces hibernation to false regardless of what the type supports,
+// because the launch template asks for a one-time spot request -- so the
+// comparison below is between what each row DELIVERS, not what its instance
+// type is capable of in principle.
+//
+// Every capability is tri-state: true, false, or null for "not known". null
+// never counts as a difference, because a gap in what we know is not a delta.
+function capsOf(type, lifecycle) {
+    const s = specCache[type];
+    // No spec cached for this type yet. That is NOT the same as the
+    // capabilities being absent, and it must not be reported as false:
+    // differs() skips only null, so a false here would be compared against
+    // priority 1 and mark a difference that does not exist. specCache fills
+    // in per type from independent fetches, so during a group load some rows
+    // have specs and others do not -- that mixed window is exactly when a
+    // coerced false produced a spurious delta and tinted the row.
+    //
+    // Hibernation stays knowable for a spot row without any spec, because
+    // spot forces it off whatever the instance type supports.
+    if (!s) {
+        return {
+            hib: lifecycle === "spot" ? false : null,
+            disk: null,
+            gpu: null,
+            cpu: null,
+        };
+    }
+    const hibRaw = s.hibernation_supported;
+    return {
+        hib: lifecycle === "spot"
+            ? false
+            : (hibRaw === true ? true : (hibRaw === false ? false : null)),
+        disk: (s.disk === undefined || s.disk === null)
+            ? null
+            : (!!s.disk && s.disk !== "EBS"),
+        gpu: (s.gpu === undefined || s.gpu === null) ? null : !!s.gpu,
+        // ProcessorInfo.Manufacturer, AWS-authoritative ("Intel", "AMD",
+        // "AWS"). Compared as the exact string: normalising vendors would
+        // merge ones that are genuinely not interchangeable.
+        cpu: s.cpu_mfr ? String(s.cpu_mfr).trim() : null,
+    };
+}
+
+// Which capability keys differ from priority 1 for this row. ONE source of
+// truth, read by both the per-letter chip tint and the row tint, so the two
+// can never disagree about what counts as a difference.
+//
+// A difference needs BOTH sides known. Marking an unknown as a delta would
+// put a flag on a catalog gap and send the admin looking for a problem that
+// may not exist. Priority 1 is the reference and is never marked against
+// itself, so its row is never tinted.
+const CAP_KEYS = ["hib", "disk", "gpu", "cpu"];
+
+function capsDeltaKeys(type, idx, lifecycle) {
+    const refEntry = (idx > 0 && orderWorking.length) ? orderWorking[0] : null;
+    if (!refEntry) return [];
+    const mine = capsOf(type, lifecycle);
+    const ref = capsOf(refEntry.instance_type, refEntry.lifecycle);
+    return CAP_KEYS.filter(
+        k => ref[k] !== null && mine[k] !== null && ref[k] !== mine[k]
+    );
+}
+
+// Effective GPU capacity as one comparable number. Neither field alone orders
+// these correctly: g6f.2xlarge reports Count 0 with LogicalGpuCount 1 and a
+// 1/4 partition, while g6.12xlarge is 4 whole cards -- so a count alone
+// misses a 4x cut and a partition alone misses a 4x multiple. The product
+// spans g6f.xlarge (0.125) to g6.48xlarge (8) correctly.
+//
+// parse_instance_specs already applies the Count-or-LogicalGpuCount fallback
+// when it sets `gpu`, and sets `gpu_frac` only when the partition is below 1.
+function effectiveGpus(s) {
+    if (!s || s.gpu === undefined || s.gpu === null) { return null; }
+    const count = Number(s.gpu) || 0;
+    if (!count) { return 0; }
+    let frac = 1;
+    if (s.gpu_frac) {
+        const bits = String(s.gpu_frac).split("/");
+        const n = Number(bits[0]);
+        const d = Number(bits[1]);
+        if (n > 0 && d > 0) { frac = n / d; }
+    }
+    return count * frac;
+}
+
+// A size gap is only worth saying past this multiple, in either direction.
+// Inside the band the Specifications column already carries the numbers.
+const MAG_THRESHOLD = 2;
+const MAG_TITLE = {{ _('MINE against REF on priority 1 (TYPE)')|tojson }};
+// Direction is spelled out rather than expressed as a fraction. "1/6 vCPU"
+// reads as either "one of six" or "one sixth", and the History column in the
+// same row legitimately uses number-slash-number to mean "placed of
+// attempts" -- so a fraction here collides with a real convention two cells
+// away. A whole multiplier plus a direction word needs no convention at all.
+const MAG_MORE = {{ _('NUMx more WHAT')|tojson }};
+const MAG_LESS = {{ _('NUMx less WHAT')|tojson }};
+
+function magFmt(x) {
+    const r = Math.round(x * 10) / 10;
+    return (r % 1 === 0) ? String(r) : r.toFixed(1);
+}
+
+function magRatioText(ratio, label) {
+    if (ratio >= MAG_THRESHOLD) {
+        return MAG_MORE.replace("NUM", magFmt(ratio)).replace("WHAT", label);
+    }
+    if (ratio <= 1 / MAG_THRESHOLD) {
+        return MAG_LESS.replace("NUM", magFmt(1 / ratio)).replace("WHAT", label);
+    }
+    return null;
+}
+
+// Size gaps against priority 1: vCPU, RAM and effective GPUs. A different
+// question from the capability chips -- those answer "same or not", these
+// answer "how much bigger or smaller" -- so they get their own quiet marker
+// instead of the capability yellow.
+//
+// A dimension is skipped when either side is zero or unknown. Zero against
+// some is a PRESENCE difference, which the G chip already states, and
+// dividing by it would read as an infinite ratio. Both specs must be cached,
+// for the same reason capsOf returns null without one: otherwise a row
+// flashes a bogus ratio while its spec is still in flight.
+function magnitudeNotes(type, idx) {
+    const refEntry = (idx > 0 && orderWorking.length) ? orderWorking[0] : null;
+    if (!refEntry) { return ""; }
+    const s = specCache[type];
+    const r = specCache[refEntry.instance_type];
+    if (!s || !r) { return ""; }
+    const dims = [
+        ["vCPU", Number(s.vcpu), Number(r.vcpu),
+            function (v) { return v + " vCPU"; }],
+        ["RAM", Number(s.mem_mib), Number(r.mem_mib),
+            function (v) { return Math.round(v / 1024) + " GiB"; }],
+        ["GPU", effectiveGpus(s), effectiveGpus(r),
+            // Three decimals, NOT magFmt: that rounds to one decimal, which
+            // is right for a ratio but turns a 1/8 partition (0.125) into
+            // "0.1" in the tooltip that exists to give the real figure.
+            function (v) { return (Math.round(v * 1000) / 1000) + " GPU"; }],
+    ];
+    const out = [];
+    dims.forEach(function (d) {
+        const label = d[0], mine = d[1], ref = d[2], show = d[3];
+        if (!(mine > 0) || !(ref > 0)) { return; }
+        const txt = magRatioText(mine / ref, label);
+        if (!txt) { return; }
+        const title = MAG_TITLE
+            .replace("MINE", show(mine))
+            .replace("REF", show(ref))
+            .replace("TYPE", refEntry.instance_type);
+        out.push('<span class="cg-mag" title="' + escapeHtml(title) + '">'
+            + escapeHtml(txt) + "</span>");
+    });
+    return out.join("");
+}
+
+function capabilityCell(type, idx, lifecycle) {
+    const s = specCache[type];
+    const mine = capsOf(type, lifecycle);
+    // Priority 1 is the reference, so it is never marked against itself.
+    const refEntry = (idx > 0 && orderWorking.length) ? orderWorking[0] : null;
+    const ref = refEntry
+        ? capsOf(refEntry.instance_type, refEntry.lifecycle)
+        : null;
+    const refName = refEntry ? refEntry.instance_type : "";
+
+    const deltaKeys = capsDeltaKeys(type, idx, lifecycle);
+    function differs(key) {
+        return deltaKeys.indexOf(key) !== -1;
+    }
+    function deltaTitle(key, label) {
+        return label + " -- " + {{ _('differs from priority 1')|tojson }}
+            + " (" + refName + ")";
+    }
+
+    const slots = [];
+
+    // H -- hibernation. Always visible unless unknown, so a difference only
+    // needs the tint; the slashed letter already says it cannot hibernate.
+    const hibDelta = differs("hib");
+    const hibTint = hibDelta ? " cg-cap-delta" : "";
+    if (lifecycle === "spot") {
+        slots.push(
+            `<span class="cg-hib-no${hibTint}" title="`
+            + escapeHtml(
+                hibDelta ? deltaTitle("hib", HIB_SPOT_TITLE) : HIB_SPOT_TITLE
+            ) + '">H</span>'
+        );
+    } else if (mine.hib === true) {
+        slots.push(
+            `<span class="cg-hib-yes${hibTint}" title="`
+            + escapeHtml(
+                hibDelta
+                    ? deltaTitle("hib", {{ _('hibernation')|tojson }})
+                    : HIB_YES_TITLE
+            ) + '">H</span>'
+        );
+    } else if (mine.hib === false) {
+        slots.push(
+            `<span class="cg-hib-no${hibTint}" title="`
+            + escapeHtml(
+                hibDelta
+                    ? deltaTitle("hib", {{ _('hibernation')|tojson }})
+                    : HIB_NO_TITLE
+            ) + '">H</span>'
+        );
+    } else {
+        slots.push('<span class="cg-cap-off">H</span>');
+    }
+
+    // D and G -- absent means the slot is hidden, so a difference has to make
+    // it VISIBLE (greyed, tinted) rather than shade something invisible.
+    // "EBS" is not local storage: every instance is EBS-backed, which is why
+    // the shared formatter drops that value too.
+    slots.push(_capSlot(
+        "disk", "D", mine.disk, differs("disk"), "cg-cap-disk",
+        mine.disk ? DISK_TITLE + " (" + (s && s.disk) + ")" : DISK_TITLE,
+        deltaTitle("disk", {{ _('local instance storage')|tojson }})
+    ));
+    slots.push(_capSlot(
+        "gpu", "G", mine.gpu, differs("gpu"), "cg-cap-gpu",
+        GPU_TITLE, deltaTitle("gpu", {{ _('a GPU')|tojson }})
+    ));
+
+    // C -- CPU vendor. Unlike H/D/G this is not a capability a type has or
+    // lacks: every type has a vendor, so a letter on every row would be
+    // noise. It is drawn ONLY when it differs from priority 1, because that
+    // is the actionable case -- software tuned to one vendor's math library
+    // does not necessarily perform the same on another. present=false keeps
+    // the slot hidden (and the column aligned) when the vendors match.
+    const cpuDelta = differs("cpu");
+    slots.push(_capSlot(
+        "cpu", "C", false, cpuDelta, "cg-cap-cpu",
+        CPU_TITLE,
+        CPU_TITLE + ": " + String(mine.cpu) + " -- "
+            + {{ _('differs from priority 1')|tojson }} + " ("
+            + refName + ": " + String(ref && ref.cpu) + ")"
+    ));
+
+    return `<span class="cg-caps">${slots.join("")}</span>`;
+}
+
+function _capSlot(key, letter, present, delta, presentClass, title, deltaMsg) {
+    if (present) {
+        return `<span class="${presentClass}${delta ? " cg-cap-delta" : ""}"`
+            + ` title="${escapeHtml(delta ? deltaMsg : title)}">${letter}</span>`;
+    }
+    if (delta) {
+        // Absent AND different from priority 1: show it, muted and tinted.
+        return `<span class="cg-cap-missing cg-cap-delta"`
+            + ` title="${escapeHtml(deltaMsg)}">${letter}</span>`;
+    }
+    return `<span class="cg-cap-off">${letter}</span>`;
+}
+
+// Placement-outcome history for the selected group, set by renderDetail from
+// the group payload. Null until a group is selected or when the history is
+// unavailable.
+let cgStats = null;
+
+// The cell label stays generic ("no history") because an empty cell has two
+// causes the admin cannot act on differently -- the group had no launches, or
+// the walk never came this far down. The tooltip keeps the specific reading.
+const HISTORY_NONE_TITLE = {{ _('No launch from this group has reached this priority in the last 30 days.')|tojson }};
+
+// Reliability in THIS slot over the window: how many launches reached this
+// priority, and how many it delivered. "0 of 12" is a priority that refuses
+// every time. A share alone could not tell that apart from a quiet slot.
+//
+// Keyed on (instance type, purchasing option), never on position, so the
+// figure follows the row when it is dragged.
+function historyCell(type, lifecycle) {
+    if (!cgStats) {
+        return '<span class="text-muted">--</span>';
+    }
+    const key = type + "|" + (lifecycle || "on-demand");
+    // by_candidate, NOT by_type: get_stats keys launch units per
+    // (instance type, lifecycle) under by_candidate, and its fields are
+    // reached/served/refused. Reading the wrong names here is silent --
+    // every row renders "no history", which looks like a quiet cluster
+    // rather than a broken read.
+    const row = (cgStats.by_candidate || {})[key] || {};
+    const attempts = row.reached || 0;
+    const served = row.served || 0;
+    const refused = row.refused || 0;
+    const pool = row.pool_served || 0;
+
+    if (!attempts && !pool) {
+        return `<span class="text-muted" title="${escapeHtml(HISTORY_NONE_TITLE)}">`
+            + '{{ _("no history") }}</span>';
+    }
+
+    const bits = [];
+    if (attempts) {
+        bits.push(served + " " + {{ _('placed of')|tojson }} + " " + attempts
+            + " " + {{ _('attempts')|tojson }});
+    }
+    if (refused) {
+        bits.push(refused + " " + {{ _('refused for capacity')|tojson }});
+    }
+    if (pool) {
+        bits.push(pool + " " + {{ _('from the pool')|tojson }});
+    }
+    const title = bits.join("; ");
+
+    let text = attempts ? `${served} / ${attempts}` : "--";
+    if (pool) {
+        text += ` <span class="text-muted">+${pool}</span>`;
+    }
+    // A slot that is always tried and never delivers is the finding this
+    // column exists for, so it is marked rather than left to be noticed.
+    const cls = (attempts && !served) ? "text-danger" : "";
+    return `<span class="${cls}" title="${escapeHtml(title)}">${text}</span>`
+        + historyStrip(row.marks);
+}
+
+// One mark per launch that reached this priority, oldest on the left. The
+// numbers above stay the precise statement -- at two or three launches they
+// say everything there is to say. The strip adds the thing a pair of totals
+// cannot: whether the refusals are spread out or bunched recently.
+//
+// Deliberately NOT a line sparkline. A line needs enough points to have a
+// shape, and here one pixel is one launch.
+const STRIP_TITLE = {{ _('One mark per launch, oldest left. Green placed, red refused for capacity, gray from the pool.')|tojson }};
+const STRIP_CLASS = {
+    served: "cg-mk-served",
+    refused: "cg-mk-refused",
+    pool: "cg-mk-pool",
+};
+
+function historyStrip(marks) {
+    if (!marks || !marks.length) { return ""; }
+    const bits = marks.map(function (m) {
+        return '<span class="' + (STRIP_CLASS[m] || STRIP_CLASS.pool) + '"></span>';
+    }).join("");
+    return `<span class="cg-strip" title="${escapeHtml(STRIP_TITLE)}">${bits}</span>`;
+}
+
+function setSaving(on) {
+    savingDepth += on ? 1 : -1;
+    if (savingDepth < 0) { savingDepth = 0; }
+    const el = document.getElementById("cg-saving");
+    if (el) { el.style.visibility = savingDepth > 0 ? "visible" : "hidden"; }
+}
+
+// Every order change writes straight through to the server. There is no
+// staged-then-apply step: a group whose types live only in the browser is the
+// The server accepts a 0 or 1 type list as a draft and enforces the two-type
+// minimum only when the group is bound to a stack.
+async function persistOrder(successMsg) {
+    const group = cgGroups.find(g => g.id === selectedCgId);
+    if (!group) return false;
+    setSaving(true);
+    const d = await apiSend(`/capacity_groups/${group.id}/entries`, "PUT",
+        {entries: JSON.stringify(orderWorking)});
+    setSaving(false);
+    if (d && d.success) {
+        if (successMsg) { uiNotice(successMsg, "success"); }
+        showWarnings(d.message && d.message.warnings);
+        // Free-slot counts move independently of this write.
+        await loadReservations();
+        await loadGroups();
+        await loadBindings();
+        return true;
+    }
+    uiNotice(errText(d, {{ _('Could not save the instance types.')|tojson }}), "danger");
+    // The server refused, so the browser's copy is a lie -- go back to what is
+    // actually stored rather than leaving the two out of step.
+    await loadGroups();
+    return false;
+}
+
+function renderOrder() {
+    const body = document.getElementById("cg-order-body");
+    if (!body) return;
+    body.innerHTML = "";
+    orderWorking.forEach((entry, idx) => {
+        const type = entry.instance_type;
+        const spot = entry.lifecycle === "spot";
+        // Row tint says "something here differs from priority 1"; the
+        // underlined letter in the capability cell says WHICH one. Different
+        // channels (fill vs underline), so neither hides the other.
+        const rowDelta = capsDeltaKeys(type, idx, entry.lifecycle).length > 0;
+        body.insertAdjacentHTML("beforeend",
+            `<tr class="cg-row${rowDelta ? " cg-row-delta" : ""}" data-idx="${idx}">` +
+            `<td><span class="cg-grip" title="{{ _('Drag to reorder') }}"><i class="fa-solid fa-grip-vertical"></i></span>` +
+            `<span class="cg-priority">${idx + 1}</span></td>` +
+            `<td><code>${escapeHtml(type)}</code></td>` +
+            `<td>${lifecycleCell(entry.lifecycle, idx)}</td>` +
+            `<td>${reservationCell(entry, idx)}</td>` +
+            `<td>${capabilityCell(type, idx, entry.lifecycle)}</td>` +
+            `<td class="small">${historyCell(type, entry.lifecycle)}</td>` +
+            `<td class="small">${priceCell(type, idx, entry.lifecycle)}</td>` +
+            `<td class="small text-muted">${escapeHtml(specLine(type))}</td>` +
+            `<td class="small">${magnitudeNotes(type, idx)}</td>` +
+            `<td class="text-end">` +
+            `<button class="btn btn-sm btn-outline-danger" data-rm="${idx}" title="{{ _('Remove') }}">&times;</button>` +
+            `</td></tr>`);
+    });
+    document.getElementById("cg-order-empty").style.display = orderWorking.length ? "none" : "";
+
+    const hint = document.getElementById("cg-order-hint");
+    if (orderWorking.length === 0) {
+        hint.textContent = {{ _('No instance types.')|tojson }};
+        hint.className = "text-muted small mb-2";
+    } else if (orderWorking.length >= MAX_TYPES) {
+        hint.textContent = {{ _('Maximum of 8 reached.')|tojson }};
+        hint.className = "text-muted small mb-2";
+    } else if (orderWorking.some(e => e.lifecycle === "spot")) {
+        hint.textContent = SPOT_ORDER_HINT;
+        hint.className = "text-muted small mb-2";
+    } else {
+        hint.textContent = "";
+        hint.className = "mb-0";
+    }
+
+    body.querySelectorAll("[data-rm]").forEach(btn => {
+        btn.addEventListener("click", async () => {
+            const i = parseInt(btn.getAttribute("data-rm"), 10);
+            if (isNaN(i) || i < 0 || i >= orderWorking.length) return;
+            orderWorking.splice(i, 1);
+            renderOrder();
+            await persistOrder();
+        });
+    });
+
+    // Filtered to this priority's instance type; the server re-checks it.
+    body.querySelectorAll("[data-crpick]").forEach(btn => {
+        btn.addEventListener("click", () => {
+            const i = parseInt(btn.getAttribute("data-crpick"), 10);
+            if (isNaN(i) || i < 0 || i >= orderWorking.length) return;
+            openReservationBrowser("attach", i);
+        });
+    });
+
+    body.querySelectorAll("[data-crclear]").forEach(btn => {
+        btn.addEventListener("click", async () => {
+            const i = parseInt(btn.getAttribute("data-crclear"), 10);
+            if (isNaN(i) || i < 0 || i >= orderWorking.length) return;
+            orderWorking[i].capacity_reservation_id = null;
+            renderOrder();
+            await persistOrder();
+        });
+    });
+
+    body.querySelectorAll("[data-life]").forEach(sel => {
+        sel.addEventListener("change", async () => {
+            const i = parseInt(sel.getAttribute("data-life"), 10);
+            if (isNaN(i) || i < 0 || i >= orderWorking.length) return;
+            await setRowLifecycle(i, sel.value);
+        });
+    });
+
+    body.querySelectorAll("[data-crfb]").forEach(box => {
+        box.addEventListener("change", async () => {
+            const i = parseInt(box.getAttribute("data-crfb"), 10);
+            if (isNaN(i) || i < 0 || i >= orderWorking.length) return;
+            orderWorking[i].odcr_fallback_to_od_when_full = box.checked;
+            await persistOrder();
+        });
+    });
+
+    // Drag to reorder, using jQuery UI sortable (loaded in this page's head).
+    // If it is somehow absent, SAY SO: silently skipping it leaves the list
+    // with no way to reorder at all, which is exactly the failure this page
+    // shipped with the first time.
+    if (window.jQuery && jQuery.fn && jQuery.fn.sortable) {
+        jQuery(body).sortable({
+            axis: "y",
+            handle: ".cg-grip",
+            placeholder: "cg-sort-placeholder",
+            forcePlaceholderSize: true,
+            start: function (ev, ui) { ui.item.addClass("cg-dragging"); },
+            stop: function (ev, ui) { ui.item.removeClass("cg-dragging"); },
+            update: async function () {
+                const _prev = orderWorking.slice();
+                const _next = jQuery(body).find("tr.cg-row")
+                    .map(function () { return parseInt(jQuery(this).data("idx"), 10); })
+                    .get()
+                    .filter(function (i) { return !isNaN(i) && _prev[i]; })
+                    .map(function (i) { return _prev[i]; });
+                // Spot cannot be probed, so it ends the walk: an on-demand
+                // entry dragged below a spot one could never be reached. The
+                // server refuses that order too; catching it here keeps the
+                // list from momentarily showing an order that will not save.
+                if (spotOrderBroken(_next)) {
+                    uiNotice(SPOT_ORDER_REFUSAL, "warning");
+                    renderOrder();
+                    return;
+                }
+                orderWorking = _next;
+                renderOrder();
+                await persistOrder();
+            },
+        });
+        jQuery(body).disableSelection();
+    } else if (!window._cgSortableWarned) {
+        window._cgSortableWarned = true;
+        uiNotice(
+            {{ _('Drag-to-reorder is unavailable because jQuery UI did not load. Remove and re-add instance types to change the order.')|tojson }},
+            "warning"
+        );
+    }
+}
+
+function stackOptionsHtml(group) {
+    const bound = new Set((group.software_stacks || []).map(s => s.id));
+    // Once the group has instance types, its architecture is settled, so only
+    // stacks whose AMI matches can ever accept it. Filtering here mirrors what
+    // the pool config form does with POOL_AMI_ARCH, in the other direction:
+    // there the stack fixes the arch, here the instance types do. The server
+    // stays the authoritative guard either way.
+    const archs = group.arch_options || [];
+    const all = Object.keys(cgStacks).map(k => cgStacks[k]).filter(s => s && !bound.has(s.id));
+    const usable = archs.length
+        ? all.filter(s => archs.indexOf(String(s.ami_arch || "").trim()) !== -1)
+        : all;
+    const hidden = all.length - usable.length;
+    const opts = usable
+        .map(s => `<option value="${s.id}">${escapeHtml(s.stack_name)} (${escapeHtml(s.ami_arch)})</option>`)
+        .join("");
+    if (opts) {
+        return opts;
+    }
+    if (hidden > 0) {
+        return `<option value="">${escapeHtml({{ _('No compatible stack: every remaining stack uses a different architecture')|tojson }})}</option>`;
+    }
+    return '<option value="">{{ _("(no stacks left to add)") }}</option>';
+}
+
+// Architecture is the intersection of the members' supported architectures,
+// and it gates which stacks it can bind to. Empty group: no badge.
+function archNote(group) {
+    const archs = group.arch_options || [];
+    if (!archs.length) {
+        return (group.instance_types || []).length
+            ? `<span class="badge bg-secondary text-white" title="${escapeHtml(ARCH_TITLE)}">`
+                + '{{ _("Architecture") }}: {{ _("unknown") }}</span>'
+            : "";
+    }
+    return `<span class="badge bg-dark text-white" title="${escapeHtml(ARCH_TITLE)}">`
+        + `{{ _("Architecture") }}: ${escapeHtml(archs.join(" / "))}</span>`;
+}
+
+function renderDetail(group) {
+    const el = document.getElementById("cg-detail");
+    // Set before the table renders: historyCell reads it.
+    cgStats = group.stats || null;
+    const orderAtMax = (group.instance_types || []).length >= MAX_TYPES;
+    const boundRows = (group.software_stacks || []).map(s =>
+        `<tr><td>${escapeHtml(s.stack_name)}</td><td>${escapeHtml(s.id)}</td>` +
+        `<td>${escapeHtml(s.ami_arch)}</td>` +
+        `<td class="text-end"><button class="btn btn-sm btn-outline-danger" data-unbind="${s.id}">{{ _("Remove") }}</button></td></tr>`
+    ).join("");
+
+    el.innerHTML = `
+      <div class="border rounded p-3">
+        <div class="d-flex justify-content-between align-items-start mb-2">
+          <h5 class="mb-0">${escapeHtml(group.group_name)}
+            ${group.is_active ? "" : '<span class="badge bg-secondary text-white">{{ _("disabled") }}</span>'}
+          </h5>
+          <div>
+            <button class="btn btn-sm ${group.is_active ? "btn-outline-warning" : "btn-outline-success"}" id="cg-toggle-btn">
+              ${group.is_active ? {{ _('Disable')|tojson }} : {{ _('Enable')|tojson }}}
+            </button>
+            <button class="btn btn-sm btn-outline-danger" id="cg-delete-btn">{{ _("Delete") }}</button>
+          </div>
+        </div>
+
+        <div class="card cg-settings mb-4">
+          <div class="card-body py-3">
+            <h6 class="card-title text-uppercase small text-muted mb-3">{{ _("Group settings") }}</h6>
+            <div class="row g-2 mb-3">
+              <div class="col-md-4"><input class="form-control" id="cg-edit-name" value="${escapeHtml(group.group_name)}"></div>
+              <div class="col-md-5"><input class="form-control" id="cg-edit-desc" value="${escapeHtml(group.description || "")}" placeholder="{{ _('Description') }}"></div>
+              <div class="col-md-3"><button class="btn btn-sm btn-primary" id="cg-save-btn">{{ _("Save") }}</button></div>
+            </div>
+            <div class="row g-3 align-items-center">
+              <div class="col-md-7">
+                <label class="form-label mb-1 small" for="cg-start-pref"
+                       title="{{ _('Only affects VDI pool claims. The capacity walk always follows your priority order; this decides what happens when the pool has a ready desktop on a lower priority than the one at the top.') }}">
+                  {{ _("If the pool has a ready desktop on a lower priority") }}
+                </label>
+                <select class="form-control form-control-sm" id="cg-start-pref">
+                  <option value="strict_order">{{ _("Keep my priority order") }}</option>
+                  <option value="ready_first">{{ _("Use it") }}</option>
+                </select>
+              </div>
+              <div class="col-md-5">
+                <div class="form-check form-switch mb-0">
+                  <input class="form-check-input" type="checkbox" id="cg-auto-permit">
+                  <label class="form-check-label small" for="cg-auto-permit">
+                    {{ _("Automatically allow instance types on profiles") }}
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <h6>{{ _("Instance types, in priority order") }}
+          <span id="cg-saving" class="text-muted" style="visibility:hidden;">{{ _("saving...") }}</span>
+        </h6>
+        ${archNote(group) ? `<p class="mb-2">${archNote(group)}</p>` : ""}
+        <table class="table table-sm align-middle mb-1">
+          <thead><tr>
+            <th style="width:110px;">{{ _("Priority") }}</th>
+            <th style="width:170px;">{{ _("Instance type") }}</th>
+            <th style="width:110px;" title="{{ _('On-Demand or Spot. An On-Demand priority is probed for capacity before launch; a Spot priority is attempted without a probe and ends the walk.') }}">{{ _("Purchasing option") }}</th>
+            <th style="width:300px;min-width:300px;" title="{{ _('Optional Capacity Reservation backing this priority. The reservation is asked directly instead of probing for new capacity, and the subnet comes from its Availability Zone. Overflow on: a full reservation takes ordinary On-Demand capacity for the same instance type. Overflow off: the reservation is this priority\'s cap and a full one falls through to the next priority.') }}">{{ _("Capacity reservation") }}</th>
+            <th style="width:76px;" title="{{ _('H hibernation, D local instance storage, G GPU') }}">{{ _("Capability") }}</th>
+            <th style="width:130px;" title="{{ _('Placed of attempts over the last 30 days: how many launches reached this priority, and how many it delivered. A trailing +n is launches taken from the VDI pool, which is not an attempt at capacity. Counted per instance type rather than per position, so it stays correct after you reorder.') }}">{{ _("History") }}</th>
+            <th style="width:120px;" title="{{ _('Linux on-demand retail rate for this region. Ignores Savings Plans, Reserved Instances and the Windows premium -- for comparing candidates, not predicting a bill.') }}">{{ _("On-demand") }}</th>
+            <th>{{ _("Specifications") }}</th>
+            <th style="width:140px;" title="{{ _('Anything about this priority worth a second look, compared with priority 1.') }}">{{ _("Notes") }}</th>
+            <th style="width:56px;"></th>
+          </tr></thead>
+          <tbody id="cg-order-body"></tbody>
+        </table>
+        <p class="text-muted small" id="cg-order-empty" style="display:none;">{{ _("No instance types.") }}</p>
+        <p class="small mb-1">
+          <span class="text-muted">{{ _("Capability key") }}:</span>
+          <span class="cg-caps"><span class="cg-hib-yes">H</span></span> {{ _("hibernation") }}
+          &nbsp;<span class="cg-caps"><span class="cg-hib-no">H</span></span> {{ _("no hibernation") }}
+          &nbsp;<span class="cg-caps"><span class="cg-cap-disk">D</span></span> {{ _("local instance storage") }}
+          &nbsp;<span class="cg-caps"><span class="cg-cap-gpu">G</span></span> {{ _("GPU") }}
+          &nbsp;<span class="cg-caps"><span class="cg-cap-delta cg-cap-missing">C</span></span> {{ _("CPU vendor differs") }}
+          &nbsp;<span class="cg-caps"><span class="cg-cap-delta cg-cap-missing">G</span></span> {{ _("differs from priority 1") }}
+        </p>
+        <p id="cg-order-hint" class="text-muted small mb-2"></p>
+
+        <div class="row g-2 align-items-start mb-2">
+          <div class="col-md-6">
+            <input class="form-control" id="cg-type-search" placeholder="{{ _('Instance type (e.g. c8i)') }}" autocomplete="off" ${orderAtMax ? "disabled" : ""}>
+            <div class="list-group mt-1" id="cg-typeahead-results"></div>
+          </div>
+          <div class="col-md-3">
+            <select class="form-control" id="cg-type-lifecycle" ${orderAtMax ? "disabled" : ""}>
+              <option value="on-demand">{{ _("On-Demand") }}</option>
+              <option value="spot">{{ _("Spot") }}</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="row g-2 align-items-center mb-2">
+          <div class="col-md-auto">
+            <button class="btn btn-sm btn-outline-primary" type="button" id="cg-browse-cr"
+                    ${orderAtMax ? "disabled" : ""}>{{ _("Browse capacity reservations") }}</button>
+          </div>
+          <div class="col-md-auto">${crConsoleListLink()}</div>
+        </div>
+
+        <hr>
+        <h6>{{ _("Software stacks") }}</h6>
+        <table class="table table-sm align-middle">
+          <thead><tr><th>{{ _("Stack") }}</th><th>ID</th><th>{{ _("Arch") }}</th><th></th></tr></thead>
+          <tbody id="cg-bound-body">${boundRows}</tbody>
+        </table>
+        ${(group.software_stacks || []).length ? "" : '<p class="text-muted small">{{ _("No stacks.") }}</p>'}
+        <div class="row g-2">
+          <div class="col-md-6"><select class="form-control" id="cg-bind-select">${stackOptionsHtml(group)}</select></div>
+          <div class="col-md-3"><button class="btn btn-primary w-100" id="cg-bind-btn" type="button">{{ _("Add stack") }}</button></div>
+        </div>
+
+      </div>`;
+
+    renderOrder();
+    wireDetail(group);
+}
+
+// ------------------------------------------------------------------- handlers
+
+function wireDetail(group) {
+    const _browse = document.getElementById("cg-browse-cr");
+    if (_browse) {
+        _browse.addEventListener("click", () => openReservationBrowser("add"));
+    }
+
+    const _permit = document.getElementById("cg-auto-permit");
+    if (_permit) {
+        _permit.checked = group.auto_permit_instance_types !== false;
+        _permit.addEventListener("change", async () => {
+            const d = await apiSend("/capacity_groups/auto_permit", "POST", {
+                capacity_group_id: group.id,
+                auto_permit: _permit.checked ? "1" : "0",
+            });
+            if (d && d.success) {
+                uiNotice({{ _('Saved.')|tojson }}, "success");
+                await loadGroups();
+            } else {
+                uiNotice(errText(d, {{ _('Could not change what this group permits.')|tojson }}), "danger");
+                await loadGroups();
+            }
+        });
+    }
+
+    // Start preference: speed against the admin's order. Immediate-save, like
+    // the rest of this editor.
+    const _pref = document.getElementById("cg-start-pref");
+    if (_pref) {
+        _pref.value = (group.start_preference === "ready_first")
+            ? "ready_first" : "strict_order";
+        _pref.addEventListener("change", async () => {
+            const d = await apiSend("/capacity_groups/start_preference", "POST", {
+                capacity_group_id: group.id,
+                start_preference: _pref.value,
+            });
+            if (d && d.success) {
+                uiNotice({{ _('Start preference saved.')|tojson }}, "success");
+                await loadGroups();
+            } else {
+                uiNotice(errText(d, {{ _('Could not save the start preference.')|tojson }}), "danger");
+                await loadGroups();
+            }
+        });
+    }
+
+    document.getElementById("cg-save-btn").addEventListener("click", async () => {
+        const d = await apiSend(`/capacity_groups/${group.id}`, "PUT", {
+            group_name: document.getElementById("cg-edit-name").value,
+            description: document.getElementById("cg-edit-desc").value,
+        });
+        if (d && d.success) {
+            uiNotice({{ _('Capacity group saved.')|tojson }}, "success");
+            showWarnings(d.message && d.message.warnings);
+            await loadGroups();
+            await loadBindings();
+        } else {
+            uiNotice(errText(d, {{ _('Could not save the capacity group.')|tojson }}), "danger");
+        }
+    });
+
+    document.getElementById("cg-toggle-btn").addEventListener("click", async () => {
+        const enabling = !group.is_active;
+        if (!enabling) {
+            const ok = await uiConfirm(
+                {{ _('Disabling this group clears every software stack binding, so no user can pick it. Re-enabling does not restore the bindings.')|tojson }},
+                {title: {{ _('Disable capacity group')|tojson }}, okLabel: {{ _('Disable')|tojson }}, okClass: "btn-warning"});
+            if (!ok) return;
+        }
+        const d = await apiSend(`/capacity_groups/${group.id}`, "PUT", {is_active: enabling ? "1" : "0"});
+        if (d && d.success) {
+            uiNotice(enabling ? {{ _('Capacity group enabled.')|tojson }} : {{ _('Capacity group disabled.')|tojson }}, "success");
+            await loadGroups();
+            await loadBindings();
+        } else {
+            uiNotice(errText(d, {{ _('Could not change the capacity group state.')|tojson }}), "danger");
+        }
+    });
+
+    document.getElementById("cg-delete-btn").addEventListener("click", async () => {
+        const ok = await uiConfirm(
+            {{ _('Delete this capacity group? It is deactivated rather than erased, and every software stack binding is cleared.')|tojson }},
+            {title: {{ _('Delete capacity group')|tojson }}, okLabel: {{ _('Delete')|tojson }}});
+        if (!ok) return;
+        const d = await apiSend(`/capacity_groups/${group.id}`, "DELETE");
+        if (d && d.success) {
+            uiNotice({{ _('Capacity group deleted.')|tojson }}, "success");
+            selectedCgId = null;
+            await loadGroups();
+            await loadBindings();
+        } else {
+            uiNotice(errText(d, {{ _('Could not delete the capacity group.')|tojson }}), "danger");
+        }
+    });
+
+    document.getElementById("cg-bind-btn").addEventListener("click", async () => {
+        const sel = document.getElementById("cg-bind-select");
+        const stackId = sel ? sel.value : "";
+        if (!stackId) return;
+        const d = await apiSend("/capacity_groups/bind", "POST", {
+            capacity_group_id: group.id, software_stack_id: stackId, bind: "1",
+        });
+        if (d && d.success) {
+            uiNotice({{ _('Stack added.')|tojson }}, "success");
+            showWarnings(d.message && d.message.warnings);
+            await loadGroups();
+            await loadBindings();
+        } else {
+            uiNotice(errText(d, {{ _('Could not add that stack.')|tojson }}), "danger");
+        }
+    });
+
+    document.getElementById("cg-bound-body").querySelectorAll("[data-unbind]").forEach(btn => {
+        btn.addEventListener("click", async () => {
+            const d = await apiSend("/capacity_groups/bind", "POST", {
+                capacity_group_id: group.id,
+                software_stack_id: btn.getAttribute("data-unbind"),
+                bind: "0",
+            });
+            if (d && d.success) {
+                uiNotice({{ _('Stack removed.')|tojson }}, "success");
+                await loadGroups();
+                await loadBindings();
+            } else {
+                uiNotice(errText(d, {{ _('Could not remove that stack.')|tojson }}), "danger");
+            }
+        });
+    });
+
+    wireTypeahead();
+}
+
+let _typeaheadTimer = null;
+function wireTypeahead() {
+    const input = document.getElementById("cg-type-search");
+    const results = document.getElementById("cg-typeahead-results");
+    if (!input || !results) return;
+    input.addEventListener("input", () => {
+        clearTimeout(_typeaheadTimer);
+        const q = input.value.trim();
+        if (q.length < 2) { results.innerHTML = ""; return; }
+        _typeaheadTimer = setTimeout(async () => {
+            let url = TYPEAHEAD_URL + "?q=" + encodeURIComponent(q) + "&limit=25";
+            // Hard-filter by the group's settled architecture, the same way the
+            // pool config form passes POOL_AMI_ARCH. The endpoint takes ONE
+            // arch, so only filter when the group has narrowed to one; a group
+            // whose types span two (some types support both) stays unfiltered
+            // and the server catches a genuine conflict on save.
+            const group = cgGroups.find(g => g.id === selectedCgId);
+            const archs = (group && group.arch_options) || [];
+            if (archs.length === 1) {
+                url += "&arch=" + encodeURIComponent(archs[0]);
+            }
+            let rows = [];
+            try {
+                const r = await fetch(url);
+                const d = await r.json();
+                rows = (d && Array.isArray(d.message)) ? d.message : [];
+            } catch (e) {
+                uiNotice({{ _('Instance type search failed.')|tojson }}, "danger");
+                return;
+            }
+            results.innerHTML = "";
+            const _life = selectedLifecycle();
+            rows.forEach(s => {
+                specCache[s.type] = s;
+                // "Already added" is per (type, lifecycle): the same shape may
+                // appear once on-demand and once on spot.
+                const already = orderWorking.some(
+                    e => e.instance_type === s.type && e.lifecycle === _life
+                );
+                results.insertAdjacentHTML("beforeend",
+                    `<a href="#" class="list-group-item list-group-item-action py-1 ${already ? "disabled text-muted" : ""}" data-add="${escapeHtml(s.type)}">` +
+                    `<code>${escapeHtml(s.type)}</code> <span class="small text-muted">${escapeHtml(specLine(s.type))}</span>` +
+                    `${already ? ' <span class="badge bg-secondary text-white">{{ _("already added") }}</span>' : ""}</a>`);
+            });
+            results.querySelectorAll("[data-add]").forEach(a => {
+                a.addEventListener("click", async ev => {
+                    ev.preventDefault();
+                    const type = a.getAttribute("data-add");
+                    const life = selectedLifecycle();
+                    if (orderWorking.some(
+                        e => e.instance_type === type && e.lifecycle === life
+                    )) return;
+                    if (orderWorking.length >= MAX_TYPES) {
+                        uiNotice({{ _('A capacity group holds at most 8 instance types.')|tojson }}, "warning");
+                        return;
+                    }
+                    // On-demand entries go above every spot entry, because a
+                    // spot attempt ends the walk. Inserting rather than
+                    // appending keeps the admin from having to drag it up.
+                    const _entry = {
+                        instance_type: type,
+                        lifecycle: life,
+                        capacity_reservation_id: null,
+                        odcr_fallback_to_od_when_full: true,
+                    };
+                    if (life === "spot") {
+                        orderWorking.push(_entry);
+                    } else {
+                        const _firstSpot = orderWorking.findIndex(
+                            e => e.lifecycle === "spot"
+                        );
+                        if (_firstSpot === -1) {
+                            orderWorking.push(_entry);
+                        } else {
+                            orderWorking.splice(_firstSpot, 0, _entry);
+                            uiNotice(SPOT_ORDER_HINT, "info");
+                        }
+                    }
+                    loadPrices([type]);
+                    results.innerHTML = "";
+                    input.value = "";
+                    renderOrder();
+                    await persistOrder();
+                });
+            });
+        }, 250);
+    });
+}
+
+function selectGroup(id) {
+    const group = cgGroups.find(g => g.id === id);
+    if (!group) return;
+    const _scopeChanged = selectedCgId !== id;
+    selectedCgId = id;
+    // Reservations are scoped to the group's architecture, so a different
+    // group needs a different list.
+    if (_scopeChanged) {
+        loadReservations().then(() => {
+            if (selectedCgId === id) { renderOrder(); }
+        });
+    }
+    orderWorking = (group.entries || []).map(e => ({
+        instance_type: e.instance_type,
+        lifecycle: e.lifecycle || "on-demand",
+        capacity_reservation_id: e.capacity_reservation_id || null,
+        odcr_fallback_to_od_when_full:
+            e.odcr_fallback_to_od_when_full !== false,
+    }));
+    document.getElementById("cg-detail-empty").style.display = "none";
+    document.getElementById("cg-detail").style.display = "";
+    renderPrimary();
+    renderDetail(group);
+    // Specs only live in the typeahead cache, so a freshly loaded group has
+    // none. Fetch them per type so the rows show their spec line right away.
+    loadPrices(group.instance_types || []);
+    (group.instance_types || []).forEach(async type => {
+        if (specCache[type]) return;
+        try {
+            const r = await fetch(TYPEAHEAD_URL + "?q=" + encodeURIComponent(type) + "&limit=5");
+            const d = await r.json();
+            ((d && d.message) || []).forEach(s => { specCache[s.type] = s; });
+            renderOrder();
+        } catch (e) { /* specs are decoration; a miss must not break the list */ }
+    });
+}
+
+document.getElementById("cg-create-form").addEventListener("submit", async ev => {
+    ev.preventDefault();
+    const name = document.getElementById("cg-new-name").value.trim();
+    if (!name) return;
+    const d = await apiSend("/capacity_groups", "POST", {
+        group_name: name,
+        description: document.getElementById("cg-new-desc").value,
+    });
+    if (d && d.success) {
+        uiNotice({{ _('Capacity group created. Add its instance types next.')|tojson }}, "success");
+        document.getElementById("cg-new-name").value = "";
+        document.getElementById("cg-new-desc").value = "";
+        selectedCgId = d.message && d.message.group ? d.message.group.id : null;
+        await loadGroups();
+    } else {
+        uiNotice(errText(d, {{ _('Could not create the capacity group.')|tojson }}), "danger");
+    }
+});
+
+(async function init() {
+    // An empty editor and a broken editor look the same, so say which it is.
+    try {
+        await loadStacks();
+        await loadReservations();
+        await loadGroups();
+        await loadBindings();
+    } catch (e) {
+        uiNotice(
+            {{ _('Could not load the capacity groups. Reload the page, and check the web tier if it keeps failing.')|tojson }},
+            "danger"
+        );
+    }
+})();
+</script>
+</body>
+</html>

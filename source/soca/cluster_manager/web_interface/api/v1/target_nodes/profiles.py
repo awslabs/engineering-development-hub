@@ -54,7 +54,7 @@ class TargetNodeProfilesManager(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: admin.user
           - name: X-EDH-TOKEN
             in: header
@@ -62,7 +62,7 @@ class TargetNodeProfilesManager(Resource):
               type: string
               minLength: 1
             required: true
-            description: Authentication token for the SOCA user
+            description: Authentication token for the EDH user
             example: abc123token
           - name: profile_id
             in: query
@@ -162,7 +162,7 @@ class TargetNodeProfilesManager(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: admin.user
           - name: X-EDH-TOKEN
             in: header
@@ -170,7 +170,7 @@ class TargetNodeProfilesManager(Resource):
               type: string
               minLength: 1
             required: true
-            description: Authentication token for the SOCA user
+            description: Authentication token for the EDH user
             example: abc123token
         requestBody:
           required: true
@@ -224,7 +224,7 @@ class TargetNodeProfilesManager(Resource):
                       example: true
                     message:
                       type: string
-                      example: high-performance-profile registered successfully in SOCA
+                      example: high-performance-profile registered successfully in EDH
           '400':
             description: Bad request - missing or invalid parameters
           '401':
@@ -352,7 +352,7 @@ class TargetNodeProfilesManager(Resource):
 
         return SocaResponse(
             success=True,
-            message=_(f"{_profile_name} registered successfully in SOCA"),
+            message=_(f"{_profile_name} registered successfully in EDH"),
         ).as_flask()
 
     @admin_api
@@ -374,7 +374,7 @@ class TargetNodeProfilesManager(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: admin.user
           - name: X-EDH-TOKEN
             in: header
@@ -382,7 +382,7 @@ class TargetNodeProfilesManager(Resource):
               type: string
               minLength: 1
             required: true
-            description: Authentication token for the SOCA user
+            description: Authentication token for the EDH user
             example: abc123token
         requestBody:
           required: true
@@ -411,7 +411,7 @@ class TargetNodeProfilesManager(Resource):
                       example: true
                     message:
                       type: string
-                      example: Target Node Profile removed from SOCA
+                      example: Target Node Profile removed from EDH
           '400':
             description: Bad request - missing or invalid parameters
           '401':
@@ -477,9 +477,9 @@ class TargetNodeProfilesManager(Resource):
                     helper=f"Unable to deactivate target node profile {_profile_id} due to {err}",
                 ).as_flask()
 
-            logger.info(f"Target Node Profile deleted from SOCA")
+            logger.info(f"Target Node Profile deleted from EDH")
             return SocaResponse(
-                success=True, message=_(f"Target Node Profile removed from SOCA")
+                success=True, message=_(f"Target Node Profile removed from EDH")
             ).as_flask()
 
         else:
@@ -506,7 +506,7 @@ class TargetNodeProfilesManager(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: admin.user
           - name: X-EDH-TOKEN
             in: header
@@ -514,7 +514,7 @@ class TargetNodeProfilesManager(Resource):
               type: string
               minLength: 1
             required: true
-            description: Authentication token for the SOCA user
+            description: Authentication token for the EDH user
             example: abc123token
         requestBody:
           required: true

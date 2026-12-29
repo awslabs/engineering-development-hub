@@ -20,6 +20,7 @@ from models import db, TargetNodeSessions, TargetNodeProfiles, TargetNodeSoftwar
 import utils.aws.boto3_wrapper as utils_boto3
 from utils.error import SocaError
 from utils.response import SocaResponse
+import config
 import json
 
 logger = logging.getLogger("soca_logger")
@@ -49,7 +50,7 @@ class ResizeTargetNode(Resource):
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
               example: "john.doe"
-            description: SOCA username for authentication
+            description: EDH username for authentication
           - in: header
             name: X-EDH-TOKEN
             required: true
@@ -57,7 +58,7 @@ class ResizeTargetNode(Resource):
               type: string
               minLength: 1
               example: "abc123def456"
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:
@@ -184,6 +185,11 @@ class ResizeTargetNode(Resource):
 
         _session_uuid = args["session_uuid"]
         _instance_type = args["instance_type"]
+
+        if config.Config.TARGET_NODE_ALLOW_INSTANCE_CHANGE is not True:
+            return SocaError.CLIENT_MISSING_PARAMETER(
+                parameter="Your administrator has disabled target node instance change"
+            ).as_flask()
 
         if _session_uuid is None:
             return SocaError.CLIENT_MISSING_PARAMETER(

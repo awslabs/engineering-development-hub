@@ -25,7 +25,7 @@ $CwaUrl     = "https://amazoncloudwatch-agent-$($AwsRegion).s3.$($AwsRegion).ama
 $CwaInstalled = (Get-Service -Name "AmazonCloudWatchAgent" -ErrorAction SilentlyContinue) -ne $null
 if (-not $CwaInstalled) {
     Log-Info -Message "Downloading CloudWatch Agent from $CwaUrl"
-    $CwaMsi = "$env:TEMP\amazon-cloudwatch-agent.msi"
+    $CwaMsi = "$env:EDHBootstrapAssetsFolder\amazon-cloudwatch-agent.msi"
     Invoke-WebRequest -Uri $CwaUrl -OutFile $CwaMsi -UseBasicParsing
     $proc = Start-Process msiexec.exe -ArgumentList "/i `"$CwaMsi`" /qn /norestart" -Wait -PassThru
     if ($proc.ExitCode -ne 0) {
@@ -102,7 +102,7 @@ if (-not (Test-Path $StateDir))     { New-Item -ItemType Directory -Force -Path 
 # Python on the desktop image.
 $PyVersion = "3.11.9"
 $PyZipUrl  = "https://www.python.org/ftp/python/$PyVersion/python-$PyVersion-embed-amd64.zip"
-$PyZip     = "$env:TEMP\python-embed.zip"
+$PyZip     = "$env:EDHBootstrapAssetsFolder\python-embed.zip"
 $PyExe     = "$CollectorPython\python.exe"
 
 if (-not (Test-Path $PyExe)) {
@@ -115,8 +115,8 @@ if (-not (Test-Path $PyExe)) {
         (Get-Content $PthFile.FullName) -replace '^#import site', 'import site' | Set-Content $PthFile.FullName -Encoding ASCII
     }
     # Bootstrap pip
-    Invoke-WebRequest -Uri "https://bootstrap.pypa.io/get-pip.py" -OutFile "$env:TEMP\get-pip.py" -UseBasicParsing
-    & $PyExe "$env:TEMP\get-pip.py" --quiet
+    Invoke-WebRequest -Uri "https://bootstrap.pypa.io/get-pip.py" -OutFile "$env:EDHBootstrapAssetsFolder\get-pip.py" -UseBasicParsing
+    & $PyExe "$env:EDHBootstrapAssetsFolder\get-pip.py" --quiet
     & $PyExe -m pip install --quiet boto3
 }
 

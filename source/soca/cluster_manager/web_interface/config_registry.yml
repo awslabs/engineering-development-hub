@@ -74,6 +74,58 @@ params:
     description: "Max instance RAM (MiB) for which Windows VDI hibernation is offered."
 
   # Hot: effective on the next read (no restart).
+  /configuration/WebInterface/Sso/enabled:
+    impact: hot
+    type: string
+    value_rules:
+      enum: ["true", "false"]
+    description: "Require the OIDC provider for WebUI sign-in. When true, the password login form is not offered."
+  /configuration/WebInterface/Sso/allow_password_fallback:
+    impact: hot
+    type: string
+    value_rules:
+      enum: ["true", "false"]
+    description: "Keep the password login form and the password-authenticated token and api_key routes usable while SSO is enabled. Recovery switch; leave false so the provider is the only way in."
+  /configuration/WebInterface/Sso/issuer:
+    impact: hot
+    type: string
+    description: "OIDC issuer URL. Its /.well-known/openid-configuration supplies the authorization, token and JWKS endpoints."
+  /configuration/WebInterface/Sso/client_id:
+    impact: hot
+    type: string
+    description: "OIDC client id registered with the provider."
+  /configuration/WebInterface/Sso/client_secret_secret_arn:
+    impact: hot
+    type: string
+    description: "Secrets Manager ARN holding {\"client_secret\": \"...\"}. Unset for a public client."
+  /configuration/WebInterface/Sso/redirect_uri:
+    impact: hot
+    type: string
+    description: "Callback URL registered with the provider. Must resolve to /oauth on this cluster."
+  /configuration/WebInterface/Sso/scopes:
+    impact: hot
+    type: string
+    description: "Space separated scopes requested at authorization. Must include openid."
+  /configuration/WebInterface/Sso/username_claim:
+    impact: hot
+    type: string
+    description: "ID token claim carrying the directory login. Resolved against the directory, never trusted as an account name."
+  /configuration/WebInterface/Sso/username_claim_strip_domain:
+    impact: hot
+    type: string
+    value_rules:
+      enum: ["true", "false"]
+    description: "Take the part before @ in the username claim. Requires username_claim_domains to be set: SSO logins are refused while it is empty."
+  /configuration/WebInterface/Sso/username_claim_require_verified:
+    impact: hot
+    type: string
+    value_rules:
+      enum: ["true", "false"]
+    description: "Require email_verified to be true when username_claim is email. Set false only for a provider that never sends email_verified."
+  /configuration/WebInterface/Sso/username_claim_domains:
+    impact: hot
+    type: string
+    description: "Comma-separated domains the username claim may carry, checked before the domain is stripped. Required when username_claim_strip_domain is true: a claim carrying a domain is refused while this is empty, so a provider that can assert an address outside its own domain cannot select a directory account by local part."
   /configuration/HPC/containers/apptainer:
     impact: hot
     type: json
@@ -88,6 +140,19 @@ params:
     impact: hot
     type: bool
     description: "Enable custom tag support for Virtual Desktop instances."
+  /configuration/FeatureFlags/VirtualDesktops/AutoEnableHyperThreading:
+    impact: hot
+    type: bool
+    description: "Present both hardware threads per core to a virtual desktop. Default false, which is what desktops have always effectively run with -- the bootstrap offlined every thread sibling in-guest and there was no setting to consult. The thread count is applied by EC2 at launch through CpuOptions, so it persists across reboot and hibernation; the in-guest method did neither, and offlining a CPU makes a hibernation image write stall until EC2 force-stops the instance. Ignored for Windows desktops, which never had hyperthreading disabled, for a bare metal instance type, and for one that already runs a single thread per core -- in each case EC2 launches the type's default topology. Named to match AutoEnableHibernation: if a per-launch choice is added later, this is what its Automatic setting resolves to."
+
+  /configuration/FeatureFlags/VirtualDesktops/AutoEnableHibernation:
+    impact: hot
+    type: bool
+    description: "Turn on EC2 instance hibernation for every desktop launch that qualifies, without the user ticking the launch-modal option. A launch qualifies when the instance type reports hibernation support, its RAM is within the OS ceiling, and its base OS is listed by AutoEnableHibernationBaseOS. A qualifying launch reserves root volume space equal to the instance RAM, and every subsequent stop of that desktop hibernates instead of shutting down. A launch that does not qualify is launched without hibernation rather than rejected."
+  /configuration/FeatureFlags/VirtualDesktops/AutoEnableHibernationBaseOS:
+    impact: hot
+    type: csv
+    description: "Base OS values eligible for automatic hibernation, added to the default set. The default covers every AWS hibernation-capable family whose guest the EDH bootstrap configures, which includes rhel8 and rhel9 -- the bootstrap installs ec2-hibinit-agent and sizes its swap target to RAM. The one exclusion is ubuntu2204: EDH installs no hibernation agent on it, so nothing sizes a swapfile to hold RAM, and EC2 would reserve the root volume space and then fall back to an ordinary shutdown. List it here only once its guest is configured. Values AWS does not publish a hibernation-capable AMI for are ignored and logged."
 
   # VDI root EBS volume defaults, read on every launch (helpers/vdi_root_volume.py).
   /configuration/dcv/root_volume/default_size_linux:

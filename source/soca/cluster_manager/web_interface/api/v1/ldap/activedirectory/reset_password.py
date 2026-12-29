@@ -118,12 +118,12 @@ class Reset(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA username for authentication
+              description: EDH username for authentication
             socaToken:
               type: apiKey
               in: header
               name: X-EDH-TOKEN
-              description: SOCA authentication token
+              description: EDH authentication token
         """
         parser = reqparse.RequestParser()
         parser.add_argument("user", type=str, location="form")
@@ -134,7 +134,7 @@ class Reset(Resource):
         password = args["password"]
         directory_id = args["directory_id"]
         if directory_id is None:
-            logger.info("directory_id not set, defaulting to SOCA DS ID if known.")
+            logger.info("directory_id not set, defaulting to EDH DS ID if known.")
             directory_id = config.Config.DIRECTORY_SERVICE_ID
 
         logger.info(

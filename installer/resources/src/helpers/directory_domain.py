@@ -42,6 +42,11 @@ _AD_LABEL = re.compile(r"^[a-zA-Z0-9]+(-[a-zA-Z0-9]+)*$")
 # truncated to when it is not set explicitly.
 NETBIOS_MAX_LENGTH = 15
 
+# The accepted NetBIOS computer-name set, kept identical to the
+# svm_netbios_name pattern in socaconfig_key_validator.yml so the installer
+# cannot accept a value edhctl would later refuse.
+_NETBIOS_NAME = re.compile(r"[A-Za-z0-9-]{1,%d}" % NETBIOS_MAX_LENGTH)
+
 _DNS_NAME_MAX_LENGTH = 253
 _DNS_LABEL_MAX_LENGTH = 63
 
@@ -59,6 +64,83 @@ def default_short_name(domain_name: str) -> str:
 def default_domain_base(domain_name: str) -> str:
     """The LDAP base DN derived from a domain when domain_base is not set."""
     return f"dc={',dc='.join(domain_name.split('.'))}".lower()
+
+
+def svm_needs_netbios_name(provider: str) -> bool:
+    """True when an ONTAP storage virtual machine will be joined to a directory
+    EDH does not own, so the NetBIOS name it claims has to coexist with objects
+    EDH cannot see or query.
+
+    Both halves are needed, and saying so is the point. A provider that performs
+    no realm join has no NetBIOS name to claim, and a directory EDH creates
+    cannot already contain a conflicting object. Stated as a positive condition
+    rather than as "not one EDH creates", which also admits existing_openldap --
+    where there is no Active Directory for an SVM to join at all.
+    """
+    return provider in _REALM_JOIN_PROVIDERS and provider not in _EDH_CREATES_DIRECTORY
+
+
+def default_svm_netbios_name(cluster_id: str, fs_key: str) -> str:
+    """The NetBIOS name for a storage virtual machine's computer object when
+    storage.<fs_key>.fsx_ontap.netbios_name is not set.
+
+    Derived from the cluster id so a fresh install needs no value and two
+    clusters cannot take the same name in one directory. cluster_name is
+    enforced as "edh-" plus 1 to 11 alphanumeric characters, so the suffix plus
+    a 4-character role tag reaches NETBIOS_MAX_LENGTH at worst. Truncated
+    regardless, so a relaxed cluster-name rule cannot produce an illegal name.
+    """
+    _role_tag = "".join(c for c in fs_key if c.isalnum())[:4]
+    _suffix = cluster_id.removeprefix("edh-")
+    return f"{_suffix}{_role_tag}".upper()[:NETBIOS_MAX_LENGTH]
+
+
+def validate_svm_netbios_name(value: str) -> str | None:
+    """None when the value is an acceptable NetBIOS computer name, otherwise the
+    reason it is not.
+
+    The accepted set is the same one socaconfig_key_validator.yml enforces for
+    svm_netbios_name, so the installer cannot accept a value edhctl would later
+    refuse. The named cases exist because the charset alone rejects a fully
+    qualified name without telling the operator which part to keep.
+    """
+    _value = (value or "").strip()
+
+    if not _value:
+        return "A NetBIOS name is required"
+
+    if "." in _value:
+        return (
+            "That looks like a fully qualified domain name. Enter only the "
+            "NetBIOS (short) name, with no domain: "
+            f"{_value.split('.')[0].upper()} rather than {_value}"
+        )
+
+    if "\\" in _value or "/" in _value:
+        return (
+            "Enter only the NetBIOS (short) name, without a domain prefix: "
+            f"{_value.replace(chr(92), '/').split('/')[-1].upper()} rather than {_value}"
+        )
+
+    if _value.endswith("$"):
+        return (
+            "Drop the trailing '$'. That is the sAMAccountName form the "
+            f"directory stores; enter {_value.rstrip('$').upper()}"
+        )
+
+    if len(_value) > NETBIOS_MAX_LENGTH:
+        return (
+            f"NetBIOS names are at most {NETBIOS_MAX_LENGTH} characters; "
+            f"{_value!r} is {len(_value)}"
+        )
+
+    if not _NETBIOS_NAME.fullmatch(_value):
+        return (
+            "Use letters, digits and hyphen only. NetBIOS computer names "
+            "cannot contain spaces or any of . , \\ / : * ? \" < > |"
+        )
+
+    return None
 
 
 def validate_domain_name(

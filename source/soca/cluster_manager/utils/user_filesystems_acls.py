@@ -4,12 +4,15 @@
 from typing import Optional
 import pwd
 import os
+import stat
 import subprocess
 from flask import session
 import logging
 from pathlib import Path
 from enum import IntFlag
+from utils.cast import SocaCastEngine
 from utils.error import SocaError
+from utils.response import SocaResponse
 from functools import lru_cache
 
 logger = logging.getLogger("soca_logger")
@@ -82,6 +85,86 @@ def drop_privileges(user: str):
         os.setuid(user_uid)  # Set user ID
 
     return _set_ids
+
+
+def open_path_as_user(
+    path: str, user: str, open_flags: int, required_access: int = 0
+) -> SocaResponse:
+    """
+    Open `path` with `user`'s own privileges and report the inode that open reached.
+
+    A root process holding a file or directory open cannot tell from a name-based check that the
+    name still refers to what it holds: an entry can be renamed onto another inode between the
+    check and the use. The open runs in a child that has dropped to the user's uid, gid and
+    supplementary groups, so the kernel decides it against the user's own rights, and the caller
+    compares the returned (st_dev, st_ino) with os.fstat() of its own descriptor.
+
+    Args:
+        path (str): The path to open.
+        user (str): The username whose privileges the open runs with.
+        open_flags (int): Flags for os.open() in the child, including the access mode to prove.
+        required_access (int): os.access() mask the user must additionally hold on the opened
+            object. Only applied when the open reached a directory, whose access mode cannot be
+            expressed in open_flags.
+
+    Returns:
+        SocaResponse: message is {"st_dev": int, "st_ino": int} on success, a reason otherwise.
+    """
+    try:
+        _target_uid = pwd.getpwnam(user).pw_uid
+        _set_ids = None if os.geteuid() == _target_uid else drop_privileges(user=user)
+    except (KeyError, PermissionError) as _err:
+        logger.error(f"Unable to drop privileges to {user}: {_err}")
+        return SocaResponse(success=False, message="Unable to drop privileges")
+
+    _read_fd, _write_fd = os.pipe()
+    try:
+        _pid = os.fork()
+    except OSError as _err:
+        os.close(_read_fd)
+        os.close(_write_fd)
+        logger.error(f"Unable to fork a permission probe for {user}: {_err}")
+        return SocaResponse(success=False, message="Unable to inspect this path")
+
+    if _pid == 0:
+        try:
+            os.close(_read_fd)
+            if _set_ids is not None:
+                _set_ids()
+            _probe_fd = os.open(path, open_flags)
+            _probe_st = os.fstat(_probe_fd)
+            if required_access and stat.S_ISDIR(_probe_st.st_mode):
+                if not os.access(".", required_access, dir_fd=_probe_fd):
+                    os._exit(1)
+            os.write(_write_fd, f"{_probe_st.st_dev} {_probe_st.st_ino}".encode())
+            os._exit(0)
+        except BaseException:
+            os._exit(1)
+
+    os.close(_write_fd)
+    try:
+        _payload = os.read(_read_fd, 64).decode(errors="replace")
+    except OSError:
+        _payload = ""
+    finally:
+        os.close(_read_fd)
+    _exit_code = os.waitstatus_to_exitcode(os.waitpid(_pid, 0)[1])
+
+    if _exit_code != 0 or " " not in _payload:
+        logger.error(f"{user} cannot open {path}")
+        return SocaResponse(success=False, message="This path is not reachable by the user")
+
+    _raw_dev, _raw_ino = _payload.split(" ", 1)
+    _dev = SocaCastEngine(data=_raw_dev).cast_as(expected_type=int)
+    _ino = SocaCastEngine(data=_raw_ino).cast_as(expected_type=int)
+    if _dev.get("success") is not True or _ino.get("success") is not True:
+        logger.error(f"Unreadable permission probe output for {path}")
+        return SocaResponse(success=False, message="This path is not reachable by the user")
+
+    return SocaResponse(
+        success=True,
+        message={"st_dev": _dev.get("message"), "st_ino": _ino.get("message")},
+    )
 
 
 def check_user_permission(

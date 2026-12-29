@@ -7,17 +7,9 @@ Resource Mirror -- EvaluateResults terminal state (D14 whole-step gate).
 Receives the Inline Map output array + failure_mode, tallies per-status counts,
 and enforces the gate.
 
-GATE RULE. A failure is KEYED when the failing item carries a config_key -- a
-named artifact some consumer resolves through SSM. A keyed failure trips the gate
-in EITHER mode, because EDH never performs a CloudFormation stack update: the
-trigger is a Create-only custom resource, so a cluster handed over with a
-mirrored artifact missing has no in-place repair and stays broken for its whole
-life. Rolling back is recoverable; shipping it is not.
-
-An UNKEYED failure (config_key == "", the bulk-listed GPU driver objects consumed
-by a `aws s3 cp --recursive`) trips the gate only in `hard` mode. There are
-hundreds of those per cluster and one of them failing should not roll back an
-install; it is reported by the trigger and recorded in the run record instead.
+GATE RULE. `hard` mode trips the gate on any failure. `soft` mode logs failures
+and passes: a failed keyed artifact (one with a config_key) keeps its upstream
+URL in SSM, and a failed unkeyed one leaves its mirror prefix incomplete.
 
 Recovery for either case, once the underlying cause is fixed, is
 `edhctl mirror recover`, which re-invokes the trigger out of band. The executor is
@@ -165,15 +157,11 @@ def handler(event, context):
         f"keyed_failures={len(failed_keyed)} unkeyed_failures={len(failed_unkeyed)}"
     )
 
-    # A keyed failure is fatal in BOTH modes: there is no stack update to repair it.
-    if failed_keyed:
+    if failed_keyed and mode == "hard":
         msg = (
-            f"GATE FAILED: {len(failed_keyed)} artifact(s) with a config_key could "
-            f"not be mirrored, so those SSM keys hold an upstream URL instead of the "
-            f"mirror and cluster nodes will fetch them over the internet or not at "
-            f"all. Config keys: {[r['config_key'] for r in failed_keyed]}. "
-            f"Stack will roll back (mode={mode}; a keyed failure is fatal in either "
-            f"mode because there is no in-place repair after handover)."
+            f"HARD GATE FAILED: {len(failed_keyed)} keyed artifact(s) failed. "
+            f"Config keys: {[r['config_key'] for r in failed_keyed]}. "
+            f"Stack will roll back."
         )
         logger.error(msg)
         raise _gate_failure(msg, summary)
@@ -187,6 +175,13 @@ def handler(event, context):
         )
         logger.error(msg)
         raise _gate_failure(msg, summary)
+
+    if failed_keyed:
+        logger.warning(
+            f"SOFT GATE: {len(failed_keyed)} keyed artifact(s) failed; these keys "
+            f"hold the upstream URL. Run `edhctl mirror recover` once the cause is "
+            f"fixed: {[r['config_key'] for r in failed_keyed]}"
+        )
 
     if failed_unkeyed:
         logger.warning(

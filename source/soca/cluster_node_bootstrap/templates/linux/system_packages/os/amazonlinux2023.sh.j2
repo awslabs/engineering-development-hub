@@ -36,11 +36,63 @@ if grep -qE "^exclude=.*kernel" /etc/dnf/dnf.conf /etc/yum.conf 2>/dev/null; the
   log_warning "Kernel packages are pinned (exclude directive detected). Removing kernel packages to preserve pinned kernel version"
   REMOVE_PKGS+=(kernel kernel-devel kernel-headers)
 else
-    if (uname -r | grep -q ^6.12.); then
-    ADD_PKGS+=(kernel-devel-$(uname -r) kernel6.12-modules-extra)
+    # Package names depend on the kernel stream: kernel6.12-modules-extra, kernel6.18-modules-extra, ...
+    # on newer streams, kernel-modules-extra on the default one. Ask the repository which exists.
+    _KERNEL_RELEASE=$(uname -r)                                   # 6.18.5-12.amzn2023.x86_64
+    _KERNEL_STREAM=$(echo "${_KERNEL_RELEASE}" | cut -d. -f1,2)   # 6.18
+    log_info "Running kernel ${_KERNEL_RELEASE} (stream ${_KERNEL_STREAM}), selecting matching kernel packages"
+
+  
+    # we already have kernel in the base list (default stream name), so swap it for the stream-named kernel
+    # if it exists, otherwise a 6.18 host would install a 6.1 kernel and reboot into it
+    if verify_package_available "kernel${_KERNEL_STREAM}"; then
+      log_info "Found kernel${_KERNEL_STREAM} in the repository, replacing kernel"
+      REMOVE_PKGS+=(kernel)
+      ADD_PKGS+=("kernel${_KERNEL_STREAM}")
     else
-    ADD_PKGS+=(kernel-devel-$(uname -r) kernel-modules-extra)
+      # kernel stays from the base list (default stream): do not add it to REMOVE_PKGS here
+      log_info "kernel${_KERNEL_STREAM} not found, keeping kernel"
     fi
+
+    # we already have kernel-headers in the base list, so only swap it for the stream-named headers if it exists
+    if verify_package_available "kernel${_KERNEL_STREAM}-headers"; then
+      log_info "Found kernel${_KERNEL_STREAM}-headers in the repository, replacing kernel-headers"
+      REMOVE_PKGS+=(kernel-headers)
+      ADD_PKGS+=("kernel${_KERNEL_STREAM}-headers")
+    else
+      # kernel-headers stays from the base list: do not add it to REMOVE_PKGS here
+      log_info "kernel${_KERNEL_STREAM}-headers not found, keeping kernel-headers"
+    fi
+
+    # we add the new kernel-modules-extra package if it exists
+    if verify_package_available "kernel${_KERNEL_STREAM}-modules-extra"; then
+      log_info "Found kernel${_KERNEL_STREAM}-modules-extra in the repository"
+      ADD_PKGS+=("kernel${_KERNEL_STREAM}-modules-extra")
+    else
+      log_info "kernel${_KERNEL_STREAM}-modules-extra not found, using kernel-modules-extra"
+      ADD_PKGS+=(kernel-modules-extra)
+    fi
+    
+    # devel package: prefer the exact running version, stream-named (kernel6.18-devel) or default
+    # (kernel-devel), then the stream-named package at any version, then plain kernel-devel
+    # we already have kernel-devel in the base list, so only swap it for the first candidate that exists
+    _KERNEL_DEVEL_PKG=""
+    for _candidate in "kernel${_KERNEL_STREAM}-devel-${_KERNEL_RELEASE}" "kernel-devel-${_KERNEL_RELEASE}" "kernel${_KERNEL_STREAM}-devel"; do
+      if verify_package_available "${_candidate}"; then
+        log_info "Found ${_candidate} in the repository, replacing kernel-devel"
+        REMOVE_PKGS+=(kernel-devel)
+        ADD_PKGS+=("${_candidate}")
+        _KERNEL_DEVEL_PKG="${_candidate}"
+        break
+      fi
+    done
+    
+    if [[ -z "${_KERNEL_DEVEL_PKG}" ]]; then
+      # kernel-devel stays from the base list: do not add it to REMOVE_PKGS here
+      log_warning "No devel package found for kernel ${_KERNEL_RELEASE}, keeping kernel-devel which may not match the running kernel"
+    fi
+
+
 fi
 
 log_info "Removing packages for ALI2023: ${REMOVE_PKGS[*]}"

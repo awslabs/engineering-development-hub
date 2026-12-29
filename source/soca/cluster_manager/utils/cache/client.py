@@ -402,7 +402,12 @@ class SocaCacheClient:
 def get_cache_config(is_admin: bool = False) -> dict:
     logger.debug(f"Building a cache_client)")
     _cache_info: dict = {}
-    _ssm_client = utils_boto3.get_boto(service_name="ssm").message
+    _ssm = utils_boto3.get_boto(service_name="ssm")
+    if _ssm.get("success") is False:
+        # Raised rather than returned: @cached would hold a failed response for its
+        # full TTL, and both callers read .message as a dict.
+        raise RuntimeError(f"Unable to build the cache client. {_ssm.get('message')}")
+    _ssm_client = _ssm.get("message")
     _ssm_key_path = f"/edh/{os.environ.get('EDH_CLUSTER_ID')}/configuration/Cache/"
 
     _ssm_paginator = _ssm_client.get_paginator("get_parameters_by_path")
@@ -438,7 +443,10 @@ def get_cache_config(is_admin: bool = False) -> dict:
                 port=_cache_info.get("port"),
                 protocol=3,
                 ssl=True,
-                ssl_cert_reqs=None,
+                # No ssl_ca_certs: redis-py builds the context from
+                # ssl.create_default_context(), which loads the system trust store.
+                ssl_cert_reqs="required",
+                ssl_check_hostname=True,
                 decode_responses=False,
                 credential_provider=_ElastiCacheIAMProvider(_token_generator),
             )

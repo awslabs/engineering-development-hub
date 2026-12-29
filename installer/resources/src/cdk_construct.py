@@ -101,6 +101,12 @@ from helpers import (
     ai_token_usage as ai_token_usage_helper,
     directory_domain as directory_domain_helper,
 )
+from helpers.ami_launch_probe import (
+    PROBE_INCONCLUSIVE,
+    PROBE_REJECTED,
+    resolve_launch,
+    root_device_for_base_os,
+)
 from helpers.aspects import CdkTokenGuardAspect, EventSourceMappingTagStripAspect, LambdaExecWrapperAspect
 import re
 import pathlib
@@ -218,6 +224,53 @@ def get_lambda_runtime_version() -> aws_lambda.Runtime:
 # operator's local installer venv, which moves independently of the runtime.
 # aws_lambda.Runtime.PYTHON_3_13.name == "python3.13"
 LAMBDA_PYTHON_VERSION = get_lambda_runtime_version().name.removeprefix("python")
+def get_lambda_architecture() -> aws_lambda.Architecture:
+    """Fleet-wide Lambda CPU architecture, from Config.lambda_layers.architecture.
+
+    Applies to every architecture-selectable Lambda (and its compiled layers) as
+    each is wired to honor it -- converted and validated one at a time. x86_64 is
+    the default and the only validated target; arm64 (Graviton) is ~20% cheaper
+    per GB-second but awaits arm64 layer-build validation.
+
+    An unrecognized value RAISES rather than silently defaulting, so an admin
+    typo fails synth loudly instead of shipping the wrong architecture.
+    """
+    _raw = str(
+        get_config_key(
+            key_name="Config.lambda_layers.architecture",
+            required=False,
+            default="x86_64",
+        )
+    ).strip().lower()
+    _known = {
+        "arm64": aws_lambda.Architecture.ARM_64,
+        "aarch64": aws_lambda.Architecture.ARM_64,
+        "x86_64": aws_lambda.Architecture.X86_64,
+        "amd64": aws_lambda.Architecture.X86_64,
+        "x86": aws_lambda.Architecture.X86_64,
+    }
+    if _raw not in _known:
+        raise ValueError(
+            f"Config.lambda_layers.architecture='{_raw}' is not a recognized "
+            "Lambda architecture. Use one of: arm64, x86_64 "
+            "(aliases: aarch64, amd64, x86). Fix the typo in the cluster config."
+        )
+    return _known[_raw]
+
+
+def get_lambda_manylinux_platforms(architecture: aws_lambda.Architecture) -> list:
+    """pip `--platform` manylinux tags matching a Lambda Architecture, so a
+    compiled/mixed layer can be built cross-arch on any installer host."""
+    if architecture == aws_lambda.Architecture.ARM_64:
+        return ["manylinux_2_28_aarch64", "manylinux2014_aarch64"]
+    return ["manylinux_2_28_x86_64", "manylinux2014_x86_64"]
+
+
+def get_lambda_arch_tag(architecture: aws_lambda.Architecture) -> str:
+    """Short arch token for layer cache-dir naming. Keeps every compiled-wheel
+    layer cache keyed by arch so an architecture flip forces a rebuild instead
+    of silently shipping stale wrong-arch .so files."""
+    return "arm64" if architecture == aws_lambda.Architecture.ARM_64 else "x86_64"
 
 
 def get_supported_azs_list_by_instance_type(region: str, instance_type: str) -> list:
@@ -564,6 +617,74 @@ def get_subnet_route_table_by_subnet_id(subnet_ids: list) -> dict:
     return _return_dict
 
 
+def get_vpc_ip_inventory(vpc_id: str) -> dict:
+    """
+    Return the address inventory of a VPC needed to place an FSx/ONTAP Multi-AZ
+    endpoint range: its associated IPv4 CIDRs (primary first), the CIDRs of
+    every subnet in it, and the IPv6 CIDRs of each subnet by subnet ID.
+    """
+    _inventory: dict = {
+        "vpc_cidrs": [],
+        "subnet_cidrs": [],
+        "subnet_ipv6_cidrs": {},
+    }
+
+    logger.debug(f"get_vpc_ip_inventory() called with {vpc_id=}")
+
+    ec2_client = boto3_helper.get_boto(
+        service_name="ec2",
+        profile_name=user_specified_variables.profile,
+        region_name=user_specified_variables.region,
+    )
+
+    _vpcs: list = ec2_client.describe_vpcs(VpcIds=[vpc_id]).get("Vpcs", [])
+    if not _vpcs:
+        logger.fatal(f"Unable to describe VPC {vpc_id}")
+        sys.exit(1)
+
+    _primary_cidr: str = _vpcs[0].get("CidrBlock", "")
+    if _primary_cidr:
+        _inventory["vpc_cidrs"].append(_primary_cidr)
+
+    for _association in _vpcs[0].get("CidrBlockAssociationSet", []):
+        if (
+            _association.get("CidrBlockState", {}).get("State", "").lower()
+            != "associated"
+        ):
+            continue
+        _cidr: str = _association.get("CidrBlock", "")
+        if _cidr and _cidr not in _inventory["vpc_cidrs"]:
+            _inventory["vpc_cidrs"].append(_cidr)
+
+    if not _inventory["vpc_cidrs"]:
+        logger.fatal(f"Unable to determine any IPv4 CIDR for VPC {vpc_id}")
+        sys.exit(1)
+
+    for _page in ec2_client.get_paginator("describe_subnets").paginate(
+        Filters=[{"Name": "vpc-id", "Values": [vpc_id]}]
+    ):
+        for _subnet in _page.get("Subnets", []):
+            _subnet_cidr: str = _subnet.get("CidrBlock", "")
+            if _subnet_cidr:
+                _inventory["subnet_cidrs"].append(_subnet_cidr)
+
+            _subnet_id: str = _subnet.get("SubnetId", "")
+            if not _subnet_id:
+                continue
+            _inventory["subnet_ipv6_cidrs"][_subnet_id] = [
+                _association.get("Ipv6CidrBlock", "")
+                for _association in _subnet.get("Ipv6CidrBlockAssociationSet", [])
+                if _association.get("Ipv6CidrBlockState", {})
+                .get("State", "")
+                .lower()
+                == "associated"
+                and _association.get("Ipv6CidrBlock", "")
+            ]
+
+    logger.debug(f"get_vpc_ip_inventory() for {vpc_id=} returning {_inventory=}")
+    return _inventory
+
+
 def get_arch_for_instance_type(region: str, instancetype: str) -> str:
     _found_arch = None
     logger.debug(
@@ -731,11 +852,32 @@ def return_ebs_volume_type(volume_string: str, fallback_volume: str = "gp2") -> 
         )
 
     logger.debug(f"Looking for EBS volume type: {volume_string}")
-    _volume_type = _ebs_volume_type_map.get(volume_string.lower(), _fallback_value)
+    _volume_type = _ebs_volume_type_map.get(volume_string.lower())
+
+    if not _volume_type:
+        _volume_type = _fallback_value
+        logger.warning(
+            f"Unsupported EBS volume type: {volume_string} - deploying {_volume_type} instead"
+        )
 
     logger.debug(f"Returning {_volume_type}")
 
     return _volume_type
+
+
+def return_node_root_volume_type(volume_string: str) -> str:
+    """
+    Return the volume type string stored as the cluster node default, restricted to the types a node root device can launch without an explicit Iops value.
+    """
+    _resolved = return_ebs_volume_type(volume_string=volume_string).name.lower()
+
+    if _resolved not in ("gp2", "gp3"):
+        logger.warning(
+            f"Node root volume type {_resolved} requires Iops - storing gp3 instead"
+        )
+        _resolved = "gp3"
+
+    return _resolved
 
 
 def get_kms_key_id(config_key_names: list, allow_global_default: bool = True) -> str:
@@ -1065,6 +1207,13 @@ class SOCAInstall(Stack):
             f"ControllerNode - Selected instance type: { self._instance_type} / Arch: {self._instance_arch}"
         )
 
+        if not self._instance_type:
+            raise ValueError(
+                f"No {self._base_os} instance available for {self._instance_arch} in "
+                f"{user_specified_variables.region}, needed to deploy the controller. "
+                f"Set Config.controller.instance_type to a type the region offers."
+            )
+
         #
         # Used later to store our ControllerEIP value (IP address)
         #
@@ -1120,6 +1269,30 @@ class SOCAInstall(Stack):
             )
             _use_existing_directory = True
 
+            # When connecting to an EXISTING directory, EDH cannot derive these from the
+            # cluster id: they must match the remote directory, so they must be set explicitly.
+            # short_name (NetBIOS name) is an Active Directory concept only.
+            _required_existing_directory_keys = ["domain_name", "base_dn"]
+            if _ds_provider == "existing_active_directory":
+                _required_existing_directory_keys.append("short_name")
+
+            _missing_existing_directory_keys = [
+                _key
+                for _key in _required_existing_directory_keys
+                if not get_config_key(
+                    key_name=f"Config.directoryservice.{_key}",
+                    expected_type=str,
+                    required=False,
+                    default=None,
+                )
+            ]
+            if _missing_existing_directory_keys:
+                logger.fatal(
+                    f"directoryservice.provider is '{_ds_provider}' but the following required "
+                    f"setting(s) are null/empty: {', '.join(_missing_existing_directory_keys)}. "
+                    f"When connecting to an existing directory you must set them to match your directory."
+                )
+
         # Read separately from the lookup below so the validation can tell a truncated derived
         # NetBIOS name from one the operator chose deliberately.
         _ds_short_name_is_explicit = bool(
@@ -1148,10 +1321,13 @@ class SOCAInstall(Stack):
             ).lower(),
             "endpoint": _endpoint.lower() if _endpoint is not None else _endpoint,
             "ad_aws_directory_service_id": False,
-            "service_account_secret_arn": get_config_key(
-                key_name=f"Config.directoryservice.{_ds_provider}.service_account_secret_name_arn",
-                required=False,
-                default=None,
+            "service_account_secret_arn": secretsmanager_helper.resolve_secret_arn(
+                secret_ref=get_config_key(
+                    key_name=f"Config.directoryservice.{_ds_provider}.service_account_secret_name_arn",
+                    required=False,
+                    default=None,
+                ),
+                region_name=user_specified_variables.region,
             ),
             "domain_controller_ips": [],
             # Drive letter Windows maps the user's home to at logon, via the AD
@@ -1163,6 +1339,14 @@ class SOCAInstall(Stack):
                 required=False,
                 default="H:",
             ),
+            # Defaulted, not pruned: USER_HOME and the sssd.conf writers read it.
+            "unix_home_root": get_config_key(
+                key_name="Config.directoryservice.unix_home_root",
+                expected_type=str,
+                required=False,
+                default="/data/home",
+            ).rstrip("/")
+            or "/data/home",
             # How the directory stores POSIX identity, for the ONTAP SVM's LDAP
             # client. Pre-created so it is UI/edhctl-flippable.
             "ontap_ldap_schema": get_config_key(
@@ -1199,6 +1383,51 @@ class SOCAInstall(Stack):
             self.directory_service_resource_setup[
                 "windows_home_unc_template"
             ] = _windows_home_unc_template
+
+        # Added only when set: as with the UNC above, unset must be absent
+        # rather than the literal "None".
+        _unix_home_override = get_config_key(
+            key_name="Config.directoryservice.unix_home_override",
+            expected_type=str,
+            required=False,
+            default=None,
+        )
+        if _unix_home_override:
+            self.directory_service_resource_setup["unix_home_override"] = (
+                _unix_home_override.rstrip("/")
+            )
+
+        _unix_home_source = get_config_key(
+            key_name="Config.directoryservice.unix_home_source",
+            expected_type=str,
+            required=False,
+            default="cluster",
+        )
+        # get_config_key returns its default only for an absent key, and the
+        # validator and the bootstrap template both read empty as cluster.
+        _unix_home_source = _unix_home_source or "cluster"
+        if _unix_home_source not in {"cluster", "directory"}:
+            logger.fatal(
+                f"Config.directoryservice.unix_home_source must be cluster or directory, not {_unix_home_source}"
+            )
+            sys.exit(1)
+        if _unix_home_source == "directory" and _unix_home_override:
+            logger.fatal(
+                "Config.directoryservice.unix_home_source directory takes the home from the directory, so unix_home_override cannot also be set. Remove one of them."
+            )
+            sys.exit(1)
+        self.directory_service_resource_setup["unix_home_source"] = _unix_home_source
+
+        # Holds sssd to the named AD site instead of the one CLDAP infers.
+        # Added only when set, as above.
+        _ad_site = get_config_key(
+            key_name="Config.directoryservice.ad_site",
+            expected_type=str,
+            required=False,
+            default=None,
+        )
+        if _ad_site:
+            self.directory_service_resource_setup["ad_site"] = _ad_site
 
         # Retrieve Directory OU/CN settings based on config values
         # Default options that are created automatically by AWS DS and cannot be changed
@@ -1470,11 +1699,25 @@ class SOCAInstall(Stack):
                         "Config.storage.apps.provider and/or Config.storage.data.provider are set to fsx_ontap but Config.directoryservice.provider is not ActiveDirectory. AD is required for FSx ONTAP"
                     )
 
-        self.soca_resources["ami_id"] = (
+        _controller_default_ami: str = (
             self.soca_resources["custom_ami_map"]
-            .get(self._instance_arch, "x86_64")
-            .get(self._base_os, "amazonlinux2")
+            .get(self._instance_arch, {})
+            .get(self._base_os, "")
         )
+
+        self.soca_resources["ami_id"] = get_config_key(
+            key_name=f"Config.controller.ami.{self._instance_arch}",
+            expected_type=str,
+            required=False,
+            default=_controller_default_ami,
+        )
+
+        if not self.soca_resources["ami_id"]:
+            raise ValueError(
+                f"No {self._base_os} AMI found for {self._instance_arch} in "
+                f"{user_specified_variables.region}, needed to deploy the controller. Add one "
+                f"to installer/region_map.d or set Config.controller.ami.{self._instance_arch}."
+            )
 
         # Resolve our secretsmanager key for future use
         _sm_key_id: str = get_kms_key_id(
@@ -1700,6 +1943,72 @@ class SOCAInstall(Stack):
         else:
             self.soca_resources["psycopg_layer"] = None
 
+        # AD OTP authority layer: msldap + minikerberos + dnspython (pure-Python
+        # sealed LDAP for the OTP pre-create authority). msldap and minikerberos
+        # are pure-Python; their only compiled deps (cryptography / pycryptodomex
+        # / cffi) ship manylinux abi3 wheels, so the wheels are fetched for the
+        # Lambda platform explicitly rather than baking the installer host's arch.
+        # The layer wheels and the consuming Lambda must agree on architecture, so
+        # both read get_lambda_architecture(). Built ONLY under the odj join
+        # method, so a self_join install adds no unused LayerVersion.
+        from helpers.ad_otp_authority import odj_join_enabled as _odj_join_enabled
+
+        _ad_otp_enabled = _odj_join_enabled(get_config_key)
+        if _ad_otp_enabled:
+            # Exits when the key is blank: the authority is created on the
+            # join_method alone, so a missing layer would surface as an
+            # ImportError on every invocation rather than at synth.
+            from helpers.ad_otp_authority import require_msldap_version
+
+            _msldap_version = require_msldap_version(get_config_key)
+        else:
+            _msldap_version = get_config_key(
+                key_name="Config.lambda_layers.AdOtpMsldapVersion",
+                required=False,
+                default="0.5.15",
+            )
+        _otp_arch = get_lambda_architecture()
+        self.soca_resources["ad_otp_lambda_arch"] = _otp_arch
+        if _ad_otp_enabled and _msldap_version:
+            _platform_args = []
+            for _plat in get_lambda_manylinux_platforms(_otp_arch):
+                _platform_args += ["--platform", _plat]
+            # Arch is part of the layer prefix so an architecture flip forces a
+            # rebuild instead of reusing wrong-arch .so files.
+            _msldap_layer_base_dir = build_lambda_layer_dir(
+                layers_root=os.path.join(
+                    os.path.dirname(__file__), "..", ".lambda_layers"
+                ),
+                prefix=f"ad-otp-msldap-{get_lambda_arch_tag(_otp_arch)}",
+                version=_msldap_version,
+                pip_args=[
+                    f"msldap=={_msldap_version}",
+                    "minikerberos",
+                    "dnspython",
+                    *_platform_args,
+                    "--only-binary=:all:",
+                    "--python-version",
+                    LAMBDA_PYTHON_VERSION,
+                    "--implementation",
+                    "cp",
+                ],
+            )
+            self.soca_resources["ad_otp_msldap_layer"] = aws_lambda.LayerVersion(
+                self,
+                "AdOtpMsldapLayer",
+                description=(
+                    f"msldap {_msldap_version} + minikerberos + dnspython "
+                    f"({_otp_arch.name} manylinux; pure-python sealed LDAP for AdOtpAuthority)"
+                ),
+                compatible_runtimes=[
+                    typing.cast(aws_lambda.Runtime, get_lambda_runtime_version())
+                ],
+                compatible_architectures=[_otp_arch],
+                code=aws_lambda.Code.from_asset(_msldap_layer_base_dir),
+            )
+        else:
+            self.soca_resources["ad_otp_msldap_layer"] = None
+
         self.generic_resources()
 
         if get_config_key(
@@ -1737,7 +2046,7 @@ class SOCAInstall(Stack):
         # boot hook (attested) and the controller (admin API/CLI preview) call it
         # to resolve an instance's effective USB device allowlist. Requires the
 
-        # Always deployed; Lambda no-ops until AllowSavedDesktops is enabled.
+        # Always deployed; Lambda no-ops when SAVED_DESKTOPS is disabled.
         self.spot_interruption_capture()
 
         if (
@@ -1831,6 +2140,12 @@ class SOCAInstall(Stack):
         ):
             logger.debug("Cluster Notification is enabled, configuring it")
             self.notification_infrastructure()
+
+        # AD OTP-join authority (FIFO SQS + VPC Lambda + DDB). Self-gates on
+        # Config.directoryservice.join_method (no-op under self_join).
+        # Placed AFTER notification_infrastructure so the DLQ alarm can wire
+        # to the cluster SNS topic when notifications are enabled.
+        self.ad_otp_authority()
 
         # DCV high-scale CloudWatch alarms (depends on both the screenshot
         # poller and the SNS notification topic existing).
@@ -2502,6 +2817,7 @@ class SOCAInstall(Stack):
             database_name=database_name,
             region=user_specified_variables.region,
             get_lambda_runtime_version=get_lambda_runtime_version,
+            user_specified_variables=user_specified_variables,
         )
 
     def usb_allowlist_resolver(self):
@@ -2538,13 +2854,14 @@ class SOCAInstall(Stack):
             database_name=database_name,
             get_lambda_runtime_version=get_lambda_runtime_version,
             get_config_key=get_config_key,
+            user_specified_variables=user_specified_variables,
         )
 
     def spot_interruption_capture(self):
         """Deploy the Spot interruption auto-capture Lambda + EventBridge rule.
 
-        Always deployed; the Lambda no-ops until AllowSavedDesktops is enabled,
-        so the feature can be turned on post-deployment via config alone.
+        Always deployed; the Lambda no-ops when SAVED_DESKTOPS is disabled, so
+        the feature can be turned off post-deployment via config alone.
         Requires the Aurora database + VPC; a no-op on sqlite/legacy clusters.
         See helpers/cdk/spot_interruption_capture.py.
         """
@@ -2567,6 +2884,7 @@ class SOCAInstall(Stack):
             cluster_id=user_specified_variables.cluster_id,
             database_name=database_name,
             get_lambda_runtime_version=get_lambda_runtime_version,
+            user_specified_variables=user_specified_variables,
         )
 
     def resources_mirroring(self):
@@ -2607,7 +2925,8 @@ class SOCAInstall(Stack):
             vpc_config = {
                 "vpc": self.soca_resources["vpc"],
                 "subnets": ec2_helper.private_subnet_type_selection(
-                    self.soca_resources["vpc"]
+                    self.soca_resources["vpc"],
+                    user_specified_variables=user_specified_variables,
                 ),
             }
 
@@ -3250,130 +3569,25 @@ class SOCAInstall(Stack):
         )
 
     def get_fsx_pricing_data(self, region: Optional[str]) -> list:
-        """
-        Get pricing data for AmazonFSx
-        """
+        from helpers import fsx_pricing
 
-        _pricing_data: list = []
-
-        # Where we connect to for pricing API endpoint
-        _pricing_region: str = ""
-
-        if region:
-            if region.startswith("ap"):
-                _pricing_region = "ap-south-1"
-            elif region.startswith("eu"):
-                _pricing_region = "eu-central-1"
-            else:
-                # default to us-east-1
-                _pricing_region = "us-east-1"
-        else:
-            # default to us-east-1
-            _pricing_region = "us-east-1"
-
-        logger.debug(f"Using Pricing region endpoint from: {_pricing_region}")
-        _pricing_client = boto3_helper.get_boto(
-            service_name="pricing",
-            profile_name=user_specified_variables.profile,
-            region_name=_pricing_region,
+        return fsx_pricing.get_fsx_pricing_data(
+            region=region, profile=user_specified_variables.profile
         )
-
-        _pricing_paginator = _pricing_client.get_paginator("get_products")
-
-        _filters: list = []
-
-        if not region:
-            logger.debug("Retrieving pricing data for ALL AWS Regions")
-        else:
-            # Add our specific region to the filter to have a smaller API req/response
-            logger.debug(f"Retrieving pricing data for specific region: {region}")
-            _filters.append(
-                {"Field": "regionCode", "Value": region, "Type": "TERM_MATCH"}
-            )
-
-        _pricing_iterator = _pricing_paginator.paginate(
-            ServiceCode="AmazonFSx",
-            Filters=_filters,
-            PaginationConfig={"MaxResults": 100},
-        )
-
-        _pricing_pages: int = 0
-        _pricing_entries: int = 0
-
-        for _page in _pricing_iterator:
-            _pricing_pages += 1
-            for _entry in _page.get("PriceList", {}):
-                _pricing_entries += 1
-                _pricing_data.append(_entry)
-
-        if not _pricing_data:
-            logger.fatal(
-                f"No FSx pricing data retrieved. Check auth for pricing API at region {_pricing_region}."
-            )
-
-        logger.debug(
-            f"Pricing data retrieved: {_pricing_pages} pages, {_pricing_entries} entries"
-        )
-        return _pricing_data
 
     def get_fsx_deployment_options(self, region: Optional[str] = None) -> dict:
-        """
-        Get the deployment options for FSx
-        """
+        from helpers import fsx_pricing
 
-        _reply_data: dict = {}
-        _pricing_data = self.get_fsx_pricing_data(region=region if region else None)
-
-        logger.debug(f"Pricing data retrieved len: {len(_pricing_data)} ")
-
-        for _entry in _pricing_data:
-            _pricing = ast.literal_eval(_entry)
-            _attribs = _pricing.get("product", {}).get("attributes", {})
-            if not _attribs:
-                # something didn't work for this region - just skip it
-                continue
-
-            _region = _attribs.get("regionCode", "")
-            _dep_type = _attribs.get("deploymentOption", "")
-            _fs_type = _attribs.get("fileSystemType", "")
-            _usage_type = _attribs.get("usagetype", "")
-
-            # SnapLock is "" , Backup is "N/A". Skip em.
-            if "N/A" in _dep_type or _dep_type == "":
-                continue
-
-            if _region not in _reply_data:
-                _reply_data[_region] = {}
-
-            if _fs_type not in _reply_data[_region]:
-                _reply_data[_region][_fs_type] = []
-
-            if _dep_type not in _reply_data[_region][_fs_type]:
-                _reply_data[_region][_fs_type].append(_dep_type)
-        logger.debug(f"Reply Data len: {len(_reply_data)}")
-        return _reply_data
+        return fsx_pricing.get_fsx_deployment_options(
+            region=region, profile=user_specified_variables.profile
+        )
 
     def get_fsx_deployment_options_by_region(self, region: str) -> dict:
-        """
-        Get the deployment options for FSx in a specific region
-        """
+        from helpers import fsx_pricing
 
-        logger.debug(f"Getting FSx deployment options for region {region}")
-
-        _fsx_deployment_options: dict = self.get_fsx_deployment_options(region=region)
-
-        if not _fsx_deployment_options:
-            logger.fatal("No FSx deployment options retrieved. Check auth.")
-
-        if not _fsx_deployment_options.get(region, {}):
-            logger.fatal(
-                f"No FSx deployment options retrieved for region {region}. Check auth."
-            )
-
-        logger.debug(
-            f"FSx Deployment Options for region {region}: {len(_fsx_deployment_options.get(region, {}))}"
+        return fsx_pricing.get_fsx_deployment_options_by_region(
+            region=region, profile=user_specified_variables.profile
         )
-        return {region: _fsx_deployment_options.get(region, {})}
 
     def _storage_build_fsx_ontap_filesystem(self, fs_key: str):
         """Extracted to helpers/filesystems.py."""
@@ -3386,14 +3600,21 @@ class SOCAInstall(Stack):
             get_kms_key_id=get_kms_key_id,
             user_specified_variables=user_specified_variables,
             get_subnet_route_table_by_subnet_id=get_subnet_route_table_by_subnet_id,
+            get_vpc_ip_inventory=get_vpc_ip_inventory,
         )
 
     def _storage_build_fsx_openzfs_filesystem(self, fs_key: str) -> str:
-        """
-        Build an FSx/OpenZFS filesystem.
-        """
-        logger.fatal(f"FSx/OpenZFS creation is not implemented for {fs_key=}!")
-        return "fs-123"
+        from helpers import filesystems as _helper
+
+        return _helper._storage_build_fsx_openzfs_filesystem(
+            self,
+            fs_key=fs_key,
+            get_config_key=get_config_key,
+            get_kms_key_id=get_kms_key_id,
+            user_specified_variables=user_specified_variables,
+            get_subnet_route_table_by_subnet_id=get_subnet_route_table_by_subnet_id,
+            get_vpc_ip_inventory=get_vpc_ip_inventory,
+        )
 
     def storage(self):
         """Extracted to helpers/filesystems.py."""
@@ -3737,9 +3958,10 @@ class SOCAInstall(Stack):
             "MetadataHttpTokens": get_config_key(
                 key_name="Config.metadata_http_tokens"
             ),
-            "DefaultVolumeType": get_config_key(
-                key_name="Config.controller.volume_type"
+            "DefaultVolumeType": return_node_root_volume_type(
+                volume_string=get_config_key(key_name="Config.controller.volume_type")
             ),
+
             "VolumeInitializationRate": get_config_key(
                 key_name="Config.dcv.volume_initialization_rate",
                 expected_type=int,
@@ -3752,14 +3974,28 @@ class SOCAInstall(Stack):
             ),
             # Defaults for eVDI/DCV
             "DCVDefaultVersion": get_config_key("Config.dcv.version"),
-            "DCVAllowPreviousGenerations": False,  # Allow Previous Generation(older) instances
-            "DCVAllowBareMetal": False,  # Allow Bare Metal instances to be shown
+            "DCVAllowBareMetal": get_config_key(
+                key_name="Config.dcv.allow_metal_instances",
+                expected_type=bool,
+                required=False,
+                default=False,
+            ),
             "DCVAllowedInstances": get_config_key(
                 key_name="Config.dcv.allowed_instances", expected_type=list
             ),
+            "Images/AllowedAmiOwners": get_config_key(
+                key_name="Config.images.AllowedAmiOwners",
+                expected_type=list,
+                required=False,
+                default=["amazon", "aws-marketplace"],
+            ),
+            # Globs an admin edits post-install. ".metal-48xl" is NOT matched by
+            # "*.48xlarge" -- metal is denied by DCVAllowBareMetal on the API
+            # field, not by a name pattern.
             "DCVDeniedInstances": [
-                "*.48xlarge"
-            ],  # Wildcards of instance types that should be denied that otherwise may be permitted in the AllowedInstances
+                "*.48xlarge",
+                "*.96xlarge",
+            ],
             #
             "SchedulerOpenPBSDeploymentType": get_config_key(
                 "Parameters.system.scheduler.openpbs.deployment_type"
@@ -3981,6 +4217,14 @@ class SOCAInstall(Stack):
                 default="opensearch",
             ),
             "enabled": _is_analytics_enabled,
+            # Mirrored so 'edhctl crypto list' can report the domain's
+            # configured minimum TLS policy without describing the domain.
+            "tls_security_policy": get_config_key(
+                key_name="Config.analytics.tls_security_policy",
+                expected_type=str,
+                required=False,
+                default="TLS_1_2_PFS",
+            ),
         }
 
         if _is_analytics_enabled:
@@ -4119,6 +4363,7 @@ class SOCAInstall(Stack):
                 "check_custom_security_groups": True,
                 "check_custom_iam_instance_profile": True,
                 "check_queue_acls": True,
+                "check_capacity_placement": True,
             },
             "/configuration/WebShell": flatten_parameterstore_config(
                 get_config_key(
@@ -4371,6 +4616,25 @@ class SOCAInstall(Stack):
             )
 
         # Create IAM policy and attach it to both Controller and Compute Nodes group
+        from helpers import filesystems as _filesystems_helper
+
+        _controller_secret_resources = [
+            # Covers every EDH cluster secret under the /edh/<cluster>/
+            # namespace, INCLUDING the DCV event-relay HMAC key
+            # (/edh/<cluster>/dcv-event-relay-key) the controller reads
+            # to validate relay POSTs.
+            f"arn:{Aws.PARTITION}:secretsmanager:{Aws.REGION}:{Aws.ACCOUNT_ID}:secret:/edh/{user_specified_variables.cluster_id}/*",
+            f"{self.directory_service_resource_setup.get('service_account_secret_arn')}",
+        ]
+
+        # The controller joins each SVM, so it reads whichever secret that
+        # filesystem names. Read from config here: storage() runs later.
+        _controller_secret_resources.extend(
+            _filesystems_helper.ontap_service_account_secret_arns(
+                get_config_key=get_config_key
+            )
+        )
+
         self.soca_resources["controller_role"].attach_inline_policy(
             iam.Policy(
                 self,
@@ -4382,14 +4646,7 @@ class SOCAInstall(Stack):
                             "secretsmanager:DescribeSecret",
                         ],
                         effect=iam.Effect.ALLOW,
-                        resources=[
-                            # Covers every EDH cluster secret under the /edh/<cluster>/
-                            # namespace, INCLUDING the DCV event-relay HMAC key
-                            # (/edh/<cluster>/dcv-event-relay-key) the controller reads
-                            # to validate relay POSTs.
-                            f"arn:{Aws.PARTITION}:secretsmanager:{Aws.REGION}:{Aws.ACCOUNT_ID}:secret:/edh/{user_specified_variables.cluster_id}/*",
-                            f"{self.directory_service_resource_setup.get('service_account_secret_arn')}",
-                        ],
+                        resources=_controller_secret_resources,
                     )
                 ],
             )
@@ -4480,25 +4737,28 @@ class SOCAInstall(Stack):
         # password vector the POC exploited.
 
         # FIXME TODO - this can be merged with the prior loop as well
-        # VDI nodes (vdi_node_role) join AD during bootstrap and read the
-        # directory service-account secret via Get-Secret, so they need the
-        # same secretsmanager:GetSecretValue grant as compute. Omitting it
-        # leaves the VDI unable to fetch the join credential -- the AD-join
-        # bootstrap phase fails and the desktop hangs at "joining AD".
-        for _role in {"compute_node_role", "vdi_node_role", "spot_fleet_role", "login_node_role"}:
-            self.soca_resources[_role].attach_inline_policy(
-                iam.Policy(
-                    self,
-                    f"AttachSecretManagerPolicyTo{_role.split('_')[0].capitalize()}Node",
-                    statements=[
-                        iam.PolicyStatement(
-                            actions=["secretsmanager:GetSecretValue"],
-                            effect=iam.Effect.ALLOW,
-                            resources=_compute_node_iam_resources,
-                        )
-                    ],
+        # Under self_join each node reads the directory service-account secret
+        # to create its own computer account. Under odj the authority holds
+        # that secret and the node roles do not get it. controller_role keeps
+        # it through AttachSecretManagerPolicyToController above;
+        # spot_fleet_role is a service role that never joins AD.
+        from helpers.ad_otp_authority import odj_join_enabled as _odj_join_enabled
+
+        if not _odj_join_enabled(get_config_key):
+            for _role in {"compute_node_role", "vdi_node_role", "login_node_role"}:
+                self.soca_resources[_role].attach_inline_policy(
+                    iam.Policy(
+                        self,
+                        f"AttachSecretManagerPolicyTo{_role.split('_')[0].capitalize()}Node",
+                        statements=[
+                            iam.PolicyStatement(
+                                actions=["secretsmanager:GetSecretValue"],
+                                effect=iam.Effect.ALLOW,
+                                resources=_compute_node_iam_resources,
+                            )
+                        ],
+                    )
                 )
-            )
 
         _install_scheduler_from_s3_uri = get_config_key(
             key_name="Parameters.system.scheduler.openpbs.s3_tgz.s3_uri",
@@ -4664,6 +4924,9 @@ class SOCAInstall(Stack):
                 region=region,
             ):
                 # First match wins - just return if we find something that works
+                logger.info(
+                    f"OpenSearch {instance_role} node instance type: {_instance_type}"
+                )
                 return _instance_type
 
         # We shouldn't make it this far - if we do - there is no matching instance. We should just fail/exit?
@@ -4806,6 +5069,42 @@ class SOCAInstall(Stack):
 
         return len(response["InstanceTypes"]) > 0
 
+    def probe_instance_against_ami(
+        self,
+        instance_type: str,
+        image_id: str,
+        region: str,
+        root_device_name: str = "",
+        volume_size: int = 0,
+    ) -> dict:
+        """
+        DryRun an AMI / instance type pair, honoring --skip-ami-checks.
+
+        A skipped check reports PROBE_INCONCLUSIVE, which every caller treats as
+        "do not block", so the flag needs no second code path.
+        """
+        if getattr(user_specified_variables, "skip_ami_checks", None):
+            return {
+                "verdict": PROBE_INCONCLUSIVE,
+                "code": "Skipped",
+                "message": "AMI checks skipped as per user request",
+                "required_root_gib": None,
+                "volume_size": int(volume_size) if volume_size else 0,
+            }
+
+        _ec2_client = boto3_helper.get_boto(
+            service_name="ec2",
+            profile_name=user_specified_variables.profile,
+            region_name=region,
+        )
+        return resolve_launch(
+            ec2_client=_ec2_client,
+            image_id=image_id,
+            instance_type=instance_type,
+            root_device_name=root_device_name,
+            volume_size=volume_size,
+        )
+
     def select_best_instance(
         self, instance_list: list, region: str, fallback_instance: str, base_os: str = ""
     ) -> tuple[str, str, str]:
@@ -4837,6 +5136,21 @@ class SOCAInstall(Stack):
                     .get(_base_os, "")
                 )
                 if _default_ami_for_instance:
+                    # describe_instance_types says nothing about the AMI, so a
+                    # vendor-restricted image is only refused at launch. Probe the
+                    # pair and move to the next candidate when the AMI refuses it.
+                    _probe = self.probe_instance_against_ami(
+                        instance_type=_instance,
+                        image_id=_default_ami_for_instance,
+                        region=region,
+                    )
+                    if _probe.get("verdict") == PROBE_REJECTED:
+                        logger.warning(
+                            f"{_instance} is refused by AMI {_default_ami_for_instance} "
+                            f"({_probe.get('code')}: {_probe.get('message')}), testing next "
+                            f"instance in selection"
+                        )
+                        continue
                     _selected_instance = _instance
                     break
                 else:
@@ -4847,8 +5161,60 @@ class SOCAInstall(Stack):
         # No AMI check here on purpose: the value is only ever set from .get(_base_os, ""),
         # so it is "" and never None, and callers decide what an empty AMI means.
         if _selected_instance == "amnesiac":
-            _selected_instance = fallback_instance if fallback_instance else "m5.large"
-            _instance_arch = "x86_64"
+            # Refused on a proven arch mismatch, which would pair an x86 instance with
+            # an arm64 image.
+            _fallback_instance = fallback_instance if fallback_instance else "m5.large"
+            _fallback_arch = ""
+            if self.is_instance_available(
+                instance_type=_fallback_instance, region=region
+            ):
+                _fallback_arch = get_arch_for_instance_type(
+                    region=self._region, instancetype=_fallback_instance
+                )
+            _fallback_ami = (
+                self.soca_resources.get("custom_ami_map", {})
+                .get(_fallback_arch, {})
+                .get(_base_os, "")
+            )
+            _fallback_refused = False
+            if _fallback_ami:
+                _fallback_refused = (
+                    self.probe_instance_against_ami(
+                        instance_type=_fallback_instance,
+                        image_id=_fallback_ami,
+                        region=region,
+                    ).get("verdict")
+                    == PROBE_REJECTED
+                )
+
+            if (
+                _fallback_arch
+                and not _fallback_refused
+                and _instance_arch in ("unknown", _fallback_arch)
+            ):
+                _selected_instance = _fallback_instance
+                _instance_arch = _fallback_arch
+                _default_ami_for_instance = _fallback_ami
+                logger.warning(
+                    f"No instance in {instance_list} was available with a {_base_os} AMI "
+                    f"in {region}; falling back to {_fallback_instance} (arch "
+                    f"{_instance_arch})"
+                )
+            elif _fallback_refused:
+                _selected_instance = ""
+                logger.warning(
+                    f"No instance in {instance_list} could launch the {_base_os} AMI in "
+                    f"{region} and the fallback {_fallback_instance} is refused by "
+                    f"{_fallback_ami} as well; returning no instance"
+                )
+            else:
+                _selected_instance = ""
+                logger.warning(
+                    f"No instance in {instance_list} was available with a {_base_os} AMI "
+                    f"in {region} and the fallback {_fallback_instance} is arch "
+                    f"{_fallback_arch if _fallback_arch else 'unknown'}, not "
+                    f"{_instance_arch}; returning no instance"
+                )
 
         logger.debug(
             f"Selected instance type of {_selected_instance} (Arch: {_instance_arch}) from {instance_list} in region {region} AMI is {_default_ami_for_instance}"
@@ -4860,17 +5226,12 @@ class SOCAInstall(Stack):
         """
         Return the EBS volume name based on the BaseOS.
         """
-        _ebs_device_name: str = "unknown"
-
         # AL2027 preview AMIs report RootDeviceName /dev/xvda, same as AL2 and AL2023
         # (verified via ec2 describe-images 2026-09-05). This is currently LATENT for
         # AL2027: all three callers pass the install-time base_os, and AL2027 is not in
         # helpers/installer/install_model.py BaseOS, so a controller, login node or DCV
         # host cannot be built on it yet. Corrected here so it is right when it can be.
-        if base_os.lower() in {"amazonlinux2", "amazonlinux2023", "amazonlinux2027"}:
-            _ebs_device_name = "/dev/xvda"
-        else:
-            _ebs_device_name = "/dev/sda1"
+        _ebs_device_name: str = root_device_for_base_os(base_os=base_os)
 
         logger.debug(
             f"Returning EBS volume name {_ebs_device_name} for BaseOS: {base_os}"
@@ -4980,6 +5341,18 @@ class SOCAInstall(Stack):
         from helpers import config_audit as _helper
 
         return _helper.setup(self, user_specified_variables=user_specified_variables)
+    def ad_otp_authority(self):
+        """Extracted to helpers/ad_otp_authority.py."""
+        from helpers import ad_otp_authority as _helper
+
+        return _helper.ad_otp_authority(
+            self,
+            get_config_key=get_config_key,
+            get_kms_key_id=get_kms_key_id,
+            user_specified_variables=user_specified_variables,
+            principals_suffix=principals_suffix,
+            get_lambda_runtime_version=get_lambda_runtime_version,
+        )
 
     def user_preferences(self):
         """Extracted to helpers/user_preferences.py."""
@@ -5038,6 +5411,10 @@ class SOCAInstall(Stack):
 if __name__ == "__main__":
     app = App()
 
+    # The installer resolved the profile; this process inherits only the
+    # environment, so register it before the first AWS call.
+    boto3_helper.set_default_profile(app.node.try_get_context("aws_profile"))
+
     # User specified variables/install properties, queryable as Python Object
     user_specified_variables = json.loads(
         json.dumps(
@@ -5093,6 +5470,7 @@ if __name__ == "__main__":
                         ).decode("utf-8")
                     )
                 ),
+                "skip_ami_checks": app.node.try_get_context("skip_ami_checks"),
                 "fs_apps_provider": app.node.try_get_context("fs_apps_provider"),
                 "fs_apps": app.node.try_get_context("fs_apps"),
                 "fs_data_provider": app.node.try_get_context("fs_data_provider"),

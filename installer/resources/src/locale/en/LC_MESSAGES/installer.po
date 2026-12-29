@@ -7,7 +7,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: PROJECT VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-10-05 11:36-0500\n"
+"POT-Creation-Date: 2026-11-18 10:16-0600\n"
 "PO-Revision-Date: 2026-04-30 16:05-0500\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: en\n"
@@ -132,13 +132,15 @@ msgid ""
 msgstr ""
 
 msgid ""
-"Client IPv4 or CIDR range authorized to access EDH on TCP ports 443/22 "
-"(this can be changed post-install):"
+"Client IPv4 CIDR(s) authorized to access EDH on TCP ports 443/22. "
+"Separate several with a comma or a space (this can be changed post-"
+"install):"
 msgstr ""
 
 msgid ""
-"Client IPv6 or CIDR range authorized to access EDH on TCP ports 443/22 "
-"(this can be changed post-install):"
+"Client IPv6 CIDR(s) authorized to access EDH on TCP ports 443/22. "
+"Separate several with a comma or a space (this can be changed post-"
+"install):"
 msgstr ""
 
 msgid ""
@@ -233,6 +235,18 @@ msgstr ""
 msgid "Select the filesystem provider for /{mount_point} ({purpose}):"
 msgstr ""
 
+#, python-brace-format
+msgid ""
+"NetBIOS (short) computer name for the /{mount_point} volume in Active "
+"Directory. Maximum {maximum} characters, letters, digits and hyphen only "
+"-- the short name, not the fully qualified domain name. It must not "
+"already exist in {domain_hint}. Press Enter to accept, or type a "
+"different name:"
+msgstr ""
+
+msgid "your Active Directory domain"
+msgstr ""
+
 msgid "Analytics back-end (OpenSearch):"
 msgstr ""
 
@@ -255,7 +269,7 @@ msgid ""
 "  This is recommended for reliability and faster provisioning.\n"
 "  All external resources can be found on {config_file}, section "
 "'Parameters'.\n"
-"  How would you like to handle external resources (~5GB)?"
+"  How would you like to handle external resources (7GB+)?"
 msgstr ""
 
 msgid ""
@@ -282,6 +296,9 @@ msgstr ""
 msgid "Bootstrapping CDK environment ..."
 msgstr ""
 
+msgid "Synthesizing CDK application ..."
+msgstr ""
+
 msgid "Enabling SSM High Throughput mode ..."
 msgstr ""
 
@@ -292,6 +309,12 @@ msgid "Waiting for EDH to be fully configured, this can take up to 30 minutes ..
 msgstr ""
 
 msgid "Waiting for EDH Admin user to be created ..."
+msgstr ""
+
+msgid ""
+"\n"
+"Sign in with an account from your existing directory.\n"
+"EDH does not create a default admin when you bring your own.\n"
 msgstr ""
 
 msgid "[red] Installation cancelled.[/red]"
@@ -452,6 +475,17 @@ msgid ""
 "you need help"
 msgstr ""
 
+msgid ""
+"Path of custom config file(s), applied over default_config.yml and "
+"local_config_*.yml in the order given. Repeatable."
+msgstr ""
+
+msgid "Path of the base config file. Defaults to default_config.yml ."
+msgstr ""
+
+msgid "Enable IPv6 (dual-stack) (default: False)"
+msgstr ""
+
 msgid "AWS CDK Bootstrap Profile"
 msgstr ""
 
@@ -503,7 +537,14 @@ msgstr ""
 msgid "Existing VPC ID to deploy into"
 msgstr ""
 
-msgid "Client IP/CIDR authorized to access EDH (can be specified multiple times)"
+msgid ""
+"Client IPv4 IP/CIDR authorized to access EDH (can be specified multiple "
+"times, or as one comma-separated value)"
+msgstr ""
+
+msgid ""
+"Client IPv6 CIDR authorized to access EDH (can be specified multiple "
+"times, or as one comma-separated value). Requires --ipv6"
 msgstr ""
 
 msgid ""
@@ -578,5 +619,22 @@ msgstr ""
 #~ msgstr ""
 
 #~ msgid "Base OS for EDH controller and login nodes"
+#~ msgstr ""
+
+#~ msgid ""
+#~ "Client IPv4 or CIDR range authorized "
+#~ "to access EDH on TCP ports 443/22"
+#~ " (this can be changed post-install):"
+#~ msgstr ""
+
+#~ msgid ""
+#~ "Client IPv6 or CIDR range authorized "
+#~ "to access EDH on TCP ports 443/22"
+#~ " (this can be changed post-install):"
+#~ msgstr ""
+
+#~ msgid ""
+#~ "Client IP/CIDR authorized to access EDH"
+#~ " (can be specified multiple times)"
 #~ msgstr ""
 

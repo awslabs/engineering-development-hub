@@ -74,6 +74,13 @@ def event_id_ts_ms(event_id: str) -> Optional[int]:
 
 
 
+
+# RFC 6598 shared address space and RFC 4193 ULA: the only ranges a mesh plan may use.
+MESH_PLAN_SUPERNETS = {
+    4: ipaddress.IPv4Network("100.64.0.0/10"),
+    6: ipaddress.IPv6Network("fd00::/8"),
+}
+
 class Lifecycle(str, Enum):
     """
     A peer's administrator-controlled state.
@@ -134,6 +141,17 @@ class Peer:
     # Optional IPv6 underlay endpoint, for example "[2001:db8::1]:51820".
     # Most peers leave this None, because the mesh underlay is IPv4 by default.
     endpoint_ipv6: Optional[str] = None
+    # Which WireGuard pre-shared key this cluster holds, as the publishable
+    # fingerprint from wg_config.psk_fingerprint. NOT the key: it is an HMAC of a
+    # separate label under the same material, so the mesh table carries no secret.
+    #
+    # The tunnel renders a PresharedKey for a peer only when this matches the
+    # local cluster's own fingerprint, which is what lets a mesh adopt a PSK one
+    # cluster at a time: a PSK set on one end of a pair and not the other makes
+    # the handshake fail rather than degrade, so both ends have to agree first.
+    # "" means this cluster has no PSK, which is every row written before the
+    # field existed and every cluster that has not been given the material.
+    psk_fingerprint: str = ""
     schema_version: int = 1
     min_compatible_version: int = 1
     # Optimistic-concurrency revision. 0 means never written.

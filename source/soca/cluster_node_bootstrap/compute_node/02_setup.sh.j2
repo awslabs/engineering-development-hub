@@ -21,6 +21,7 @@
 
 # Validate umask
 {% include "templates/linux/umask.sh.j2" %}
+{% include "templates/linux/crypto_policy.sh.j2" %}
 
 log_info "Setup Start Date: $(date)"
 log_info "Running Kernel $(uname -r)"
@@ -42,7 +43,7 @@ log_checkpoint "boot-started" "Bootstrap entered 02_setup"
 # Create /opt/edh/{{ context.get('/configuration/ClusterId') }}/ if needed
 mkdir -p /opt/edh/{{ context.get('/configuration/ClusterId') }}/
 
-{% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+{% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
   log_info "Disabling auto-update on Ubuntu"
   sed -ie 's/"1"/"0"/g' /etc/apt/apt.conf.d/20auto-upgrades
 {% endif %}

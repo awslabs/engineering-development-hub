@@ -203,13 +203,13 @@ def stop():
     return redirect("/target_nodes")
 
 
-@target_nodes.route("/target_nodes/start", methods=["GET"])
+@target_nodes.route("/target_nodes/start", methods=["POST"])
 @login_required
 @feature_flag(flag_name="TARGET_NODES", mode="view")
 def start():
-    _session_uuid = request.args.get("session_uuid", None)
+    _session_uuid = request.form.get("session_uuid", None)
     logger.info(
-        f"Received following parameters {request.args} to start target nodes Session"
+        f"Received following parameters {request.form} to start target nodes Session"
     )
 
     # Delete a desktop

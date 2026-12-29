@@ -9,8 +9,9 @@ from flask_restful import Resource, reqparse
 from flask_babel import gettext as _
 
 from decorators import admin_api, feature_flag
-from utils.token_service import load_token_policy, _policy_cache
+from utils.token_service import load_token_policy, _policy_cache, TOKEN_POLICY_KEY
 from utils.config import SocaConfig
+from utils.error import SocaError
 from utils.response import SocaResponse
 from utils.validators import Validators
 
@@ -294,15 +295,22 @@ class AdminTokenPolicy(Resource):
             "require_expiration",
             "global_deny",
         }
-        merged_policy = {**current_policy}
+        # Start from the known policy keys only, so nothing else is ever persisted.
+        merged_policy = {k: v for k, v in current_policy.items() if k in allowed_keys}
         for key in allowed_keys:
             if key in body:
                 merged_policy[key] = body[key]
 
-        # Persist via SocaConfig
-        SocaConfig(key="/configuration/Security/api_token_policy").set_value(
-            json.dumps(merged_policy)
-        )
+        # set_value() returns success=False when the value is unchanged: treat that as a no-op.
+        if merged_policy == current_policy:
+            return SocaResponse(success=True, message=merged_policy).as_flask()
+
+        _saved = SocaConfig(key=TOKEN_POLICY_KEY).set_value(json.dumps(merged_policy))
+        if not _saved.get("success"):
+            logger.error("Unable to save token policy to %s: %s", TOKEN_POLICY_KEY, _saved.get("message"))
+            return SocaError.GENERIC_ERROR(
+                helper=f"Unable to save the token policy: {_saved.get('message')}"
+            ).as_flask()
 
         # Invalidate token_service policy cache
         _policy_cache["expires"] = 0

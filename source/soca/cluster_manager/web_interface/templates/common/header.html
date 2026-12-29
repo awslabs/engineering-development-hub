@@ -22,6 +22,44 @@
 
 
 <script src="{{ url_for('static', filename='vendor/jquery/jquery.min.js') }}"></script>
+<meta name="csrf-token" content="{{ csrf_token() }}">
+<script>
+    // CSRF token for every state-changing same-origin request made with fetch() or jQuery.
+    // Cookie-authenticated /api/* calls are rejected without it (see app.py
+    // _protect_cookie_authenticated_api). An explicit X-CSRFToken set by a page is kept.
+    (function () {
+        var tokenMeta = document.querySelector('meta[name="csrf-token"]');
+        if (!tokenMeta) { return; }
+        var token = tokenMeta.getAttribute("content");
+        var safeMethod = /^(GET|HEAD|OPTIONS|TRACE)$/i;
+        function isSameOrigin(url) {
+            try { return new URL(url, window.location.href).origin === window.location.origin; }
+            catch (e) { return false; }
+        }
+        if (window.fetch) {
+            var originalFetch = window.fetch;
+            window.fetch = function (input, init) {
+                init = init || {};
+                var isRequest = (typeof Request !== "undefined") && (input instanceof Request);
+                var method = init.method || (isRequest ? input.method : "GET");
+                var url = isRequest ? input.url : String(input);
+                if (!safeMethod.test(method) && isSameOrigin(url)) {
+                    var headers = new Headers(init.headers || (isRequest ? input.headers : undefined));
+                    if (!headers.has("X-CSRFToken")) { headers.set("X-CSRFToken", token); }
+                    init = Object.assign({}, init, { headers: headers });
+                }
+                return originalFetch.call(this, input, init);
+            };
+        }
+        if (window.jQuery) {
+            window.jQuery.ajaxPrefilter(function (options, originalOptions, jqXHR) {
+                if (!safeMethod.test(options.type || "GET") && !options.crossDomain) {
+                    jqXHR.setRequestHeader("X-CSRFToken", token);
+                }
+            });
+        }
+    })();
+</script>
 <script src="{{ url_for('static', filename='js/popper.min.js') }}"></script>
 
 <!-- Page Specific -->
@@ -52,7 +90,7 @@
     <script src="{{ url_for('static', filename='vendor/jquery-formbuilder/form-render.min.js') }}"></script>
     <script src="{{ url_for('static', filename='vendor/jquery-ui/jquery-ui.js') }}"></script>
 
-{% elif page in ["admin_profiles", "admin_projects", "admin_target_node_profiles"] %}
+{% elif page in ["admin_profiles", "admin_projects", "admin_target_node_profiles", "admin_groups"] %}
     <link href="{{ url_for('static', filename='vendor/use-bootstrap-tag/use-bootstrap-tag.css') }}" rel="stylesheet" />
 
 {% elif page == "ai_assistant" %}

@@ -93,7 +93,7 @@
         # unjoined and joined later by fsx_ontap_first_setup, so at mount time
         # this read returns NO_VALUE and NFSv4 reports every file as nobody.
         # The cluster config carries the same domain and is populated earlier.
-        local DS_DOMAIN_NAME=$(aws_cli ssm get-parameter --name "/edh/{{ context.get("/configuration/ClusterId") }}/configuration/UserDirectory/domain_name" --query "Parameter.Value" --output text 2>/dev/null)
+        local DS_DOMAIN_NAME=$(aws_cli --quiet-error ssm get-parameter --name "/edh/{{ context.get("/configuration/ClusterId") }}/configuration/UserDirectory/domain_name" --query "Parameter.Value" --output text 2>/dev/null)
         if [[ -z "${DS_DOMAIN_NAME}" || "${DS_DOMAIN_NAME}" == "None" ]]; then
           DS_DOMAIN_NAME=$(echo ${FSX_DESCRIBE_SVM} | jq -r '.StorageVirtualMachines[0].ActiveDirectoryConfiguration.SelfManagedActiveDirectoryConfiguration.DomainName // "NO_VALUE"')
         fi

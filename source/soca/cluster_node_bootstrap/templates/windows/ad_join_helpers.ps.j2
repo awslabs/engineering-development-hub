@@ -99,3 +99,186 @@ function Invoke-SocaCleanDomainJoin {
     Write-Error "Failed to join AD as unique object $UniqueName after 5 attempts"
     return $false
 }
+
+# --- OTP path helpers (D1/D10) ---------------------------------------------------------------
+# No standing AD credentials on the node: request a single-use OTP from the authority, which
+# pre-created the machine account and set its password to the OTP; join AS that account.
+
+function Get-SocaOdjStagingDir {
+    # A directory under the bootstrap assets folder that only SYSTEM and the local
+    # Administrators group can read.
+    #
+    # $env:TEMP is world-writable and the bootstrap runs as SYSTEM, so a local user
+    # can pre-create a name there as a link and redirect the write (CWE-377). The
+    # assets folder itself is not enough for the ODJ blob: it sits under
+    # C:\ProgramData, whose default DACL grants Users read on anything created
+    # below it, and the blob carries the machine account password. So inheritance
+    # is dropped here and only the two well-known SIDs are granted.
+    $_base = $env:EDHBootstrapAssetsFolder
+    if (-not $_base) {
+        # Fail closed. Falling back to a shared path would put a machine
+        # credential somewhere any local user can read.
+        Write-Error 'ODJ: EDHBootstrapAssetsFolder is not set; refusing to stage in a shared directory'
+        return $null
+    }
+    $_private = Join-Path $_base 'odj'
+    try {
+        if (-not (Test-Path -Path $_private)) {
+            New-Item -Path $_private -ItemType Directory -Force | Out-Null
+        }
+        $_acl = Get-Acl -Path $_private
+        $_acl.SetAccessRuleProtection($true, $false)
+        foreach ($_rule in @($_acl.Access)) {
+            $_acl.RemoveAccessRule($_rule) | Out-Null
+        }
+        # SIDs, not names: the group names are localized on a non-English image.
+        # S-1-5-18 is LOCAL SYSTEM, S-1-5-32-544 is BUILTIN\Administrators.
+        foreach ($_sid in @('S-1-5-18', 'S-1-5-32-544')) {
+            $_acl.AddAccessRule(
+                (New-Object System.Security.AccessControl.FileSystemAccessRule(
+                    (New-Object System.Security.Principal.SecurityIdentifier($_sid)),
+                    'FullControl',
+                    'ContainerInherit,ObjectInherit',
+                    'None',
+                    'Allow'))) | Out-Null
+        }
+        Set-Acl -Path $_private -AclObject $_acl
+        return $_private
+    } catch {
+        Write-Error "ODJ: cannot prepare a private staging directory at ${_private}: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+function Request-SocaAdOtp {
+    # Requests a join credential from the authority (SQS) and returns the authority-assigned
+    # identity from this node's OWN DDB row (read-scoped by LeadingKeys to our aws:userid).
+    # Returns a hashtable @{Hostname;Ou;OdjBlob} or $null on timeout.
+    param(
+        [Parameter(Mandatory=$true)][string]$QueueUrl,
+        [Parameter(Mandatory=$true)][string]$Table,
+        [Parameter(Mandatory=$true)][string]$NodeType
+    )
+    $tok = Invoke-RestMethod -Method PUT -Uri 'http://169.254.169.254/latest/api/token' -Headers @{ 'X-aws-ec2-metadata-token-ttl-seconds' = '21600' }
+    $hdr = @{ 'X-aws-ec2-metadata-token' = $tok }
+    $iid = Invoke-RestMethod -Uri 'http://169.254.169.254/latest/meta-data/instance-id' -Headers $hdr
+    $reg = Invoke-RestMethod -Uri 'http://169.254.169.254/latest/meta-data/placement/region' -Headers $hdr
+    # The DDB PK the authority wrote our row under == our own aws:userid (SenderId).
+    $callerId = (aws sts get-caller-identity --region $reg --query UserId --output text)
+    if (-not $callerId -or $callerId -eq 'None') { Write-Error 'OTP: cannot resolve caller UserId'; return $null }
+    # Pass JSON to the CLI via file:// -- inline --key/--message-body args with embedded
+    # double-quotes do not survive PowerShell native-arg quoting under EC2Launch.
+    $stagingDir = Get-SocaOdjStagingDir
+    if (-not $stagingDir) { return $null }
+    $keyFile = Join-Path $stagingDir 'edh_otp_key.json'
+    $reqFile = Join-Path $stagingDir 'edh_otp_request.json'
+    try {
+        (@{ caller_id = @{ S = $callerId } } | ConvertTo-Json -Compress) | Set-Content -Path $keyFile -Encoding ascii
+        # Windows joins via Offline Domain Join (ODJ): join_method routes the authority
+        # to the web tier to mint the provisioning blob (design 10.6). Non-security hint.
+        # No OU is sent: placement carries GPO, delegation and access, and this node
+        # could rewrite anything it hands over, so the web tier decides it and bakes
+        # it into the blob.
+        (@{ node_type = $NodeType; join_method = 'odj' } | ConvertTo-Json -Compress) | Set-Content -Path $reqFile -Encoding ascii
+        # Boot-stable dedup id: in-boot retries dedup to one OTP; a reboot gets a fresh OTP.
+        $bootNonce = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('yyyyMMddHHmmss')
+        Log-Info -Message "OTP: requesting join credential for $NodeType node $iid"
+        aws sqs send-message --region $reg --queue-url $QueueUrl --message-body file://$reqFile --message-group-id $iid --message-deduplication-id "$iid-$bootNonce" | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            # Unchecked, a failed send surfaces five minutes later as a missing
+            # credential at the poll below, with the real cause gone.
+            Write-Error "OTP: failed to send the join request to the authority (exit $LASTEXITCODE)"
+            return $null
+        }
+        for ($i = 0; $i -lt 60; $i++) {
+            $itemJson = (aws dynamodb get-item --region $reg --table-name $Table --key file://$keyFile --consistent-read --output json 2>$null)
+            if ($itemJson) {
+                $item = $itemJson | ConvertFrom-Json
+                if ($item.Item -and $item.Item.status.S -eq 'ready') {
+                    return @{
+                        Hostname = $item.Item.hostname.S
+                        Ou       = $item.Item.ou.S
+                        OdjBlob  = $item.Item.odj_blob.S
+                    }
+                }
+            }
+            Start-Sleep -Seconds 5
+        }
+        Write-Error 'OTP: authority did not return a ready credential within 5 minutes'
+        return $null
+    } finally {
+        # Both files are read by path for the whole poll, so they cannot go
+        # earlier than this. Neither is a secret, but nothing the bootstrap
+        # writes should outlive the call that needed it.
+        foreach ($_stale in @($keyFile, $reqFile)) {
+            if ($_stale -and (Test-Path $_stale)) {
+                Remove-Item $_stale -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
+function Send-SocaAdJoinComplete {
+    # Reports a verified join to the authority, which closes this node's mint ledger and drops
+    # its response row. Best-effort: a failure here must not fail the bootstrap.
+    param(
+        [Parameter(Mandatory=$true)][string]$QueueUrl
+    )
+    if ([string]::IsNullOrWhiteSpace($QueueUrl)) { return }
+    $doneFile = $null
+    try {
+        $tok = Invoke-RestMethod -Method PUT -Uri 'http://169.254.169.254/latest/api/token' -Headers @{ 'X-aws-ec2-metadata-token-ttl-seconds' = '21600' }
+        $hdr = @{ 'X-aws-ec2-metadata-token' = $tok }
+        $iid = Invoke-RestMethod -Uri 'http://169.254.169.254/latest/meta-data/instance-id' -Headers $hdr
+        $reg = Invoke-RestMethod -Uri 'http://169.254.169.254/latest/meta-data/placement/region' -Headers $hdr
+        $stagingDir = Get-SocaOdjStagingDir
+        if (-not $stagingDir) { return }
+        # Same file:// handling as Request-SocaAdOtp: inline JSON does not survive
+        # PowerShell native-arg quoting under EC2Launch.
+        $doneFile = Join-Path $stagingDir 'edh_otp_joined.json'
+        (@{ event = 'join_complete' } | ConvertTo-Json -Compress) | Set-Content -Path $doneFile -Encoding ascii
+        $bootNonce = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('yyyyMMddHHmmss')
+        aws sqs send-message --region $reg --queue-url $QueueUrl --message-body file://$doneFile --message-group-id $iid --message-deduplication-id "$iid-$bootNonce-joined" | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Log-Warning -Message "Could not report the completed join to the authority (exit $LASTEXITCODE)"
+        } else {
+            Log-Info -Message "Reported the completed join for $iid to the authority"
+        }
+    } catch {
+        Log-Warning -Message "Could not report the completed join to the authority: $($_.Exception.Message)"
+    } finally {
+        if ($doneFile -and (Test-Path $doneFile)) { Remove-Item $doneFile -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Invoke-SocaOdjDomainJoin {
+    # Windows Server 2025 blocks the NTLM null-session unsecure join (aka.ms/ntlmlogandblock),
+    # so Windows nodes join via Offline Domain Join. The authority/web tier minted a provisioning
+    # blob (base64 text, via Samba `net offlinejoin`); write it as the djoin-native UTF-16LE+BOM
+    # savefile and apply it offline -- no join-time network auth, no NTLM (design section 10).
+    # Returns $true if staged (caller sets $requireReboot and reboots to apply); $false on failure.
+    param(
+        [Parameter(Mandatory=$true)][string]$OdjBlob
+    )
+    if (-not $OdjBlob) { Write-Error 'ODJ: authority returned no provisioning blob'; return $false }
+    $stagingDir = Get-SocaOdjStagingDir
+    if (-not $stagingDir) { return $false }
+    $blobFile = Join-Path $stagingDir 'edh_odj.txt'
+    try {
+        # djoin /loadfile expects a Unicode (UTF-16LE + BOM) savefile; the reply carries the
+        # inner base64 text, so re-encode to UTF-16LE+BOM here (reply-encoding decision, 10.9).
+        [System.IO.File]::WriteAllText($blobFile, $OdjBlob, [System.Text.Encoding]::Unicode)
+        $out = & djoin.exe /requestODJ /loadfile $blobFile /windowspath $env:SystemRoot /localos 2>&1 | Out-String
+        if ($LASTEXITCODE -eq 0) {
+            Log-Info -Message "ODJ provisioning staged (reboot required): $out"
+            return $true
+        }
+        Write-Error "djoin /requestODJ failed (exit $LASTEXITCODE): $out"
+        return $false
+    } catch {
+        Write-Error "ODJ apply failed: $($_.Exception.Message)"
+        return $false
+    } finally {
+        if (Test-Path $blobFile) { Remove-Item $blobFile -Force -ErrorAction SilentlyContinue }
+    }
+}

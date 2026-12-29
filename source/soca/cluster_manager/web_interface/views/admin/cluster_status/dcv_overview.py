@@ -115,7 +115,7 @@ _DEFAULT_WINDOW = "1h"
 
 # Metrics we surface in the overview. Each entry: (cw_metric_name,
 # friendly_label, statistic, unit_label). Names match exactly what the
-# DCV Session Manager Broker 2025.0 emits (Title Case With Spaces -- not
+# DCV Session Manager Broker emits (Title Case With Spaces -- not
 # camelCase). Dimensions are: Fleet Name, Broker Address, EC2 Instance
 # Id. We query via CW SEARCH expressions scoped to Fleet Name so the
 # panel keeps working when broker count > 1.
@@ -622,9 +622,9 @@ def _streaming_snapshot(window_minutes: int = 60, period_seconds: int = 60) -> D
     """
     Pull DCV streaming quality metrics from the EDH/DCVStreaming
     namespace. The custom collector on each VDI host publishes:
-      - DegradedSessions  (Count) — sessions with frame_loss>5% or latency>100ms
-      - ActiveSessions    (Count) — count of active sessions
-      - FrameLossRate     (None)  — per-session, dimensioned by SessionOwner
+      - DegradedSessions  (Count) -- sessions with frame_loss>5% or latency>100ms
+      - ActiveSessions    (Count) -- count of active sessions
+      - FrameLossRate     (None)  -- per-session, dimensioned by SessionOwner
       - NetworkLatencyMs  (Milliseconds)
       - BandwidthInBps    (Bytes/Second)
       - BandwidthOutBps   (Bytes/Second)
@@ -697,7 +697,7 @@ def _streaming_snapshot(window_minutes: int = 60, period_seconds: int = 60) -> D
             },
             "ReturnData": True,
         },
-        # Per-session metrics — use a SEARCH for any-dim across the
+        # Per-session metrics -- use a SEARCH for any-dim across the
         # cluster, then p95 across all reporters. Keeps the query
         # simple and scales with session count without us listing
         # owners up front.
@@ -735,7 +735,7 @@ def _streaming_snapshot(window_minutes: int = 60, period_seconds: int = 60) -> D
         },
     ]
 
-    # Transport breakdown — one query per canonical transport. Each
+    # Transport breakdown -- one query per canonical transport. Each
     # query is filtered to {ClusterId, Transport=X}, so we get a
     # separate series per transport that the UI can stack/bar.
     canonical_transports = ("websocket", "quic", "http", "dvtc")
@@ -758,7 +758,7 @@ def _streaming_snapshot(window_minutes: int = 60, period_seconds: int = 60) -> D
             "ReturnData": True,
         })
 
-    # Sleeping sessions — sessions with 0 active client connections
+    # Sleeping sessions -- sessions with 0 active client connections
     queries.append({
         "Id": "sleeping",
         "Label": "SleepingSessions",
@@ -800,7 +800,7 @@ def _streaming_snapshot(window_minutes: int = 60, period_seconds: int = 60) -> D
     fp_ts, fp_vs = _xy("fl_p95_max")
     sl_ts, sl_vs = _xy("sleeping")
 
-    # Transport breakdown — current latest + last-hour series per transport
+    # Transport breakdown -- current latest + last-hour series per transport
     transport_latest = {}
     transport_series = {}
     for t in canonical_transports:
@@ -890,7 +890,7 @@ def _per_instance_health(instance_ids, window_minutes=60, period_seconds=300):
     # Build one big query batch covering all instances * all metrics.
     # Id format: i{idx}_{key} keeps Ids unique and short. Total queries
     # = N_instances * 6 metrics; 8 brokers + 4 gateways + 1 dcv = 13
-    # instances → 78 queries, well under the 500/req cap.
+    # instances yields 78 queries, well under the 500/req cap.
     queries = []
     id_to_iid = {}
     for idx, iid in enumerate(instance_ids):
@@ -910,10 +910,10 @@ def _per_instance_health(instance_ids, window_minutes=60, period_seconds=300):
             },
             "ReturnData": True,
         })
-        # CWAgent memory — EDH/DCVHighScale namespace. The agent
+        # CWAgent memory -- EDH/DCVHighScale namespace. The agent
         # publishes these with ONLY {InstanceId} (the literal-string
         # ClusterId in `append_dimensions` is silently dropped by CW
-        # Agent — only the built-in ${aws:...} placeholders land as
+        # Agent -- only the built-in ${aws:...} placeholders land as
         # real dimensions). Query with InstanceId alone to match.
         for key, metric_name in (
             ("mem",  "mem_used_percent"),
@@ -1474,7 +1474,7 @@ def _session_path_snapshot(session_uuid: str) -> Dict[str, Any]:
                 authentication_token=session_uuid, is_active=True
             ).first()
         if not _row:
-            out["error"] = f"No active SOCA session matching id={session_uuid}"
+            out["error"] = f"No active EDH session matching id={session_uuid}"
             return out
         # Re-key the output to the canonical SOCA uuid in case caller
         # passed a broker id.
@@ -1501,7 +1501,7 @@ def _session_path_snapshot(session_uuid: str) -> Dict[str, Any]:
             ),
         }
     except Exception as err:
-        out["error"] = f"SOCA DB lookup failed: {err}"
+        out["error"] = f"EDH DB lookup failed: {err}"
         return out
 
     _broker_session_id = out["session"]["broker_session_id"]
@@ -1743,7 +1743,7 @@ def session_path(session_uuid):
 @admin_only
 def session_path_view(session_uuid):
     """Full-page version of the session path drill-down. Linked from the
-    'Pop out' button in the modal — opens in a new browser window so the
+    'Pop out' button in the modal -- opens in a new browser window so the
     operator can keep it alongside the dashboard."""
     snapshot = _session_path_snapshot(session_uuid)
     return render_template(
@@ -2343,7 +2343,7 @@ def _build_pool_snapshot_direct(window_minutes: int = 60, period_seconds: int = 
                 )
             except Exception:  # noqa: BLE001
                 _ready = _ledger_avail = 0
-        # Δ = ledger AVAILABLE rows the broker can't (yet) serve: stale rows
+        # delta = ledger AVAILABLE rows the broker can't (yet) serve: stale rows
         # (warm/zombie) or members mid broker-registration. Admin diagnostic.
         _stale_delta = max(_ledger_avail - _ready, 0)
         _cfg = _entries_by_pool.get(_pid or "", {})

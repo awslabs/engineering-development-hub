@@ -118,7 +118,7 @@ views/admin/cluster_status/dcv_overview.py.
         const clientBody = `
             <div><b>Owner:</b> ${_esc(s.session_owner)}</div>
             <div><b>Type:</b> ${_esc(s.session_type)}</div>
-            <div class="text-muted small">SOCA: <code>${_esc((s.session_uuid || '').slice(0, 12))}...</code></div>
+            <div class="text-muted small">EDH: <code>${_esc((s.session_uuid || '').slice(0, 12))}...</code></div>
             <div class="text-muted small">State: ${_esc(s.session_state)}</div>`;
         const clientCard = stepCard("Client", "ok", "client identity", clientBody, null);
 
@@ -202,7 +202,7 @@ views/admin/cluster_status/dcv_overview.py.
         const meta = `<div class="row g-3">
             <div class="col-md-6">
                 <div class="card"><div class="card-body" style="padding:12px;">
-                    <h6 class="text-muted text-uppercase small mb-2">SOCA</h6>
+                    <h6 class="text-muted text-uppercase small mb-2">EDH</h6>
                     <table class="table table-sm small mb-0">
                         <tr><td>session_uuid</td><td><code>${_esc(s.session_uuid)}</code></td></tr>
                         <tr><td>broker_session_id</td><td><code>${_esc((s.broker_session_id || '-').slice(0, 24))}...</code></td></tr>

@@ -18,14 +18,14 @@ from datetime import datetime, timezone
 import json
 from utils.config import SocaConfig
 from decorators import private_api, feature_flag
-from flask import request
+from flask import request, after_this_request
 from flask_babel import gettext as _
 import re
 import uuid
 import sys
 import os
 from botocore.exceptions import ClientError
-from models import db, TargetNodeSessions
+from models import db, TargetNodeSessions, TargetNodeProfiles
 import target_nodes_cloudformation_builder
 import utils.aws.boto3_wrapper as utils_boto3
 from utils.aws.odcr_helper import create_capacity_reservation
@@ -37,11 +37,16 @@ from utils.cast import SocaCastEngine
 from utils.response import SocaResponse
 from utils.stack_naming import generate_stack_name
 from utils.jinjanizer import SocaJinja2Renderer
+from utils.ssh_public_keys import read_user_public_keys
 from helpers.target_node_software_stacks import TargetNodeSoftwareStacksHelper
 from helpers.base_image_registry import resolve_launch_ami
+from helpers.launch_tenancy import resolve_launch_tenancy, tenancy_can_launch
+from utils.launch_slot_reservations import (
+    release_launch_slot,
+    reserve_launch_slot,
+)
 import base64
 import random
-from pathlib import Path
 import base64
 import re
 
@@ -70,31 +75,6 @@ def parse_user_data_variables(s: str) -> dict:
     return result
 
 
-def get_user_pubkeys(username: str):
-    _ssh_dir = Path(config.Config.USER_HOME) / username / ".ssh"
-    _public_keys = []
-    if not _ssh_dir.exists():
-        logger.error(
-            f"Unable to retrieve pubkey for {username=} because {_ssh_dir} does not exist."
-        )
-        return False
-
-    _pub_files = list(_ssh_dir.glob("*.pub"))
-    if not _pub_files:
-        logger.error(f"No pubkey found for  {username=} under {_ssh_dir}")
-        return False
-
-    for pub_file in _pub_files:
-        try:
-            with pub_file.open("r") as f:
-                content = f.read().strip()
-                _public_keys.append(content)
-        except Exception as e:
-            logger.warning(f"Error reading {pub_file.name}: {e}")
-
-    return _public_keys
-
-
 class CreateTargetNode(Resource):
     @private_api
     @feature_flag(flag_name="TARGET_NODES", mode="api")
@@ -115,7 +95,7 @@ class CreateTargetNode(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: john.doe
           - name: X-EDH-TOKEN
             in: header
@@ -123,7 +103,7 @@ class CreateTargetNode(Resource):
               type: string
               minLength: 1
             required: true
-            description: Authentication token for the SOCA user
+            description: Authentication token for the EDH user
             example: abc123token
         requestBody:
           required: true
@@ -236,7 +216,7 @@ class CreateTargetNode(Resource):
 
             if not args["session_name"]:
                 return SocaError.CLIENT_MISSING_PARAMETER(
-                    helper="session_name",
+                    parameter="session_name",
                 ).as_flask()
             else:
                 _session_name = re.sub(
@@ -296,7 +276,7 @@ class CreateTargetNode(Resource):
                 return SocaError.VIRTUAL_DESKTOP_LAUNCH_ERROR(
                     session_number=_session_name,
                     session_owner=_user,
-                    helper="Unable to query SSM for this SOCA environment",
+                    helper="Unable to query SSM for this EDH environment",
                 ).as_flask()
 
             _stack_name = generate_stack_name(
@@ -322,11 +302,43 @@ class CreateTargetNode(Resource):
 
             if _find_active_target_nodes_sessions >= _max_session_count:
                 return SocaError.GENERIC_ERROR(
-                    helper=f"User already has {_find_active_target_nodes_sessions} target nodes. Delete one of contact SOCA admin to increase the quota."
+                    helper=f"User already has {_find_active_target_nodes_sessions} target nodes. Delete one, or contact an administrator to increase the quota."
                 ).as_flask()
 
-            # Get all public key for the user
-            _user_public_keys = get_user_pubkeys(username=_user)  # return a list
+            # The count above cannot see the launches already past it, so hold a
+            # slot for this one before any EC2 call and free it when the request
+            # ends, whichever way it ends.
+            _slot = reserve_launch_slot(
+                owner=_user,
+                resource="target_node",
+                limit=_max_session_count,
+                session_uuid=_session_uuid,
+                count_active=lambda: TargetNodeSessions.query.filter(
+                    TargetNodeSessions.is_active == True,
+                    TargetNodeSessions.session_owner == _user,
+                ).count(),
+            )
+            if _slot.get("success") is False:
+                return SocaError.GENERIC_ERROR(
+                    helper=f"{_slot.get('message')} Delete one, or contact an administrator to increase the quota."
+                ).as_flask()
+
+            @after_this_request
+            def _release_launch_slot(response):
+                release_launch_slot(session_uuid=_session_uuid)
+                return response
+
+            # The user's public keys, read safely (own regular files only, no symlinks) and
+            # validated: each one is rebuilt as "<type> <base64> [comment]", so it carries no
+            # shell syntax into the user data template, quoted or not.
+            _read_public_keys = read_user_public_keys(
+                username=_user, home_root=config.Config.USER_HOME
+            )
+            if _read_public_keys.get("success") is False:
+                return SocaError.GENERIC_ERROR(
+                    helper=f"Unable to read your SSH public keys: {_read_public_keys.get('message')}"
+                ).as_flask()
+            _user_public_keys = _read_public_keys.get("message")
 
             if args["software_stack_id"] is None:
                 return SocaError.CLIENT_MISSING_PARAMETER(
@@ -353,6 +365,26 @@ class CreateTargetNode(Resource):
             else:
                 return SocaError.GENERIC_ERROR(
                     helper=f"Unable to get Software Stack Info: {_get_software_stack_info.get('message')}",
+                ).as_flask()
+
+            # The software stack pins tenancy; downstream reads args["tenancy"].
+            args["tenancy"] = resolve_launch_tenancy(
+                requested_tenancy=args.get("tenancy"),
+                software_stack_tenancy=_software_stack_info.get("launch_tenancy"),
+                base_os=_software_stack_info.get("os_family"),
+            )
+
+            # host tenancy needs a host_id no launch path supplies.
+            if not tenancy_can_launch(tenancy=args["tenancy"]):
+                return SocaError.VIRTUAL_DESKTOP_LAUNCH_ERROR(
+                    session_number=_session_uuid,
+                    session_owner=_user,
+                    helper=(
+                        f"Software stack {_software_stack_info.get('stack_name')!r} is "
+                        f"pinned to {args['tenancy']} tenancy, which EDH cannot launch "
+                        f"onto. Ask your administrator to set the stack to default or "
+                        f"dedicated tenancy."
+                    ),
                 ).as_flask()
 
             _check_disk_size = SocaCastEngine(args["disk_size"]).cast_as(
@@ -395,6 +427,52 @@ class CreateTargetNode(Resource):
                 .get("message")
             )
 
+            _stack_profile = TargetNodeProfiles.query.filter(
+                TargetNodeProfiles.id
+                == _software_stack_info.get("target_node_profile_id"),
+                TargetNodeProfiles.is_active == True,
+            ).first()
+            if not _stack_profile:
+                return SocaError.GENERIC_ERROR(
+                    helper="Unable to retrieve the profile for this software stack"
+                ).as_flask()
+
+            _profile_subnets = [
+                _subnet.strip()
+                for _subnet in (_stack_profile.allowed_subnet_ids or "").split(",")
+                if _subnet.strip()
+            ]
+
+            if args["subnet_id"] == "auto":
+                _candidate_subnets = [
+                    _subnet
+                    for _subnet in _soca_private_subnets
+                    if _subnet in _profile_subnets
+                ]
+            else:
+                _candidate_subnets = [args["subnet_id"]]
+
+            if not _candidate_subnets:
+                return SocaError.GENERIC_ERROR(
+                    helper="No subnet allowed for this software stack is available on this cluster"
+                ).as_flask()
+
+            # Authorization runs before any capacity reservation or dry-run, so a
+            # refused request never reserves EC2 capacity.
+            _get_software_stack_permissions = _get_software_stack.validate(
+                instance_type=instance_type,
+                root_size=args["disk_size"],
+                subnet_id=_candidate_subnets[0],
+                session_owner=_user,
+                project=args.get("project"),
+            )
+            if _get_software_stack_permissions.get("success") is False:
+                return SocaError.VIRTUAL_DESKTOP_LAUNCH_ERROR(
+                    session_number=_session_name,
+                    session_owner=_user,
+                    helper=_get_software_stack_permissions.get("message"),
+                ).as_flask()
+
             if (
                 SocaConfig(key="/configuration/FeatureFlags/EnableCapacityReservation")
                 .get_value(return_as=bool)
@@ -407,11 +485,9 @@ class CreateTargetNode(Resource):
 
                 if args["subnet_id"] == "auto":
                     logger.info(
-                        f"subnet_id is 'auto' and capacity reservation check is not enabled, SOCA will pick a random subnet from {_soca_private_subnets}"
+                        f"subnet_id is 'auto' and capacity reservation check is not enabled, EDH will pick a random subnet from {_candidate_subnets}"
                     )
-                    _selected_subnet = random.choice(_soca_private_subnets)
-                else:
-                    _selected_subnet = args["subnet_id"]
+                _selected_subnet = random.choice(_candidate_subnets)
 
                 logger.info(f"Selected Subnet: {_selected_subnet}")
 
@@ -450,10 +526,10 @@ class CreateTargetNode(Resource):
 
                 else:
                     logger.info(
-                        "subnet_id is 'auto'. SOCA will try pick a random subnet and cycle through others subnet id until capacity is available"
+                        "subnet_id is 'auto'. EDH will try pick a random subnet and cycle through others subnet id until capacity is available"
                     )
-                    random.shuffle(_soca_private_subnets)
-                    for _subnet_id in _soca_private_subnets:
+                    random.shuffle(_candidate_subnets)
+                    for _subnet_id in _candidate_subnets:
                         logger.info(
                             f"Requesting ODCR for {args.get('instance_type')}, instance_count=1, capacity_reservation_name={_stack_name}, subnet_id={_subnet_id}, {_ami_id}"
                         )
@@ -484,7 +560,7 @@ class CreateTargetNode(Resource):
 
             if _selected_subnet is None:
                 return SocaError.GENERIC_ERROR(
-                    helper=f"Unable to find available capacity in all subnets provided {_soca_private_subnets}. Try again later."
+                    helper=f"Unable to find available capacity in all subnets provided {_candidate_subnets}. Try again later."
                 ).as_flask()
 
             # Validate Software Stack Permissions
@@ -519,22 +595,6 @@ class CreateTargetNode(Resource):
                 f"Retrieve extra  user data variable {_extra_user_data_variables=}"
             )
 
-            # Validate Software Stack Permissions
-            _get_software_stack_permissions = _get_software_stack.validate(
-                instance_type=instance_type,
-                root_size=args["disk_size"],
-                subnet_id=_selected_subnet,
-                session_owner=_user,
-                project=args.get("project"),
-            )
-
-            if _get_software_stack_permissions.get("success") is False:
-                return SocaError.VIRTUAL_DESKTOP_LAUNCH_ERROR(
-                    session_number=_session_name,
-                    session_owner=_user,
-                    helper=_get_software_stack_permissions.get("message"),
-                ).as_flask()
-
             logger.debug(f"Retrieved associated {_decoded_user_data_template}")
 
             # Must add the variable specific to the software stack
@@ -544,7 +604,13 @@ class CreateTargetNode(Resource):
                 "EDH_USER_PUBLIC_KEYS": _user_public_keys,  # default
             }
 
-            logger.info(f"{_user_data_variables=} requested for target node")
+            # Names only: values come from the user and the software stack and are not logged.
+            logger.info(
+                "User data variables for target node %s: %s (%s public key(s))",
+                _session_name,
+                sorted(_user_data_variables),
+                len(_user_public_keys),
+            )
 
             get_user_data = SocaJinja2Renderer().from_string(
                 data=_decoded_user_data_template, variables=_user_data_variables

@@ -31,6 +31,7 @@
                       <br>
 
                   </div>
+                  {% if show_password_form|default(true) %}
                   <form class="user" method="post" action="/auth">
                     <div class="form-group">
                       <input type="text" required class="form-control form-control-user" id="user" name="user" aria-describedby="user" placeholder="{{ _("Username") }}">
@@ -47,6 +48,12 @@
                         <button type="submit" class="btn btn-primary btn-block">{{ _("Login") }}</button>
                     </div>
                   </form>
+                  {% endif %}
+                  {% if sso_signout_url %}
+                    <div align="center">
+                      <a href="{{ sso_signout_url }}" class="btn btn-primary btn-block">{{ _("Sign out and try another account") }}</a>
+                    </div>
+                  {% endif %}
                   {% if custom_links %}
                    <hr>
                     {% for link in custom_links %}

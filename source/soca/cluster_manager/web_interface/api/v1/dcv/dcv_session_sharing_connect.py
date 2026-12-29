@@ -20,8 +20,9 @@ Routes:
 import logging
 import uuid
 
-from flask import redirect, request, session
+from flask import redirect, request
 from flask_restful import Resource
+from utils.session_authz import is_session_admin, request_actor
 
 from decorators import private_api
 from utils.response import SocaResponse
@@ -48,6 +49,42 @@ def _get_grant_service():
     return dcv_session_sharing_store.get_grant_service()
 
 
+def _grant_is_usable(grant) -> bool:
+    """
+    Whether a grant may still mint a connection, checked at use time.
+
+    Only the expiry Lambda moves a grant out of ACTIVE, and it runs every 15
+    minutes and can defer, so status alone keeps an expired share usable.
+    Fails closed: a missing or unparseable expires_at is not usable.
+    """
+    from datetime import datetime, timezone
+
+    if not grant or grant.get("status") != "ACTIVE":
+        return False
+    _expires_at = grant.get("expires_at")
+    if not _expires_at:
+        return False
+    # fromisoformat() only accepts a trailing Z from Python 3.11 on, so
+    # normalize it or a valid UTC timestamp reads as unparseable and a live
+    # grant is refused.
+    try:
+        _expires_raw = (
+            f"{_expires_at[:-1]}+00:00" if _expires_at.endswith("Z") else _expires_at
+        )
+        _expires_dt = datetime.fromisoformat(_expires_raw)
+    except (AttributeError, TypeError, ValueError):
+        return False
+    if _expires_dt.tzinfo is None:
+        _expires_dt = _expires_dt.replace(tzinfo=timezone.utc)
+    return _expires_dt > datetime.now(timezone.utc)
+
+
+def _sharing_enabled() -> bool:
+    """Runtime cluster kill switch for session sharing."""
+    from helpers import dcv_session_sharing_store
+    return dcv_session_sharing_store.is_enabled()
+
+
 def _get_broker_client():
     from utils.dcv_broker_client import DcvBrokerClient
     return DcvBrokerClient()
@@ -58,11 +95,26 @@ def _get_frontend_nlb():
     # host the owner-connect path uses. Do NOT use /configuration/NLBLoadBalancerDNSName
     # -- that is the general web NLB and does not serve the DCV web client, so a
     # redirect there yields a blank/spinning tab.
-    from utils.config import SocaConfig
+    from utils.dcv_gateway_host import get_dcv_gateway_host
     try:
-        return SocaConfig(key="/dcv/frontend_nlb_dns").get_value().message or ""
+        return get_dcv_gateway_host().message or ""
     except Exception:
         return ""
+
+
+def _allowed_sharing_modes(default: list) -> list:
+    """The cluster's allowed_sharing_modes, `default` when unset, [] when unreadable."""
+    from utils.config import SocaConfig
+    try:
+        _raw = SocaConfig(
+            key="/configuration/dcv/session_sharing/allowed_sharing_modes"
+        ).get_value().message
+        if not _raw:
+            return list(default)
+        _parsed = SocaCastEngine(_raw).as_json()
+        return list(_parsed.message or []) if _parsed.success else []
+    except Exception:
+        return []
 
 
 def _link_mode_enabled() -> bool:
@@ -71,18 +123,12 @@ def _link_mode_enabled() -> bool:
     DCV token in a URL (admin opt-in); it is OFF unless the cluster admin adds
     'link' to allowed_sharing_modes.
     """
-    from utils.config import SocaConfig
-    try:
-        _raw = SocaConfig(
-            key="/configuration/dcv/session_sharing/allowed_sharing_modes"
-        ).get_value().message
-        if not _raw:
-            return False
-        _parsed = SocaCastEngine(_raw).as_json()
-        _modes = _parsed.message if _parsed.success else []
-        return "link" in (_modes or [])
-    except Exception:
-        return False
+    return "link" in _allowed_sharing_modes(default=[])
+
+
+def _secure_mode_enabled() -> bool:
+    """True when the cluster allows 'secure' (nonce) sharing, the default."""
+    return "secure" in _allowed_sharing_modes(default=["none", "secure"])
 
 
 class DcvSessionSharingConnect(Resource):
@@ -149,6 +195,17 @@ class DcvSessionSharingConnect(Resource):
           '503':
             description: Cache (Valkey) not available
         """
+        if not _sharing_enabled():
+            return SocaError.GENERIC_ERROR(
+                helper="Session sharing not enabled", status_code=503
+            ).as_flask()
+
+        if not _secure_mode_enabled():
+            return SocaError.GENERIC_ERROR(
+                helper="Secure sharing is not enabled for this cluster",
+                status_code=403,
+            ).as_flask()
+
         cache = _get_cache_client()
         if not cache or not cache.is_enabled().success:
             return SocaError.GENERIC_ERROR(
@@ -163,16 +220,17 @@ class DcvSessionSharingConnect(Resource):
                 helper="grant_id is required", status_code=400
             ).as_flask()
 
-        # Verify grant exists and user is the guest
+        # Verify grant exists, has not expired, and user is the guest
         svc = _get_grant_service()
-        grant = svc.get_grant(grant_id) if svc else None
-        if not grant or grant.get("status") != "ACTIVE":
+        grant = svc.get_grant(grant_id=grant_id) if svc else None
+        if not _grant_is_usable(grant=grant):
             return SocaError.GENERIC_ERROR(
-                helper=f"Grant {grant_id} not found or inactive", status_code=404
+                helper=f"Grant {grant_id} not found, inactive or expired",
+                status_code=404,
             ).as_flask()
 
-        username = session.get("user", "")
-        if grant.get("guest_username") != username:
+        username = request_actor()
+        if not username or grant.get("guest_username") != username:
             return SocaError.GENERIC_ERROR(
                 helper="Not authorized for this grant", status_code=403
             ).as_flask()
@@ -243,6 +301,17 @@ class DcvSessionSharingConnectNonce(Resource):
           '503':
             description: Cache or broker unavailable
         """
+        if not _sharing_enabled():
+            return SocaError.GENERIC_ERROR(
+                helper="Session sharing not enabled", status_code=503
+            ).as_flask()
+
+        if not _secure_mode_enabled():
+            return SocaError.GENERIC_ERROR(
+                helper="Secure sharing is not enabled for this cluster",
+                status_code=403,
+            ).as_flask()
+
         cache = _get_cache_client()
         if not cache or not cache.is_enabled().success:
             return SocaError.GENERIC_ERROR(
@@ -274,8 +343,8 @@ class DcvSessionSharingConnectNonce(Resource):
         # a different logged-in user -- or by an unauthenticated browser (empty
         # user) -- is denied (403) and the nonce is NOT consumed, so it remains
         # usable by the real guest until its own TTL expires.
-        current_user = session.get("user", "")
-        if current_user != payload.get("guest_username"):
+        current_user = request_actor()
+        if not current_user or current_user != payload.get("guest_username"):
             logger.warning(
                 "nonce consume rejected: authenticated user %r != grant guest %r",
                 current_user, payload.get("guest_username"),
@@ -283,6 +352,20 @@ class DcvSessionSharingConnectNonce(Resource):
             return SocaError.GENERIC_ERROR(
                 helper="This share link is not valid for your account",
                 status_code=403,
+            ).as_flask()
+
+        # Re-read the grant: the nonce carries a snapshot, so a share revoked
+        # or expired inside its TTL would otherwise still mint a token. Checked
+        # before the nonce is consumed so a refusal does not burn it.
+        _svc_check = _get_grant_service()
+        _grant = (
+            _svc_check.get_grant(grant_id=payload.get("grant_id"))
+            if _svc_check and payload.get("grant_id")
+            else None
+        )
+        if not _grant_is_usable(grant=_grant):
+            return SocaError.GENERIC_ERROR(
+                helper="This share is no longer active", status_code=403
             ).as_flask()
 
         # Identity verified -- consume now. cache.delete() reports success only
@@ -403,6 +486,11 @@ class DcvSessionSharingLink(Resource):
           '503':
             description: Broker unavailable
         """
+        if not _sharing_enabled():
+            return SocaError.GENERIC_ERROR(
+                helper="Session sharing not enabled", status_code=503
+            ).as_flask()
+
         data = request.get_json(force=True)
         grant_id = data.get("grant_id")
         if not Validators.is_string_not_empty(grant_id):
@@ -411,18 +499,19 @@ class DcvSessionSharingLink(Resource):
             ).as_flask()
 
         svc = _get_grant_service()
-        grant = svc.get_grant(grant_id) if svc else None
-        if not grant or grant.get("status") != "ACTIVE":
+        grant = svc.get_grant(grant_id=grant_id) if svc else None
+        if not _grant_is_usable(grant=grant):
             return SocaError.GENERIC_ERROR(
-                helper=f"Grant {grant_id} not found or inactive", status_code=404
+                helper=f"Grant {grant_id} not found, inactive or expired",
+                status_code=404,
             ).as_flask()
 
         # Authorization: only the grant's guest (or a cluster admin) may mint a
         # connection link for it -- otherwise any authenticated user could
         # extract a DCV token for any active grant by supplying its id.
-        username = session.get("user", "")
-        is_admin = session.get("sudoers", False) is True
-        if not is_admin and grant.get("guest_username") != username:
+        username = request_actor()
+        _is_guest = bool(username) and grant.get("guest_username") == username
+        if not _is_guest and not is_session_admin(user=username):
             return SocaError.GENERIC_ERROR(
                 helper="Not authorized for this grant", status_code=403
             ).as_flask()

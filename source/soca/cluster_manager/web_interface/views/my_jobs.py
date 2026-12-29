@@ -12,6 +12,8 @@
 ######################################################################################################################
 
 import logging
+import os
+from urllib.parse import urlencode
 import config
 from flask import render_template, Blueprint, request, redirect, session, flash
 from flask_babel import gettext as _
@@ -20,10 +22,13 @@ from utils.datamodels.hpc.scheduler import get_schedulers
 from utils.http_client import SocaHttpClient
 from utils.config import SocaConfig
 from utils.cast import SocaCastEngine
+from utils.validators import Validators
 from utils.response import SocaResponse
 from utils.error import SocaError
 from utils.hpc.job_scope import resolve_job_scope
 from utils.datamodels.hpc.job_scope_result import SocaJobScopeResult
+from utils.user_filesystems_acls import Permissions
+from views.file_explorer import _open_authorized_file, encrypt
 from models import Projects
 from extensions import db
 
@@ -51,6 +56,51 @@ def _get_project_peers(caller: str) -> set:
         )
     _peers.add(caller)
     return _peers
+
+
+LISTING_DROPPED_KEYS = (
+    "pbs_variable_list",
+    "pbs_resource_list",
+    "pbs_submit_arguments",
+    "pbs_schedselect",
+    "pbs_argument_list",
+    "pbs_executable",
+)
+
+OUTPUT_STREAMS = {"output": "job_output_log_path", "error": "job_error_log_path"}
+
+
+def _listing_row(job: dict) -> dict:
+    """A job as the listing needs it; Job Info fetches the full record."""
+    _row = {k: v for k, v in job.items() if k not in LISTING_DROPPED_KEYS}
+    _sched = job.get("job_scheduler_info") or {}
+    _row["job_scheduler_info"] = {
+        "identifier": _sched.get("identifier"),
+        "provider": _sched.get("provider"),
+    }
+    return _row
+
+
+def _fetch_job(scheduler_id: str, job_id: str) -> dict | None:
+    """Full record for one job, finished or not, through the scope-enforcing API."""
+    _resp = SocaHttpClient(
+        endpoint="/api/scheduler/job",
+        headers={"X-EDH-USER": session.get("user", "unknown-user"), "X-EDH-TOKEN": session.get("api_key", "")},
+    ).get(
+        params={
+            "job_id": job_id,
+            "scheduler_id": scheduler_id,
+            "serialize": "true",
+            "include_finished": "true",
+        }
+    )
+    if _resp.get("success") is not True:
+        logger.error(f"Unable to retrieve job {job_id}: {_resp.get('message')}")
+        return None
+    _jobs = _resp.get("message") or []
+    if not Validators.is_list_not_empty(value=_jobs):
+        return None
+    return next((j for j in _jobs if f"{j.get('job_id')}" == f"{job_id}"), None)
 
 
 def _scoped_job_payload() -> dict:
@@ -128,6 +178,7 @@ def _scoped_job_payload() -> dict:
         # Defense-in-depth: enforce the resolved visibility ceiling on returned jobs
         if _allowed_owners is not None:
             _jobs = [j for j in _jobs if j.get("job_owner") in _allowed_owners]
+        _jobs = [_listing_row(job=j) for j in _jobs]
         _payload.update(
             {
                 "success": True,
@@ -181,12 +232,65 @@ def data():
     return SocaResponse(success=True, message=_payload).as_flask()
 
 
-@my_jobs.route("/my_jobs/delete", methods=["GET"])
+@my_jobs.route("/my_jobs/job", methods=["GET"])
+@login_required
+@feature_flag(flag_name="HPC", mode="view")
+def job_info():
+    _job = _fetch_job(
+        scheduler_id=request.args.get("scheduler_id", ""),
+        job_id=request.args.get("job_id", ""),
+    )
+    if _job is None:
+        return SocaError.GENERIC_ERROR(helper="Job not found").as_flask()
+    if _job.get("job_owner") != session.get("user"):
+        _job = _listing_row(job=_job)
+    return SocaResponse(success=True, message=_job).as_flask()
+
+
+@my_jobs.route("/my_jobs/output", methods=["GET"])
+@login_required
+@feature_flag(flag_name="HPC", mode="view")
+def job_output():
+    _stream = request.args.get("stream", "output")
+    _job_id = request.args.get("job_id", "")
+    if _stream not in OUTPUT_STREAMS:
+        flash(_("Unknown output stream"), "error")
+        return redirect("/my_jobs")
+
+    _job = _fetch_job(
+        scheduler_id=request.args.get("scheduler_id", ""), job_id=_job_id
+    )
+    _path = (_job or {}).get(OUTPUT_STREAMS[_stream])
+    if not _path:
+        flash(_("No output file recorded for job {job_id}").format(job_id=_job_id), "error")
+        return redirect("/my_jobs")
+
+    _opened = _open_authorized_file(
+        file_path=_path, user=session.get("user", ""), permissions=Permissions.READ
+    )
+    if not _opened["success"]:
+        flash(_("Output not available yet for job {job_id}").format(job_id=_job_id), "error")
+        return redirect("/my_jobs")
+    os.close(_opened["fd"])
+
+    _uid = encrypt(file_path=_opened["real_path"], file_size=_opened["stat"].st_size)
+    if _uid.get("success") is not True:
+        flash(_("Unable to open output for job {job_id}").format(job_id=_job_id), "error")
+        return redirect("/my_jobs")
+    return redirect(
+        "/file_explorer/tail/view?"
+        + urlencode({"uid": _uid["message"], "name": os.path.basename(_opened["real_path"])})
+    )
+
+
+# POST (with CSRF token, enforced by CSRFProtect): a state-changing GET could be triggered
+# by a link or an image on another site.
+@my_jobs.route("/my_jobs/delete", methods=["POST"])
 @login_required
 @feature_flag(flag_name="HPC", mode="view")
 def delete_job():
-    _job_id = request.args.get("job_id", "")
-    _scheduler_id = request.args.get("scheduler_id", "")
+    _job_id = request.form.get("job_id", "")
+    _scheduler_id = request.form.get("scheduler_id", "")
     if not _job_id or not _scheduler_id:
         flash(_("scheduler_id and job_id must be specified"))
         return redirect("/my_jobs")

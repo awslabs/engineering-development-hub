@@ -16,22 +16,11 @@ function install_dcv_session_manager_agent () {
 
   if ! verify_package_installed "nice-dcv-session-manager-agent"; then
 
-    {% if context.get("/job/BaseOS") == "amazonlinux2" %}
-      {% set SM_AGENT_OS = "al2" %}
-    {% elif context.get("/job/BaseOS") == "amazonlinux2023" %}
-      {% set SM_AGENT_OS = "al2023" %}
-    {% elif context.get("/job/BaseOS") in ("rhel7", "centos7") %}
-      {% set SM_AGENT_OS = "al2" %}
-    {% elif context.get("/job/BaseOS") in ("rhel8", "rocky8") %}
-      {% set SM_AGENT_OS = "el8" %}
-    {% elif context.get("/job/BaseOS") in ("rhel9", "rocky9") %}
-      {% set SM_AGENT_OS = "el9" %}
-    {% elif context.get("/job/BaseOS") == "ubuntu2204" %}
-      {% set SM_AGENT_OS = "ubuntu2204" %}
-    {% elif context.get("/job/BaseOS") == "ubuntu2404" %}
-      {% set SM_AGENT_OS = "ubuntu2404" %}
-    {% else %}
-      exit_fail "Unrecognized Base OS for DCV SM Agent"
+    {% set _dcv_base_os = context.get("/job/BaseOS") %}
+    {% set SM_AGENT_OS = context.get("/system/dcv/family_map/session_manager_agent/" ~ _dcv_base_os)
+                         or context.get("/system/dcv/family_map/default/" ~ _dcv_base_os) %}
+    {% if not SM_AGENT_OS %}
+      exit_fail "No DCV package family mapped for base OS {{ _dcv_base_os }}. Add it under system.dcv.family_map.default in default_config.yml"
     {% endif %}
 
     if [[ ${MACHINE} == "x86_64" ]]; then
@@ -44,18 +33,25 @@ function install_dcv_session_manager_agent () {
       exit_fail "Unrecognized machine type for DCV SM Agent: ${MACHINE}"
     fi
 
+    if [[ -z "${SM_AGENT_URL}" ]]; then
+      exit_fail "No DCV SM Agent artifact configured at system.dcv.session_manager_agent.{{ SM_AGENT_OS }}.${MACHINE} (base OS {{ _dcv_base_os }})"
+    fi
+
     log_info "Downloading DCV SM Agent from ${SM_AGENT_URL}"
 
-    {% if context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+    {% set _dcv_format = context.get("/system/dcv/family_format/" ~ SM_AGENT_OS) %}
+    {% if _dcv_format == "deb" %}
         file_download --download-url="${SM_AGENT_URL}" --save-as="nice-dcv-session-manager-agent.deb" --sha256-checksum="${SM_AGENT_HASH}"
         if ! packages_install_file ./nice-dcv-session-manager-agent.deb; then
             exit_fail "Unable to install DCV Session Manager Agent. See logs for details"
         fi
-    {% else %}
+    {% elif _dcv_format == "rpm" %}
         file_download --download-url="${SM_AGENT_URL}" --save-as="nice-dcv-session-manager-agent.rpm" --sha256-checksum="${SM_AGENT_HASH}"
         if ! packages_install_file ./nice-dcv-session-manager-agent.rpm; then
             exit_fail "Unable to install DCV Session Manager Agent. See logs for details"
         fi
+    {% else %}
+        exit_fail "No packaging format for DCV family {{ SM_AGENT_OS }}. Add it under system.dcv.family_format in default_config.yml"
     {% endif %}
 
   else
@@ -68,7 +64,7 @@ function install_dcv_session_manager_agent () {
   local DCV_SESSION_OWNER="${EDH_DCV_SESSION_OWNER}"
   local EDH_CLUSTER_ID="{{ context.get("/configuration/ClusterId") }}"
 
-  # Configure agent (DCV 2025.0 SM Agent expects TOML 0.1 schema with
+  # Configure agent (the SM Agent expects TOML 0.1 schema with
   # quoted strings; tags are read from per-key files in tags_folder, not from
   # agent.conf).
   local TIMESTAMP=$(date +%s)

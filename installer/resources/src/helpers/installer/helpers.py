@@ -144,11 +144,7 @@ def report_installer_tree_integrity(release_root: str) -> None:
     _result = verify_installer_tree(release_root=release_root)
 
     if _result["status"] == "no_baseline":
-        logger.debug(
-            "No installer integrity manifest present; skipping installer-tree "
-            "verification. This is expected when installing from a source "
-            "checkout rather than a published release."
-        )
+        logger.debug("No installer integrity manifest; installer-tree verification skipped")
         return
 
     if _result["status"] == "verified":
@@ -161,8 +157,7 @@ def report_installer_tree_integrity(release_root: str) -> None:
     logger.warning(
         f"Installer tree DEVIATES from the shipped manifest "
         f"(build_id={_result['build_id']}): "
-        f"{len(_result['modified'])} modified, {len(_result['missing'])} missing. "
-        f"This install will deploy code that differs from the published release."
+        f"{len(_result['modified'])} modified, {len(_result['missing'])} missing"
     )
     for _relative_path in _result["modified"]:
         logger.warning(f"  modified: {_relative_path}")
@@ -171,28 +166,7 @@ def report_installer_tree_integrity(release_root: str) -> None:
 
 
 def generate_dev_manifest_if_needed(source_soca_directory: str, repo_root: str):
-    # Without this the manifest is only ever produced by the full release path,
-    # so no development cluster would carry one, `edhctl support verify` would
-    # no-op, and the entire code path would rot between release cycles.
-    #
-    # A release manifest is authoritative and left untouched. A *dev* manifest
-    # is always regenerated: it describes whichever tree it was generated from,
-    # so reusing a stale one left behind by an earlier install of a different
-    # tree would silently validate against the wrong baseline.
-    #
-    # HONEST LIMITATION: a dev manifest is a SELF-BASELINE. It matches the tree
-    # it was generated from, so it detects post-install drift but cannot detect
-    # workstation-side modification -- the same flaw that disqualified
-    # soca.tar.gz as a baseline. For dev builds, build-time provenance rests on
-    # build_type + git_dirty + commit SHA, not on hash verification.
-    # Failure to produce a diagnostic must never abort an install. Only
-    # deviations FOUND by a check are subject to the fatality knob.
-    #
-    # The WHOLE body is guarded, and on Exception rather than OSError. This runs
-    # immediately before make_archive() on both installer paths, so anything that
-    # escapes takes the deployment with it -- and the two riskiest calls are the
-    # module load, which imports and execs a file off disk, and read_manifest,
-    # which parses JSON. Neither raises OSError for the failures that matter.
+    # Guarded on Exception: a diagnostic must never abort the install.
     try:
         _integrity = _load_soca_util(
             module_name="integrity_manifest", repo_root=Path(repo_root)
@@ -218,15 +192,10 @@ def generate_dev_manifest_if_needed(source_soca_directory: str, repo_root: str):
         logger.info(
             f"Generated dev integrity manifest: "
             f"{len(_manifest['files'])} files, "
-            f"build_id={_manifest['build_id']} "
-            f"(self-baseline -- detects post-install drift only)"
+            f"build_id={_manifest['build_id']}"
         )
     except Exception as _err:
-        logger.warning(
-            f"Could not generate the dev integrity manifest ({_err}). "
-            f"Install continues; `edhctl support verify` will report no "
-            f"baseline on this cluster."
-        )
+        logger.warning(f"Dev integrity manifest not generated: {_err}")
 
 
 class CustomFormatter(logging.Formatter):
@@ -648,6 +617,44 @@ def existing_vpc_subnet_requirement(deployment_mode: Any) -> tuple:
     return EXISTING_VPC_MIN_SUBNETS["public"], "2 public + 2 private"
 
 
+def ipv6_shortfall_reason(ipv6_subnet_count: Any, min_subnets: Any) -> str:
+    """
+    Why a VPC cannot host an IPv6 cluster, or an empty string when it can.
+
+    Rendered beside a disabled choice as the whole explanation, so none at all
+    reads as that rather than as a count, and a partial count names what is
+    still needed.
+    """
+    _have: int = int(ipv6_subnet_count or 0)
+    _need: int = int(min_subnets or 0)
+    if _have >= _need:
+        return ""
+
+    if _have == 0:
+        return "no IPv6 CIDRs configured"
+
+    return f"needs {_need} subnets with an IPv6 CIDR, has {_have}"
+
+
+def subnets_missing_ipv6(selected_subnets: Any, ipv6_by_subnet_id: Any) -> list:
+    """
+    Subnet IDs among selected_subnets that have no associated IPv6 CIDR.
+
+    selected_subnets holds "subnet-id,az" values, or bare IDs before the AZ is
+    enriched. A subnet absent from ipv6_by_subnet_id counts as missing, because
+    the lookup is built from the VPC's own subnets.
+    """
+    _missing: list = []
+    for _entry in selected_subnets or []:
+        _subnet_id: str = str(_entry).split(",")[0].strip()
+        if not _subnet_id:
+            continue
+        if not (ipv6_by_subnet_id or {}).get(_subnet_id):
+            _missing.append(_subnet_id)
+
+    return _missing
+
+
 def supplied_subnets_error(
     deployment_mode: Any, public_subnets: Any, private_subnets: Any
 ) -> Optional[str]:
@@ -783,8 +790,14 @@ def get_ami_mapping() -> dict:
         sys.exit(1)
 
     for filepath in sorted(region_map_dir.glob("*.yaml")):
+        # macOS AppleDouble sidecars (._name) are not region maps.
+        if filepath.name.startswith("."):
+            continue
         try:
-            data = yaml.safe_load(filepath.read_text())
+            data = yaml.safe_load(filepath.read_text(encoding="utf-8"))
+        except UnicodeDecodeError as err:
+            logger.error(f"{filepath} is not UTF-8: {err}")
+            sys.exit(1)
         except (ScannerError, FileNotFoundError) as err:
             logger.warning(f"Skipping {filepath.name}: {err}")
             continue
@@ -896,12 +909,16 @@ def get_install_properties(
 
     for _path in _paths:
         try:
-            with open(_path, "r") as config_file:
+            with open(_path, "r", encoding="utf-8") as config_file:
                 _layer = yaml.safe_load(config_file)
         # YAMLError, not ScannerError: an unclosed flow sequence raises
         # ParserError, which ScannerError does not catch.
         except yaml.YAMLError as _err:
             logger.error(f"{_path} is not a valid YAML file. Verify syntax, {_err}")
+            sys.exit(1)
+        # PyYAML does not wrap a stream decode failure, so this arrives raw.
+        except UnicodeDecodeError as _err:
+            logger.error(f"{_path} is not UTF-8: {_err}")
             sys.exit(1)
         except FileNotFoundError:
             logger.error(
@@ -1156,36 +1173,103 @@ def check_prefix_list(ec2_client: boto3.client, prefix_list_id: str) -> dict | N
         return _pl
 
 
+def _acm_summary_to_entry(cert: dict) -> dict[str, Any]:
+    """Map an ACM CertificateSummary (list_certificates) to our entry shape."""
+    return {
+        "domain_name": cert.get("DomainName", ""),
+        "certificate_arn": cert["CertificateArn"],
+        "type": cert.get("Type", ""),
+        "export_option": cert.get("ExportOption", ""),
+        "sans": list(cert.get("SubjectAlternativeNameSummaries", []) or []),
+        "not_after": cert.get("NotAfter"),
+        "in_use": bool(cert.get("InUse", False)),
+    }
+
+
+def _acm_detail_to_entry(cert: dict) -> dict[str, Any]:
+    """Map an ACM CertificateDetail (describe_certificate) to our entry shape."""
+    return {
+        "domain_name": cert.get("DomainName", ""),
+        "certificate_arn": cert["CertificateArn"],
+        "type": cert.get("Type", ""),
+        # DescribeCertificate reports export under Options, not as a top-level key.
+        "export_option": (cert.get("Options", {}) or {}).get("Export", ""),
+        "sans": list(cert.get("SubjectAlternativeNames", []) or []),
+        "not_after": cert.get("NotAfter"),
+        "in_use": bool(cert.get("InUseBy")),
+    }
+
+
+def ensure_config_path(root: dict, *keys: str) -> dict:
+    """Return root[keys[0]][keys[1]]..., creating any missing level as a dict.
+
+    Not a chain of setdefault() calls on purpose: a config file can carry a key with
+    no body (`dcv:` alone), which yaml loads as None. setdefault() returns that None
+    and the next setdefault() in the chain raises AttributeError. Anything that is not
+    a mapping is replaced, because a scalar at an intermediate level cannot hold the
+    keys the installer is about to write.
+    """
+    _node = root
+    for _key in keys:
+        _child = _node.get(_key)
+        if not isinstance(_child, dict):
+            _child = {}
+            _node[_key] = _child
+        _node = _child
+    return _node
+
+
 def list_acm_certificates(
     acm_client: boto3.client, certificate_arn: Optional[str] = None
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     """Return a list of ISSUED ACM certificates in the region.
 
-    Each entry: {domain_name, certificate_arn}.
-    If certificate_arn is provided, only returns that certificate (if it exists and is ISSUED).
+    Each entry: {domain_name, certificate_arn, type, export_option, sans, not_after,
+    in_use}. The fields past certificate_arn are what decide whether a certificate can
+    serve the DCV gateway (it needs the private key, so it must be exportable and its
+    SAN must cover the streaming hostname) -- see acm_cert_dcv_blockers().
+
+    If certificate_arn is provided, only returns that certificate (if it exists and is
+    ISSUED).
+
+    The list path reads everything it needs from CertificateSummary in ONE paginated
+    call. The only describe_certificate fallback is a certificate whose SAN list the
+    summary truncated, which ACM flags with HasAdditionalSubjectAlternativeNames; a
+    truncated list would otherwise look like a SAN mismatch.
     """
-    certs: list[dict[str, str]] = []
+    certs: list[dict[str, Any]] = []
     try:
         if certificate_arn:
-            resp = acm_client.describe_certificate(CertificateArn=certificate_arn)
+            try:
+                resp = acm_client.describe_certificate(CertificateArn=certificate_arn)
+            except ClientError as e:
+                if e.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
+                    return certs
+                raise
             cert_detail = resp.get("Certificate", {})
             if cert_detail.get("Status") == "ISSUED":
-                certs.append(
-                    {
-                        "domain_name": cert_detail.get("DomainName", ""),
-                        "certificate_arn": cert_detail["CertificateArn"],
-                    }
-                )
+                certs.append(_acm_detail_to_entry(cert_detail))
         else:
             paginator = acm_client.get_paginator("list_certificates")
             for page in paginator.paginate(CertificateStatuses=["ISSUED"]):
                 for cert in page.get("CertificateSummaryList", []):
-                    certs.append(
-                        {
-                            "domain_name": cert.get("DomainName", ""),
-                            "certificate_arn": cert["CertificateArn"],
-                        }
-                    )
+                    _entry = _acm_summary_to_entry(cert)
+                    if cert.get("HasAdditionalSubjectAlternativeNames"):
+                        try:
+                            _detail = acm_client.describe_certificate(
+                                CertificateArn=cert["CertificateArn"]
+                            ).get("Certificate", {})
+                            _entry["sans"] = list(
+                                _detail.get("SubjectAlternativeNames", []) or []
+                            )
+                        except ClientError as e:
+                            # Not fatal: the certificate is still listed and selectable.
+                            # Only the SAN coverage hint degrades.
+                            logger.warning(
+                                f"Unable to read the full SAN list for "
+                                f"{cert['CertificateArn']}: {e}"
+                            )
+                    certs.append(_entry)
     except ClientError as e:
         logger.error(f"Unable to list ACM certificates: {e}")
         sys.exit(1)

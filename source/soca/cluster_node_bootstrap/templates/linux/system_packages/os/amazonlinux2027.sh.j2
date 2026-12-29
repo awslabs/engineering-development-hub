@@ -80,12 +80,19 @@ if grep -qE "^[[:space:]]*exclude=.*kernel" \
   log_warning "Kernel packages are pinned (exclude directive detected). Removing kernel packages to preserve pinned kernel version"
   REMOVE_PKGS+=(kernel kernel-devel kernel-headers)
 else
-  # AL2027 ships versioned kernel packages only: kernel7.1, kernel7.1-devel,
-  # kernel7.1-headers, kernel7.1-modules-extra. The unversioned names ARE resolvable via
-  # Provides, so the base list's kernel/kernel-devel/kernel-headers need no change --
-  # but "kernel-devel-$(uname -r)" is an exact name with no provider and would fail, so
-  # the versioned package is named directly instead.
-  ADD_PKGS+=(kernel7.1-devel kernel7.1-modules-extra)
+  # AL2027 ships only stream-versioned kernel packages (kernel<stream>,
+  # kernel<stream>-devel, kernel<stream>-headers, kernel<stream>-modules-extra) and keeps
+  # more than one stream in the repository at once. The unversioned names resolve through
+  # Provides, so the base list's kernel/kernel-devel/kernel-headers need no change, but
+  # they float to the highest stream rather than the running one, and
+  # "kernel-devel-$(uname -r)" has no provider at all. Name the stream the running kernel
+  # belongs to instead of hard-coding one.
+  AL2027_KERNEL_PKG=$(rpm -q --qf '%{NAME}' -f "/boot/vmlinuz-$(uname -r)" 2>/dev/null)
+  if [[ -z "${AL2027_KERNEL_PKG}" ]]; then
+    exit_fail "AL2027: no installed package owns /boot/vmlinuz-$(uname -r), cannot resolve the kernel stream"
+  fi
+  log_info "AL2027 running kernel belongs to package: ${AL2027_KERNEL_PKG}"
+  ADD_PKGS+=("${AL2027_KERNEL_PKG}-devel" "${AL2027_KERNEL_PKG}-modules-extra")
 fi
 
 log_info "Removing packages for AL2027: ${REMOVE_PKGS[*]}"

@@ -23,7 +23,24 @@ queue_type:
     allowed_users: ["*"] # * = all users can submit job, otherwise specify list of user. Use CN=<GROUP_NAME> if you want to specify a group
     excluded_users: [] # empty list = no restriction, ["*"] = only allowed_users can submit job  otherwise specify list of user. Use CN=<GROUP_NAME> if you want to specify a group
     # Queue mode (can be either fifo or fairshare)
-    # queue_mode: "fifo"
+    queue_mode: "fifo" # "fifo" (first come, first served) or "fairshare" (see fair_share below)
+    # fairshare: every user starts at start_score. Each job holding capacity (provisioning or running)
+    # subtracts running_job_malus (+ the optional capacity_malus), each queued job adds queued_job_bonus
+    # plus queued_time_bonus_per_hour for every hour it has waited (capped at queued_time_bonus_max).
+    # The highest score is dispatched first. All keys are optional, values shown are the defaults.
+    fair_share:                       # optional, only used when queue_mode is "fairshare". The highest score is dispatched first
+      start_score: 1000               # score every user starts from at each dispatcher cycle
+      running_job_malus: 60           # subtracted for each job holding capacity (provisioning, provisioned or running)
+      queued_job_bonus: 1             # added for each job waiting for capacity
+      queued_time_bonus_per_hour: 1   # added for each hour a job has been waiting, per waiting job
+      queued_time_bonus_max: 168      # cap on the waiting-time bonus of one job (168 = one week at 1 per hour)
+      priority_projects: []           # project names (exact match) whose waiting jobs get priority_project_bonus and go first for their user, e.g. ["tapeout", "urgent"]
+      priority_project_bonus: 500     # added for each waiting job of a priority project; removed once that job is dispatched
+      capacity_malus:                 # optional extra malus per job holding capacity: nodes * (per_node + per_vcpu * vCPUs) * multiplier
+        enabled: false                # true to hold back users holding many or large instances
+        per_node: 0                   # malus per node held, whatever its size
+        per_vcpu: 0.5                 # malus per vCPU held (vCPUs of the smallest instance type the job allows)
+        instance_type_multipliers: {} # factor per instance type pattern, most specific pattern wins, 1 when none matches, e.g. {"p5.*": 4, "g6*": 2}
     # Instance types restrictions: https://awslabs.github.io/engineering-development-hub-documentation/documentation/security/manage-queue-instance-types/
     allowed_instance_types: ["*"] # * = All instances are allowed You can restrict by instance type (Eg: ["c5.4xlarge"]) or instance family (eg: ["c5"])
     excluded_instance_types: [] #  You can restrict by instance type (Eg: ["c5.4xlarge"]) or instance family (eg: ["c5"])
@@ -52,7 +69,24 @@ queue_type:
     allowed_users: ["*"] # * = all users can submit job, otherwise specify list of user. Use CN=<GROUP_NAME> if you want to specify a group
     excluded_users: [] # empty list = no restriction, ["*"] = only allowed_users can submit job  otherwise specify list of user. Use CN=<GROUP_NAME> if you want to specify a group
     # Queue mode (can be either fifo or fairshare)
-    # queue_mode: "fifo"
+    queue_mode: "fifo" # "fifo" (first come, first served) or "fairshare" (see fair_share below)
+    # fairshare: every user starts at start_score. Each job holding capacity (provisioning or running)
+    # subtracts running_job_malus (+ the optional capacity_malus), each queued job adds queued_job_bonus
+    # plus queued_time_bonus_per_hour for every hour it has waited (capped at queued_time_bonus_max).
+    # The highest score is dispatched first. All keys are optional, values shown are the defaults.
+    fair_share:                       # optional, only used when queue_mode is "fairshare". The highest score is dispatched first
+      start_score: 1000               # score every user starts from at each dispatcher cycle
+      running_job_malus: 60           # subtracted for each job holding capacity (provisioning, provisioned or running)
+      queued_job_bonus: 1             # added for each job waiting for capacity
+      queued_time_bonus_per_hour: 1   # added for each hour a job has been waiting, per waiting job
+      queued_time_bonus_max: 168      # cap on the waiting-time bonus of one job (168 = one week at 1 per hour)
+      priority_projects: []           # project names (exact match) whose waiting jobs get priority_project_bonus and go first for their user, e.g. ["tapeout", "urgent"]
+      priority_project_bonus: 500     # added for each waiting job of a priority project; removed once that job is dispatched
+      capacity_malus:                 # optional extra malus per job holding capacity: nodes * (per_node + per_vcpu * vCPUs) * multiplier
+        enabled: false                # true to hold back users holding many or large instances
+        per_node: 0                   # malus per node held, whatever its size
+        per_vcpu: 0.5                 # malus per vCPU held (vCPUs of the smallest instance type the job allows)
+        instance_type_multipliers: {} # factor per instance type pattern, most specific pattern wins, 1 when none matches, e.g. {"p5.*": 4, "g6*": 2}
     # Instance types restrictions: https://awslabs.github.io/engineering-development-hub-documentation/documentation/security/manage-queue-instance-types/
     allowed_instance_types: ["*"] # * = All instances are allowed You can restrict by instance type (Eg: ["c5.4xlarge"]) or instance family (eg: ["c5"])
     excluded_instance_types: [] #  You can restrict by instance type (Eg: ["c5.4xlarge"]) or instance family (eg: ["c5"])
@@ -80,7 +114,24 @@ queue_type:
     allowed_users: ["*"] # * = all users can submit job, otherwise specify list of user. Use CN=<GROUP_NAME> if you want to specify a group
     excluded_users: [] # empty list = no restriction, ["*"] = only allowed_users can submit job  otherwise specify list of user. Use CN=<GROUP_NAME> if you want to specify a group
     # Queue mode (can be either fifo or fairshare)
-    # queue_mode: "fifo"
+    queue_mode: "fifo" # "fifo" (first come, first served) or "fairshare" (see fair_share below)
+    # fairshare: every user starts at start_score. Each job holding capacity (provisioning or running)
+    # subtracts running_job_malus (+ the optional capacity_malus), each queued job adds queued_job_bonus
+    # plus queued_time_bonus_per_hour for every hour it has waited (capped at queued_time_bonus_max).
+    # The highest score is dispatched first. All keys are optional, values shown are the defaults.
+    fair_share:                       # optional, only used when queue_mode is "fairshare". The highest score is dispatched first
+      start_score: 1000               # score every user starts from at each dispatcher cycle
+      running_job_malus: 60           # subtracted for each job holding capacity (provisioning, provisioned or running)
+      queued_job_bonus: 1             # added for each job waiting for capacity
+      queued_time_bonus_per_hour: 1   # added for each hour a job has been waiting, per waiting job
+      queued_time_bonus_max: 168      # cap on the waiting-time bonus of one job (168 = one week at 1 per hour)
+      priority_projects: []           # project names (exact match) whose waiting jobs get priority_project_bonus and go first for their user, e.g. ["tapeout", "urgent"]
+      priority_project_bonus: 500     # added for each waiting job of a priority project; removed once that job is dispatched
+      capacity_malus:                 # optional extra malus per job holding capacity: nodes * (per_node + per_vcpu * vCPUs) * multiplier
+        enabled: false                # true to hold back users holding many or large instances
+        per_node: 0                   # malus per node held, whatever its size
+        per_vcpu: 0.5                 # malus per vCPU held (vCPUs of the smallest instance type the job allows)
+        instance_type_multipliers: {} # factor per instance type pattern, most specific pattern wins, 1 when none matches, e.g. {"p5.*": 4, "g6*": 2}
     # Instance types restrictions: https://awslabs.github.io/engineering-development-hub-documentation/documentation/security/manage-queue-instance-types/
     allowed_instance_types: ["*"] # * = All instances are allowed You can restrict by instance type (Eg: ["c5.4xlarge"]) or instance family (eg: ["c5"])
     excluded_instance_types: [] #  You can restrict by instance type (Eg: ["c5.4xlarge"]) or instance family (eg: ["c5"])
@@ -105,7 +156,24 @@ queue_type:
     allowed_users: ["*"] # * = all users can submit job, otherwise specify list of user. Use CN=<GROUP_NAME> if you want to specify a group
     excluded_users: [] # empty list = no restriction, ["*"] = only allowed_users can submit job  otherwise specify list of user. Use CN=<GROUP_NAME> if you want to specify a group
     # Queue mode (can be either fifo or fairshare)
-    # queue_mode: "fifo"
+    queue_mode: "fifo" # "fifo" (first come, first served) or "fairshare" (see fair_share below)
+    # fairshare: every user starts at start_score. Each job holding capacity (provisioning or running)
+    # subtracts running_job_malus (+ the optional capacity_malus), each queued job adds queued_job_bonus
+    # plus queued_time_bonus_per_hour for every hour it has waited (capped at queued_time_bonus_max).
+    # The highest score is dispatched first. All keys are optional, values shown are the defaults.
+    fair_share:                       # optional, only used when queue_mode is "fairshare". The highest score is dispatched first
+      start_score: 1000               # score every user starts from at each dispatcher cycle
+      running_job_malus: 60           # subtracted for each job holding capacity (provisioning, provisioned or running)
+      queued_job_bonus: 1             # added for each job waiting for capacity
+      queued_time_bonus_per_hour: 1   # added for each hour a job has been waiting, per waiting job
+      queued_time_bonus_max: 168      # cap on the waiting-time bonus of one job (168 = one week at 1 per hour)
+      priority_projects: []           # project names (exact match) whose waiting jobs get priority_project_bonus and go first for their user, e.g. ["tapeout", "urgent"]
+      priority_project_bonus: 500     # added for each waiting job of a priority project; removed once that job is dispatched
+      capacity_malus:                 # optional extra malus per job holding capacity: nodes * (per_node + per_vcpu * vCPUs) * multiplier
+        enabled: false                # true to hold back users holding many or large instances
+        per_node: 0                   # malus per node held, whatever its size
+        per_vcpu: 0.5                 # malus per vCPU held (vCPUs of the smallest instance type the job allows)
+        instance_type_multipliers: {} # factor per instance type pattern, most specific pattern wins, 1 when none matches, e.g. {"p5.*": 4, "g6*": 2}
     # Instance types restrictions: https://awslabs.github.io/engineering-development-hub-documentation/documentation/security/manage-queue-instance-types/
     allowed_instance_types: ["*"] # * = All instances are allowed You can restrict by instance type (Eg: ["c5.4xlarge"]) or instance family (eg: ["c5"])
     excluded_instance_types: [] #  You can restrict by instance type (Eg: ["c5.4xlarge"]) or instance family (eg: ["c5"])

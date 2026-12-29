@@ -419,10 +419,9 @@ def security_groups(
                     construct_id=_sg_full_name,
                     vpc=scope.soca_resources["vpc"],
                     allow_all_outbound=sg_data.get("allow_all_outbound", True),
-                    allow_all_ipv6_outbound=(
-                        sg_data.get("allow_all_ipv6_outbound", False)
-                        if scope.is_networking_af_enabled(address_family="ipv6")
-                        else False
+                    # Subnets can auto-assign IPv6 even when the cluster is IPv4-only.
+                    allow_all_ipv6_outbound=sg_data.get(
+                        "allow_all_ipv6_outbound", False
                     ),
                     description=f"{sg_data.get('description', 'NoDescr')}",
                 )
@@ -554,6 +553,27 @@ def security_groups(
             peer=scope.soca_resources["nlb_sg"],
             connection=ec2.Port.tcp(_login_node_ssh_back_port),
             description="Allow NLB health checks",
+        )
+        #
+        # The SSH target group health-checks GET /healthz/sshd on the webshell
+        # health port instead of the SSH port; see helpers/login_nodes.py.
+        # Granted explicitly rather than leaning on the broad
+        # "Allow all traffic from VPC" rules, which a hardened install may
+        # remove. Distinct from the webshell ingress in helpers/webshell.py,
+        # which peers with the WebUI ALB for /healthz: same port, different
+        # load balancer, different endpoint.
+        security_groups_helper.create_ingress_rule(
+            security_group=scope.soca_resources["login_node_sg"],
+            peer=scope.soca_resources["nlb_sg"],
+            connection=ec2.Port.tcp(
+                get_config_key(
+                    key_name="Config.webshell.health_port",
+                    expected_type=int,
+                    required=False,
+                    default=919,
+                )
+            ),
+            description="Allow NLB health checks on the webshell health port",
         )
         #
         # The customer prefix-list-id / prefix-list-id-ipv6
@@ -1201,7 +1221,7 @@ def security_groups(
             # we don't leak (e.g.) the agent2broker port to the
             # controller, or the broker client API to compute nodes.
             #
-            # TODO(jasackle): expose a customer-owned MPL for the
+            # TODO: expose a customer-owned MPL for the
             # broker + gateway so customers can plug in additional
             # callers (custom API/Lambda, monitoring, custom auth
             # integrations) without forking SOCA. Pattern mirrors

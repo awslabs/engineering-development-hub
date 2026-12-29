@@ -14,6 +14,7 @@
 from flask_restful import Resource, reqparse
 from flask import request
 from flask_babel import gettext as _
+import json
 import logging
 from decorators import private_api, feature_flag
 from models import db, TargetNodeSessions
@@ -21,6 +22,7 @@ import utils.aws.boto3_wrapper as utils_boto3
 from utils.error import SocaError
 from utils.cast import SocaCastEngine
 from utils.response import SocaResponse
+from utils.validators import Validators
 import config
 
 logger = logging.getLogger("soca_logger")
@@ -52,7 +54,7 @@ class UpdateTargetNodeSchedule(Resource):
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
               example: "john.doe"
-            description: SOCA username for authentication
+            description: EDH username for authentication
           - in: header
             name: X-EDH-TOKEN
             required: true
@@ -60,7 +62,7 @@ class UpdateTargetNodeSchedule(Resource):
               type: string
               minLength: 1
               example: "abc123def456"
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:
@@ -184,7 +186,7 @@ class UpdateTargetNodeSchedule(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA authentication using username and token headers
+              description: EDH authentication using username and token headers
         """
         parser = reqparse.RequestParser()
         parser.add_argument("session_uuid", type=str, location="form")
@@ -210,66 +212,78 @@ class UpdateTargetNodeSchedule(Resource):
 
         if _schedule is None:
             return SocaError.CLIENT_MISSING_PARAMETER(parameter="schedule").as_flask()
-        else:
-            _verify_schedule_format = SocaCastEngine(data=_schedule).cast_as(
-                expected_type=dict
-            )
-            if _verify_schedule_format.get("success"):
-                _days = [
-                    "monday",
-                    "tuesday",
-                    "wednesday",
-                    "thursday",
-                    "friday",
-                    "saturday",
-                    "sunday",
-                ]
-                _schedule_data = _verify_schedule_format.get("message")
-                for _day in _days:
 
-                    if _day not in _schedule_data:
-                        return SocaError.CLIENT_MISSING_PARAMETER(
-                            parameter=f"schedule.{_day} is missing"
-                        ).as_flask()
+        _verify_schedule_format = SocaCastEngine(data=_schedule).cast_as(
+            expected_type=dict
+        )
+        if _verify_schedule_format.get("success") is False:
+            return SocaError.VIRTUAL_DESKTOP_RESTART_ERROR(
+                session_number=_session_uuid,
+                session_owner=_user,
+                helper=f"Unable to parse schedule {_schedule} due to {_verify_schedule_format.get('message')}",
+            ).as_flask()
 
-                    for _time_check in ["start", "stop"]:
-                        if not _time_check in _schedule_data[_day]:
-                            return SocaError.CLIENT_MISSING_PARAMETER(
-                                parameter=f"schedule.{_day}.{_time_check} is missing"
-                            ).as_flask()
-                        else:
-                            try:
-                                if 0 <= int(_schedule_data[_day][_time_check]) <= 1440:
-                                    pass
-                                else:
-                                    return SocaError.CLIENT_MISSING_PARAMETER(
-                                        parameter=f"schedule.{_day}.{_time_check} must be between 0 and 1440"
-                                    ).as_flask()
-                            except (ValueError, TypeError):
-                                return SocaError.CLIENT_MISSING_PARAMETER(
-                                    parameter=f"schedule.{_day}.{_time_check} must be between 0 and 1440 and a valid int"
-                                ).as_flask()
-                            except Exception as e:
-                                logger.warning(
-                                    f"schedule.{_day}.{_time_check} validation failed unexpectedly: {e}"
-                                )
-                                return SocaError.CLIENT_MISSING_PARAMETER(
-                                    parameter=f"schedule.{_day}.{_time_check} validation failed"
-                                ).as_flask()
+        _days = [
+            "monday",
+            "tuesday",
+            "wednesday",
+            "thursday",
+            "friday",
+            "saturday",
+            "sunday",
+        ]
+        _schedule_data = _verify_schedule_format.get("message")
+        # Rebuilt from the checked values; the raw input is never persisted, so
+        # the scheduler always reads strict JSON with integer minutes.
+        _normalized_schedule = {}
+        for _day in _days:
 
-            else:
-                return SocaError.VIRTUAL_DESKTOP_RESTART_ERROR(
-                    session_number=_session_uuid,
-                    session_owner=_user,
-                    helper=f"Unable to parse schedule {_schedule} due to {_verify_schedule_format.get('message')}",
+            if _day not in _schedule_data:
+                return SocaError.CLIENT_MISSING_PARAMETER(
+                    parameter=f"schedule.{_day} is missing"
                 ).as_flask()
+
+            if not Validators.is_dict(value=_schedule_data[_day]):
+                return SocaError.CLIENT_MISSING_PARAMETER(
+                    parameter=f"schedule.{_day} must contain start and stop"
+                ).as_flask()
+
+            _normalized_day = {}
+            for _time_check in ["start", "stop"]:
+                if _time_check not in _schedule_data[_day]:
+                    return SocaError.CLIENT_MISSING_PARAMETER(
+                        parameter=f"schedule.{_day}.{_time_check} is missing"
+                    ).as_flask()
+
+                _cast_time = SocaCastEngine(
+                    data=_schedule_data[_day][_time_check]
+                ).cast_as(expected_type=int)
+                if _cast_time.get("success") is False or not Validators.is_int(
+                    value=_cast_time.get("message")
+                ):
+                    return SocaError.CLIENT_MISSING_PARAMETER(
+                        parameter=f"schedule.{_day}.{_time_check} must be between 0 and 1440 and a valid int"
+                    ).as_flask()
+
+                _time_value = _cast_time.get("message")
+                if not (
+                    Validators.is_int_greater_or_equal(value=_time_value, other=0)
+                    and Validators.is_int_lower_or_equal(value=_time_value, other=1440)
+                ):
+                    return SocaError.CLIENT_MISSING_PARAMETER(
+                        parameter=f"schedule.{_day}.{_time_check} must be between 0 and 1440"
+                    ).as_flask()
+
+                _normalized_day[_time_check] = _time_value
+
+            _normalized_schedule[_day] = _normalized_day
 
         _check_session = TargetNodeSessions.query.filter_by(
             session_owner=_user, session_uuid=_session_uuid, is_active=True
         ).first()
         if _check_session:
             try:
-                _check_session.schedule = _schedule
+                _check_session.schedule = json.dumps(_normalized_schedule)
                 db.session.commit()
                 return SocaResponse(
                     success=True,

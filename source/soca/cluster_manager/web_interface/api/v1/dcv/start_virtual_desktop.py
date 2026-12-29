@@ -50,14 +50,14 @@ class StartVirtualDesktop(Resource):
             schema:
               type: string
               example: "john.doe"
-            description: SOCA username for authentication
+            description: EDH username for authentication
           - in: header
             name: X-EDH-TOKEN
             required: true
             schema:
               type: string
               example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:

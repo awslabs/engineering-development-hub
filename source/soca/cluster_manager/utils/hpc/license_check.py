@@ -37,6 +37,23 @@ class SocaLicenseQuery:
         self._minus = minus
 
     def flexlm(self, lmutil_path: str) -> SocaResponse:
+        # Returns the AVAILABLE count only. The dispatcher's license gate reads
+        # this value, so its contract is unchanged: (issued - minus) - in_use.
+        _detail = self.flexlm_detail(lmutil_path=lmutil_path)
+        if _detail.get("success") is False:
+            return _detail
+        return SocaResponse(success=True, message=_detail.get("message").get("available"))
+
+    def flexlm_detail(self, lmutil_path: str) -> SocaResponse:
+        """Same lmstat query as flexlm(), returning every number it reported
+        instead of only the availability verdict.
+
+        message = {"issued": int, "in_use": int, "reserved": int, "available": int}
+
+        issued is the raw seat count the license server reported. reserved is
+        the configured `minus` pool. available is what flexlm() returns, so a
+        caller comparing the two is comparing the same arithmetic.
+        """
         if not pathlib.Path(lmutil_path).exists():
             return SocaError.GENERIC_ERROR(
                 helper=f"Unable to find lmutil binary, {lmutil_path} does not seems to exist",
@@ -101,11 +118,18 @@ class SocaLicenseQuery:
                     helper=f"Unable to parse lmstat output {_output} for {_regex_license_in_use=}"
                 )
 
-            if self._minus is not None:
-                _licenses_issued = _licenses_issued - self._minus
+            _issued_raw = _licenses_issued
+            _reserved = self._minus if self._minus is not None else 0
+            _licenses_issued = _issued_raw - _reserved
 
             return SocaResponse(
-                success=True, message=_licenses_issued - _licenses_in_use
+                success=True,
+                message={
+                    "issued": _issued_raw,
+                    "in_use": _licenses_in_use,
+                    "reserved": _reserved,
+                    "available": _licenses_issued - _licenses_in_use,
+                },
             )
 
 

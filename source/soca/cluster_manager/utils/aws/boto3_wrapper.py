@@ -146,3 +146,47 @@ def get_boto(
             service_name="boto3",
             helper=f"Unable to create boto3 {'resource' if resource else 'client'} for {service_name} because of {err}",
         )
+
+
+def get_boto_user_scoped(
+    service_name: str,
+    region_name: Optional[str] = None,
+    user_agent_extra: Optional[str] = None,
+    max_attempts: int = 3,
+    retry_mode: Literal["standard", "adaptive"] = "standard",
+) -> SocaResponse:
+    """A client whose User-Agent carries a caller tag, so CloudTrail attributes
+    the action to the human who asked for it.
+
+    Deliberately NOT lru_cached, unlike get_boto: the User-Agent differs per
+    caller, so a cached client would attribute one person's write to whoever
+    warmed the cache. Intended for low-volume attributed WRITE calls only.
+    Uses the controller role directly, with no AssumeRole.
+    """
+    retry_config = {"max_attempts": max_attempts, "mode": retry_mode}
+    _ua = f"AwsSolution/SO0072/{__version__}"
+    if user_agent_extra:
+        _ua = f"{_ua} {user_agent_extra}"
+    _extra_parameters = {"user_agent_extra": _ua, "retries": retry_config}
+
+    if not region_name:
+        region_name = boto3.Session().region_name
+        if not region_name:
+            return SocaError.AWS_API_ERROR(
+                service_name="boto3",
+                helper="Unable to get boto3 region. Please source /etc/environment or export AWS_DEFAULT_REGION=<region_name>",
+            )
+
+    _config = botocore.config.Config(**_extra_parameters)
+    try:
+        return SocaResponse(
+            success=True,
+            message=boto3.client(
+                service_name=service_name, region_name=region_name, config=_config
+            ),
+        )
+    except Exception as err:
+        return SocaError.AWS_API_ERROR(
+            service_name="boto3",
+            helper=f"Unable to create boto3 client for {service_name} because of {err}",
+        )

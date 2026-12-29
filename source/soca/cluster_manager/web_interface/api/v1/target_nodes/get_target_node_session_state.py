@@ -12,11 +12,13 @@
 ######################################################################################################################
 
 
+from flask import request
 from flask_restful import Resource, reqparse
 import logging
 from models import db, TargetNodeSessions
 from utils.response import SocaResponse
 from utils.error import SocaError
+from utils.session_authz import can_access_session
 from decorators import private_api
 
 logger = logging.getLogger("soca_logger")
@@ -78,7 +80,11 @@ class GetTargetNodeSessionState(Resource):
             return SocaError.CLIENT_MISSING_PARAMETER(
                 parameter="session_uuid"
             ).as_flask()
-        
+
+        _user = request.headers.get("X-EDH-USER")
+        if not _user:
+            return SocaError.CLIENT_MISSING_HEADER(header="X-EDH-USER").as_flask()
+
         _sessions_uuid = args["session_uuid"].split(",")
         _session_results = {}
         for _session in _sessions_uuid:
@@ -87,6 +93,15 @@ class GetTargetNodeSessionState(Resource):
                 TargetNodeSessions.is_active == True,
             ).first()
             if _check_session:
+                # Skip rather than 403: a row the caller cannot read answers
+                # like one that does not exist.
+                if not can_access_session(
+                    user=_user, session_owner=_check_session.session_owner
+                ):
+                    logger.warning(
+                        f"{_user} polled session state for a target node they do not own, ignoring"
+                    )
+                    continue
                 _session_results[_check_session.session_uuid] = (
                     _check_session.session_state
                 )

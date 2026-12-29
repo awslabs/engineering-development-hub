@@ -36,7 +36,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "name": "X-EDH-TOKEN",
@@ -45,7 +45,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           },
           {
             "name": "token_id",
@@ -459,7 +459,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "name": "X-EDH-TOKEN",
@@ -468,7 +468,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "responses": {
@@ -934,7 +934,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "name": "X-EDH-TOKEN",
@@ -943,7 +943,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "responses": {
@@ -1192,7 +1192,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "name": "X-EDH-TOKEN",
@@ -1201,7 +1201,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           },
           {
             "name": "token_id",
@@ -1282,7 +1282,7 @@
           "Login Nodes"
         ],
         "summary": "List all running login node instances",
-        "description": "Retrieve full EC2 instance details for all running login nodes in the SOCA cluster",
+        "description": "Retrieve full EC2 instance details for all running login nodes in the EDH cluster",
         "security": [
           {
             "socaAuth": [],
@@ -1297,7 +1297,7 @@
               "type": "string"
             },
             "required": true,
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "name": "X-EDH-TOKEN",
@@ -1306,7 +1306,7 @@
               "type": "string"
             },
             "required": true,
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "responses": {
@@ -1400,7 +1400,7 @@
               "type": "string",
               "example": "john.doe"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "in": "header",
@@ -1410,7 +1410,7 @@
               "type": "string",
               "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -1541,7 +1541,7 @@
               "type": "string",
               "example": "john.doe"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "in": "header",
@@ -1551,7 +1551,7 @@
               "type": "string",
               "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -2159,7 +2159,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -2171,7 +2171,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           },
           {
@@ -2385,7 +2385,7 @@
                     },
                     "message": {
                       "type": "string",
-                      "example": "Unable to retrieve SOCA Parameters"
+                      "example": "Unable to retrieve EDH Parameters"
                     }
                   }
                 }
@@ -2932,6 +2932,9 @@
           "403": {
             "description": "Not authorized to share this session"
           },
+          "404": {
+            "description": "Session not found or not active"
+          },
           "503": {
             "description": "Session sharing not enabled"
           }
@@ -3446,7 +3449,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -3458,7 +3461,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           }
         ],
@@ -3702,6 +3705,15 @@
             },
             "required": true,
             "description": "Comma-separated list of EC2 instance type names (e.g. m5.large,c5.xlarge)"
+          },
+          {
+            "name": "software_stack_id",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            },
+            "required": false,
+            "description": "When supplied, each returned type that the stack's AMI cannot run (UEFI or TPM requirement unmet) carries incompatible_reason and incompatible_text. Types remain in the response so the UI can gray them out with the reason rather than hiding them."
           }
         ],
         "responses": {
@@ -3801,7 +3813,7 @@
               "type": "string",
               "example": "john.doe"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "in": "header",
@@ -3811,7 +3823,7 @@
               "type": "string",
               "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -3987,7 +3999,7 @@
               "pattern": "^[a-zA-Z0-9._-]+$",
               "example": "admin.user"
             },
-            "description": "SOCA username for authentication (must be admin)"
+            "description": "EDH username for authentication (must be admin)"
           },
           {
             "in": "header",
@@ -3998,7 +4010,7 @@
               "minLength": 1,
               "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           },
           {
             "in": "query",
@@ -4117,7 +4129,7 @@
               "pattern": "^[a-zA-Z0-9._-]+$",
               "example": "admin.user"
             },
-            "description": "SOCA username for authentication (must be admin)"
+            "description": "EDH username for authentication (must be admin)"
           },
           {
             "in": "header",
@@ -4128,7 +4140,7 @@
               "minLength": 1,
               "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -4235,7 +4247,7 @@
                     },
                     "message": {
                       "type": "string",
-                      "example": "ami-12345678 registered successfully in SOCA as Ubuntu Desktop 20.04"
+                      "example": "ami-12345678 registered successfully in EDH as Ubuntu Desktop 20.04"
                     }
                   }
                 }
@@ -4284,7 +4296,7 @@
               "pattern": "^[a-zA-Z0-9._-]+$",
               "example": "admin.user"
             },
-            "description": "SOCA username for authentication (must be admin)"
+            "description": "EDH username for authentication (must be admin)"
           },
           {
             "in": "header",
@@ -4295,7 +4307,7 @@
               "minLength": 1,
               "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -4337,7 +4349,7 @@
                     },
                     "message": {
                       "type": "string",
-                      "example": "Software Stack removed from SOCA"
+                      "example": "Software Stack removed from EDH"
                     }
                   }
                 }
@@ -4386,7 +4398,7 @@
               "pattern": "^[a-zA-Z0-9._-]+$",
               "example": "admin.user"
             },
-            "description": "SOCA username for authentication (must be admin)"
+            "description": "EDH username for authentication (must be admin)"
           },
           {
             "in": "header",
@@ -4397,7 +4409,7 @@
               "minLength": 1,
               "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -4498,7 +4510,7 @@
                     },
                     "message": {
                       "type": "string",
-                      "example": "ami-0abcdef1234567890 updated successfully in SOCA"
+                      "example": "ami-0abcdef1234567890 updated successfully in EDH"
                     }
                   }
                 }
@@ -4548,7 +4560,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -4560,7 +4572,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           },
           {
@@ -4751,7 +4763,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication (must be admin)",
+            "description": "EDH username for authentication (must be admin)",
             "example": "admin.user"
           },
           {
@@ -4763,7 +4775,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           }
         ],
@@ -4956,12 +4968,140 @@
                     },
                     "message": {
                       "type": "string",
-                      "example": "Unable to retrieve SOCA Parameters"
+                      "example": "Unable to retrieve EDH Parameters"
                     }
                   }
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/dcv/virtual_desktops/launch_parameters": {
+      "get": {
+        "operationId": "getSessionLaunchParameters",
+        "tags": [
+          "Virtual Desktops"
+        ],
+        "summary": "Read the launch request behind an existing virtual desktop",
+        "description": "Return what an existing desktop was launched with, so a new launch can be requested with the same parameters. Available to the session owner and to cluster administrators, for active and inactive sessions alike. Excludes the capacity reservation id and the tenancy by design.\n",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "session_uuid",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "UUID of the session to copy"
+          },
+          {
+            "in": "header",
+            "name": "X-EDH-USER",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-EDH-TOKEN",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Launch parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "message": {
+                      "type": "object",
+                      "properties": {
+                        "source": {
+                          "type": "string",
+                          "enum": [
+                            "recorded",
+                            "reconstructed"
+                          ],
+                          "description": "recorded when the create-time JSON was available, reconstructed when it was rebuilt from the session row and a live EC2 read.\n"
+                        },
+                        "unavailable": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "Fields that could not be recovered."
+                        },
+                        "source_session_name": {
+                          "type": "string"
+                        },
+                        "session_name": {
+                          "type": "string",
+                          "description": "Suggested title for the copy."
+                        },
+                        "software_stack_id": {
+                          "type": "integer"
+                        },
+                        "base_os": {
+                          "type": "string"
+                        },
+                        "instance_type": {
+                          "type": "string"
+                        },
+                        "project": {
+                          "type": "string"
+                        },
+                        "session_type": {
+                          "type": "string"
+                        },
+                        "disk_size": {
+                          "type": "integer",
+                          "nullable": true
+                        },
+                        "subnet_id": {
+                          "type": "string",
+                          "nullable": true
+                        },
+                        "hibernate": {
+                          "type": "boolean",
+                          "nullable": true
+                        },
+                        "spot": {
+                          "type": "boolean"
+                        },
+                        "nested_virtualization": {
+                          "type": "boolean",
+                          "nullable": true
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing session_uuid"
+          },
+          "401": {
+            "description": "Not authorized, or session not found"
           }
         }
       }
@@ -4989,7 +5129,7 @@
               "type": "string",
               "example": "john.doe"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "in": "header",
@@ -4999,7 +5139,7 @@
               "type": "string",
               "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -5132,7 +5272,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -5144,7 +5284,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           }
         ],
@@ -5594,6 +5734,968 @@
         }
       }
     },
+    "/api/dcv/capacity_groups": {
+      "get": {
+        "operationId": "listCapacityGroups",
+        "tags": [
+          "Virtual Desktops"
+        ],
+        "summary": "GET /api/dcv/capacity_groups",
+        "description": "GET operation for /api/dcv/capacity_groups",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-EDH-USER",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH username for authentication"
+          },
+          {
+            "name": "X-EDH-TOKEN",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH authentication token"
+          },
+          {
+            "name": "include_inactive",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false,
+            "description": "Include inactive groups (1, true, or yes to enable)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "message": {
+                      "type": "array"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "500": {
+            "description": "Server error"
+          }
+        }
+      }
+    },
+    "/api/dcv/capacity_groups/<int:group_id>": {
+      "get": {
+        "operationId": "getCapacityGroup",
+        "tags": [
+          "Virtual Desktops"
+        ],
+        "summary": "GET /api/dcv/capacity_groups/<int:group_id>",
+        "description": "GET operation for /api/dcv/capacity_groups/<int:group_id>",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-EDH-USER",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH username for authentication"
+          },
+          {
+            "name": "X-EDH-TOKEN",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH authentication token"
+          },
+          {
+            "name": "group_id",
+            "in": "path",
+            "schema": {
+              "type": "integer"
+            },
+            "required": true,
+            "description": "Capacity group ID"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "message": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Capacity group not found"
+          },
+          "500": {
+            "description": "Server error"
+          }
+        }
+      },
+      "put": {
+        "operationId": "updateCapacityGroup",
+        "tags": [
+          "Virtual Desktops"
+        ],
+        "summary": "PUT /api/dcv/capacity_groups/<int:group_id>",
+        "description": "PUT operation for /api/dcv/capacity_groups/<int:group_id>",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-EDH-USER",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH username for authentication"
+          },
+          {
+            "name": "X-EDH-TOKEN",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH authentication token"
+          },
+          {
+            "name": "group_id",
+            "in": "path",
+            "schema": {
+              "type": "integer"
+            },
+            "required": true,
+            "description": "Capacity group ID"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "group_name": {
+                    "type": "string",
+                    "description": "Updated group name"
+                  },
+                  "description": {
+                    "type": "string",
+                    "description": "Updated description"
+                  },
+                  "allow_user_floor": {
+                    "type": "string",
+                    "description": "Active state (1/true/yes or 0/false/no)"
+                  },
+                  "is_active": {
+                    "type": "string",
+                    "description": "Active state (1/true/yes or 0/false/no). Disabling clears the group's software stack bindings."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "message": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input (empty or duplicate name)"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Capacity group not found"
+          },
+          "500": {
+            "description": "Server error"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteCapacityGroup",
+        "tags": [
+          "Virtual Desktops"
+        ],
+        "summary": "DELETE /api/dcv/capacity_groups/<int:group_id>",
+        "description": "DELETE operation for /api/dcv/capacity_groups/<int:group_id>",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-EDH-USER",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH username for authentication"
+          },
+          {
+            "name": "X-EDH-TOKEN",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH authentication token"
+          },
+          {
+            "name": "group_id",
+            "in": "path",
+            "schema": {
+              "type": "integer"
+            },
+            "required": true,
+            "description": "Capacity group ID"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Capacity group not found"
+          },
+          "500": {
+            "description": "Server error"
+          }
+        }
+      }
+    },
+    "/api/dcv/capacity_groups/<int:group_id>/entries": {
+      "put": {
+        "operationId": "setCapacityGroupEntries",
+        "tags": [
+          "Virtual Desktops"
+        ],
+        "summary": "PUT /api/dcv/capacity_groups/<int:group_id>/entries",
+        "description": "PUT operation for /api/dcv/capacity_groups/<int:group_id>/entries",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-EDH-USER",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH username for authentication"
+          },
+          {
+            "name": "X-EDH-TOKEN",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH authentication token"
+          },
+          {
+            "name": "group_id",
+            "in": "path",
+            "schema": {
+              "type": "integer"
+            },
+            "required": true,
+            "description": "Capacity group ID"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "entries"
+                ],
+                "properties": {
+                  "entries": {
+                    "type": "string",
+                    "description": "JSON array in rank order. List position IS the rank; a submitted rank field is ignored. Each item is either an instance type string or an object with instance_type, an optional lifecycle (on-demand or spot), an optional capacity_reservation_id (cr-..., on-demand entries only) and an optional odcr_fallback_to_od_when_full. This is a declarative replace -- entries absent from the array are removed from the ladder."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "message": {
+                      "type": "object",
+                      "properties": {
+                        "group": {
+                          "type": "object"
+                        },
+                        "warnings": {
+                          "type": "array"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid ladder (too short, too long, duplicate or malformed type, or a type the bound stack's profile does not permit)"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Capacity group not found"
+          },
+          "500": {
+            "description": "Server error"
+          }
+        }
+      }
+    },
+    "/api/dcv/capacity_groups/bind": {
+      "post": {
+        "operationId": "bindCapacityGroup",
+        "tags": [
+          "Virtual Desktops"
+        ],
+        "summary": "POST /api/dcv/capacity_groups/bind",
+        "description": "POST operation for /api/dcv/capacity_groups/bind",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-EDH-USER",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH username for authentication"
+          },
+          {
+            "name": "X-EDH-TOKEN",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH authentication token"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "capacity_group_id",
+                  "software_stack_id"
+                ],
+                "properties": {
+                  "capacity_group_id": {
+                    "type": "string",
+                    "description": "Capacity group ID"
+                  },
+                  "software_stack_id": {
+                    "type": "string",
+                    "description": "Software stack ID"
+                  },
+                  "bind": {
+                    "type": "string",
+                    "description": "1/true/yes to offer the group on the stack, 0/false/no to stop offering it. Default is to offer."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "message": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Non-integer id, an empty ladder, or a stack whose virtual desktop profile does not permit every type in the ladder"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Capacity group or software stack not found"
+          },
+          "500": {
+            "description": "Server error"
+          }
+        }
+      }
+    },
+    "/api/dcv/capacity_groups/reservations": {
+      "get": {
+        "operationId": "listCapacityGroupReservations",
+        "tags": [
+          "Virtual Desktops"
+        ],
+        "summary": "GET /api/dcv/capacity_groups/reservations",
+        "description": "GET operation for /api/dcv/capacity_groups/reservations",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-EDH-USER",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH username for authentication"
+          },
+          {
+            "name": "X-EDH-TOKEN",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH authentication token"
+          },
+          {
+            "name": "instance_type",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false,
+            "description": "Narrow the list to reservations for this instance type. A reservation is pinned to one instance type, so an entry can only target a reservation of its own shape."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Each row carries id, instance_type, availability_zone, state, total, available, platform, tenancy, instance_match_criteria, end_date, usable and reason.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "message": {
+                      "type": "array"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "500": {
+            "description": "Server error"
+          }
+        }
+      }
+    },
+    "/api/dcv/capacity_groups/bindings": {
+      "get": {
+        "operationId": "listCapacityGroupBindings",
+        "tags": [
+          "Virtual Desktops"
+        ],
+        "summary": "GET /api/dcv/capacity_groups/bindings",
+        "description": "GET operation for /api/dcv/capacity_groups/bindings",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-EDH-USER",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH username for authentication"
+          },
+          {
+            "name": "X-EDH-TOKEN",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH authentication token"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "message": {
+                      "type": "array"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "500": {
+            "description": "Server error"
+          }
+        }
+      }
+    },
+    "/api/dcv/capacity_groups/launch_policy": {
+      "post": {
+        "operationId": "setStackLaunchPolicy",
+        "tags": [
+          "Virtual Desktops"
+        ],
+        "summary": "POST /api/dcv/capacity_groups/launch_policy",
+        "description": "POST operation for /api/dcv/capacity_groups/launch_policy",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-EDH-USER",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH username for authentication"
+          },
+          {
+            "name": "X-EDH-TOKEN",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH authentication token"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "software_stack_id",
+                  "instance_type_selection"
+                ],
+                "properties": {
+                  "software_stack_id": {
+                    "type": "string",
+                    "description": "Software stack ID"
+                  },
+                  "instance_type_selection": {
+                    "type": "string",
+                    "enum": [
+                      "both",
+                      "group",
+                      "type"
+                    ],
+                    "description": "both = an instance type or a capacity group (default); group = capacity groups only, the per-type picker is not offered; type = instance types only, groups are not offered. \"group\" is refused when the stack offers no capacity group with instance types in it."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid value, or group-only on a stack with no usable group"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Software stack not found"
+          },
+          "500": {
+            "description": "Server error"
+          }
+        }
+      }
+    },
+    "/api/dcv/capacity_groups/auto_permit": {
+      "post": {
+        "operationId": "setCapacityGroupAutoPermit",
+        "tags": [
+          "Virtual Desktops"
+        ],
+        "summary": "POST /api/dcv/capacity_groups/auto_permit",
+        "description": "POST operation for /api/dcv/capacity_groups/auto_permit",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "capacity_group_id",
+                  "auto_permit"
+                ],
+                "properties": {
+                  "capacity_group_id": {
+                    "type": "integer"
+                  },
+                  "auto_permit": {
+                    "type": "string",
+                    "description": "1/true/yes keeps the group's rungs usable on the stacks it is offered on even when the stack profile does not list them. 0/false/no holds the profile as the only authority and re-checks the ladder against every bound stack."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Turning it off left a rung outside a bound stack's profile"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Capacity group not found"
+          },
+          "500": {
+            "description": "Server error"
+          }
+        }
+      }
+    },
+    "/api/dcv/capacity_groups/start_preference": {
+      "post": {
+        "operationId": "setCapacityGroupStartPreference",
+        "tags": [
+          "Virtual Desktops"
+        ],
+        "summary": "POST /api/dcv/capacity_groups/start_preference",
+        "description": "POST operation for /api/dcv/capacity_groups/start_preference",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-EDH-USER",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "capacity_group_id",
+                  "start_preference"
+                ],
+                "properties": {
+                  "capacity_group_id": {
+                    "type": "string",
+                    "description": "Capacity group id"
+                  },
+                  "start_preference": {
+                    "type": "string",
+                    "enum": [
+                      "ready_first",
+                      "strict_order"
+                    ],
+                    "description": "ready_first tries a ready pool member of every priority before warming or launching anything, because a hot claim is instant and consumes no new capacity. strict_order honours the priority order literally: hot then warm per priority, in order."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid input"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Capacity group not found"
+          },
+          "500": {
+            "description": "Server error"
+          }
+        }
+      }
+    },
+    "/api/dcv/capacity_groups/<int:group_id>/revalidate": {
+      "get": {
+        "operationId": "revalidateCapacityGroup",
+        "tags": [
+          "Virtual Desktops"
+        ],
+        "summary": "GET /api/dcv/capacity_groups/<int:group_id>/revalidate",
+        "description": "GET operation for /api/dcv/capacity_groups/<int:group_id>/revalidate",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-EDH-USER",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH username for authentication"
+          },
+          {
+            "name": "X-EDH-TOKEN",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "EDH authentication token"
+          },
+          {
+            "name": "group_id",
+            "in": "path",
+            "schema": {
+              "type": "integer"
+            },
+            "required": true,
+            "description": "Capacity group ID"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success. message.valid is false when a later profile edit has stripped a type out from under the group.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "message": {
+                      "type": "object",
+                      "properties": {
+                        "valid": {
+                          "type": "boolean"
+                        },
+                        "error": {
+                          "type": "string"
+                        },
+                        "warnings": {
+                          "type": "array"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Capacity group not found"
+          },
+          "500": {
+            "description": "Server error"
+          }
+        }
+      }
+    },
     "/api/dcv/virtual_desktops/create": {
       "post": {
         "operationId": "createVirtualDesktop",
@@ -5619,7 +6721,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -5631,7 +6733,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           }
         ],
@@ -7181,7 +8283,7 @@
               "type": "string",
               "example": "admin.user"
             },
-            "description": "SOCA username for authentication (must be admin)"
+            "description": "EDH username for authentication (must be admin)"
           },
           {
             "in": "header",
@@ -7191,7 +8293,7 @@
               "type": "string",
               "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           },
           {
             "in": "query",
@@ -7340,7 +8442,7 @@
               "type": "string",
               "example": "admin.user"
             },
-            "description": "SOCA username for authentication (must be admin)"
+            "description": "EDH username for authentication (must be admin)"
           },
           {
             "in": "header",
@@ -7350,7 +8452,7 @@
               "type": "string",
               "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -7412,7 +8514,7 @@
                     },
                     "message": {
                       "type": "string",
-                      "example": "Engineering Profile registered successfully in SOCA"
+                      "example": "Engineering Profile registered successfully in EDH"
                     }
                   }
                 }
@@ -7555,7 +8657,7 @@
               "type": "string",
               "example": "admin.user"
             },
-            "description": "SOCA username for authentication (must be admin)"
+            "description": "EDH username for authentication (must be admin)"
           },
           {
             "in": "header",
@@ -7565,7 +8667,7 @@
               "type": "string",
               "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -7602,7 +8704,7 @@
                     },
                     "message": {
                       "type": "string",
-                      "example": "VDI Profile removed from SOCA"
+                      "example": "VDI Profile removed from EDH"
                     }
                   }
                 }
@@ -7721,7 +8823,7 @@
               "type": "string",
               "example": "admin.user"
             },
-            "description": "SOCA username for authentication (must be admin)"
+            "description": "EDH username for authentication (must be admin)"
           },
           {
             "in": "header",
@@ -7731,7 +8833,7 @@
               "type": "string",
               "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -8678,6 +9780,254 @@
         }
       }
     },
+    "/api/dcv/virtual_desktops/rename": {
+      "put": {
+        "operationId": "renameVirtualDesktop",
+        "tags": [
+          "Virtual Desktops"
+        ],
+        "summary": "Rename a virtual desktop",
+        "description": "Change the display title of a virtual desktop session. The title is a description only, so this is allowed in any session state and changes nothing about the running instance. Allowed for the session owner and for cluster administrators. Titles accept Unicode, including emoji and right-to-left scripts; invisible and control characters are removed.\n",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-EDH-USER",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "john.doe"
+            },
+            "description": "EDH username for authentication"
+          },
+          {
+            "in": "header",
+            "name": "X-EDH-TOKEN",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+            },
+            "description": "EDH authentication token"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "session_uuid",
+                  "session_name"
+                ],
+                "properties": {
+                  "session_uuid": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "UUID of the virtual desktop session",
+                    "example": "12345678-1234-1234-1234-123456789012"
+                  },
+                  "session_name": {
+                    "type": "string",
+                    "description": "New display title. Must contain at least one visible character. A title longer than 64 characters after normalization is truncated, not rejected.\n",
+                    "example": "Thermal run - March"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Desktop renamed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean",
+                      "example": true
+                    },
+                    "message": {
+                      "type": "object",
+                      "properties": {
+                        "session_uuid": {
+                          "type": "string"
+                        },
+                        "session_name": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or unusable parameters"
+          },
+          "401": {
+            "description": "Not authorized, or session not found"
+          },
+          "500": {
+            "description": "Database error during rename"
+          }
+        }
+      }
+    },
+    "/api/ad/computer_ou": {
+      "post": {
+        "operationId": "resolveAdComputerOu",
+        "tags": [
+          "Active Directory"
+        ],
+        "summary": "Resolve computer-object placement for an attested node",
+        "description": "Internal service endpoint. Returns the distinguished name of the OU this cluster places the node's computer object in, or an empty string when no OU is configured and the directory default applies.\n",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "instance_id",
+                  "node_class"
+                ],
+                "properties": {
+                  "instance_id": {
+                    "type": "string",
+                    "description": "Instance the authority attested from SenderId"
+                  },
+                  "node_class": {
+                    "type": "string",
+                    "description": "Node class the authority read from the caller's role"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Placement resolved"
+          },
+          "400": {
+            "description": "Missing/invalid parameters, or an unusable configured DN"
+          },
+          "401": {
+            "description": "Not authorized"
+          }
+        }
+      }
+    },
+    "/api/ad/offline_join": {
+      "post": {
+        "operationId": "provisionOfflineDomainJoin",
+        "tags": [
+          "Active Directory"
+        ],
+        "summary": "Mint an ODJ provisioning blob (Windows no-NTLM join)",
+        "description": "Internal service endpoint. Provisions an AD computer account in the OU this controller resolves for the node, and returns its [MS-ODJ] provisioning blob for `djoin /requestODJ /loadfile`.\n",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "machine_name",
+                  "instance_id",
+                  "node_class"
+                ],
+                "properties": {
+                  "machine_name": {
+                    "type": "string",
+                    "description": "Computer name to provision (authority-decided)"
+                  },
+                  "instance_id": {
+                    "type": "string",
+                    "description": "Instance the authority attested from SenderId"
+                  },
+                  "node_class": {
+                    "type": "string",
+                    "description": "Node class the authority read from the caller's role"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Blob provisioned"
+          },
+          "400": {
+            "description": "Missing/invalid parameters or provisioning failure"
+          },
+          "401": {
+            "description": "Not authorized"
+          }
+        }
+      }
+    },
+    "/api/ad/offline_join-rotation-test": {
+      "post": {
+        "operationId": "testAdOfflineJoinRotation",
+        "tags": [
+          "Active Directory"
+        ],
+        "summary": "POST /api/ad/offline_join-rotation-test",
+        "description": "POST operation for /api/ad/offline_join-rotation-test",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-EDH-TOKEN",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "description": "The AWSPENDING route token staged by the rotation Lambda"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The pending token verifies and the current one is still readable"
+          },
+          "401": {
+            "description": "The presented token is not the pending token"
+          },
+          "500": {
+            "description": "The route token secret is not configured"
+          }
+        }
+      }
+    },
     "/api/ldap/user": {
       "get": {
         "operationId": "getLdapUser",
@@ -9112,7 +10462,7 @@
               "minLength": 2,
               "example": "john"
             },
-            "description": "Typeahead filter (minimum 2 characters). When provided, returns a small filtered list with username and display_name instead of the full directory."
+            "description": "Typeahead filter (minimum 2 characters). When provided, returns a small filtered list with username, display_name and is_admin instead of the full directory."
           },
           {
             "name": "max_results",
@@ -9126,6 +10476,16 @@
               "example": 50
             },
             "description": "Maximum number of results to return in typeahead mode. Clamped to 1-200."
+          },
+          {
+            "name": "exists",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "example": "john.doe,jane.smith"
+            },
+            "description": "Repeat once per username to test for existence (max 200 per request). Returns the subset that exists as a list, without enumerating the directory."
           }
         ],
         "responses": {
@@ -9720,12 +11080,33 @@
                           "description": "LDAP Distinguished Name of the group",
                           "example": "cn=developers,ou=group,dc=edh-test,dc=internal"
                         },
+                        "member_details": {
+                          "type": "array",
+                          "description": "One entry per member, resolved to an account name. resolved is false when the member could not be resolved to a user account, in which case username carries the leading RDN value.",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "username": {
+                                "type": "string",
+                                "example": "john.doe"
+                              },
+                              "display_name": {
+                                "type": "string",
+                                "example": "John Doe"
+                              },
+                              "resolved": {
+                                "type": "boolean",
+                                "example": true
+                              }
+                            }
+                          }
+                        },
                         "members": {
                           "type": "array",
                           "items": {
                             "type": "string"
                           },
-                          "description": "List of group members",
+                          "description": "Group members exactly as the directory stores them -- memberUid values on openldap, member DNs on Active Directory",
                           "example": [
                             "john.doe",
                             "jane.smith"
@@ -9738,7 +11119,7 @@
               }
             }
           },
-          "203": {
+          "404": {
             "description": "Group not found",
             "content": {
               "application/json": {
@@ -10268,8 +11649,22 @@
                       "example": true
                     },
                     "message": {
-                      "type": "string",
-                      "example": "Authentication successful"
+                      "type": "object",
+                      "description": "The directory's own view of the authenticated account. \"user\" is the canonical account name the directory holds, which is NOT necessarily the name that was posted: a caller may log in with any attribute listed in /configuration/UserDirectory/login_attributes, and every downstream lookup keys on \"user\". Callers MUST use it rather than the name they sent.\n",
+                      "properties": {
+                        "user": {
+                          "type": "string",
+                          "example": "squaint"
+                        },
+                        "dn": {
+                          "type": "string",
+                          "example": "CN=Sean Quaint,OU=Users,DC=example,DC=com"
+                        },
+                        "detail": {
+                          "type": "string",
+                          "example": "User authenticated successfully"
+                        }
+                      }
                     }
                   }
                 }
@@ -10498,7 +11893,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "admin"
           },
           {
@@ -10509,7 +11904,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token"
           },
           {
@@ -10584,7 +11979,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "admin"
           },
           {
@@ -10595,7 +11990,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token"
           }
         ],
@@ -11430,7 +12825,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "admin"
           },
           {
@@ -11441,7 +12836,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token"
           },
           {
@@ -11472,11 +12867,26 @@
             "example": "true"
           },
           {
+            "name": "include_finished",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ],
+              "minLength": 1
+            },
+            "required": false,
+            "description": "Also return the job once it has finished",
+            "example": "true"
+          },
+          {
             "name": "job_id",
             "in": "query",
             "schema": {
               "type": "string",
-              "pattern": "^[0-9]+\\.[a-zA-Z0-9_.-]+$",
+              "pattern": "^[0-9]+(\\[[0-9]*\\])?(\\.[a-zA-Z0-9_.-]+)?$",
               "minLength": 1
             },
             "required": true,
@@ -11563,7 +12973,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "admin"
           },
           {
@@ -11574,7 +12984,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token"
           }
         ],
@@ -11661,7 +13071,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "admin"
           },
           {
@@ -11672,7 +13082,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token"
           }
         ],
@@ -11688,7 +13098,7 @@
                 "properties": {
                   "job_id": {
                     "type": "string",
-                    "pattern": "^[0-9]+\\.[a-zA-Z0-9_.-]+$",
+                    "pattern": "^[0-9]+(\\[[0-9]*\\])?(\\.[a-zA-Z0-9_.-]+)?$",
                     "minLength": 1,
                     "description": "ID of the job to delete",
                     "example": "123"
@@ -11767,7 +13177,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "admin"
           },
           {
@@ -11778,7 +13188,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token"
           },
           {
@@ -11885,7 +13295,7 @@
             "description": "Authentication required"
           },
           "500": {
-            "description": "SOCA scheduler error or JSON parsing failure"
+            "description": "EDH scheduler error or JSON parsing failure"
           }
         }
       }
@@ -11913,7 +13323,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "admin"
           },
           {
@@ -11924,7 +13334,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token"
           }
         ],
@@ -12037,7 +13447,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username to execute command as",
+            "description": "EDH username to execute command as",
             "example": "user.name"
           }
         ],
@@ -12345,7 +13755,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "user.name"
           },
           {
@@ -12356,7 +13766,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token"
           },
           {
@@ -12481,7 +13891,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication (must be admin)",
+            "description": "EDH username for authentication (must be admin)",
             "example": "admin.user"
           },
           {
@@ -12492,7 +13902,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token"
           }
         ],
@@ -12624,7 +14034,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "admin"
           },
           {
@@ -12635,7 +14045,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA password for the specified user",
+            "description": "EDH password for the specified user",
             "example": "mypassword"
           },
           {
@@ -12706,7 +14116,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "admin"
           },
           {
@@ -12717,7 +14127,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token"
           }
         ],
@@ -12776,6 +14186,78 @@
         }
       }
     },
+    "/api/user/webshell/validate": {
+      "get": {
+        "operationId": "validateWebshellCredential",
+        "tags": [
+          "User"
+        ],
+        "summary": "Confirm the presented credential may open a webshell session",
+        "description": "Called by the webshell service on a login node during the WebSocket upgrade. Refuses a user-minted scoped API token and returns the canonical user for the credential that authenticated.",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-EDH-USER",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "EDH username for authentication"
+          },
+          {
+            "name": "X-EDH-TOKEN",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "EDH authentication token"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Credential accepted for an interactive session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean",
+                      "example": true
+                    },
+                    "message": {
+                      "type": "object",
+                      "properties": {
+                        "user": {
+                          "type": "string",
+                          "description": "Canonical user the credential authenticated as"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Webshell or login nodes disabled on this cluster"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "The credential may not open an interactive session"
+          }
+        }
+      }
+    },
     "/api/target_nodes/schedule": {
       "put": {
         "operationId": "updateTargetNodeSchedule",
@@ -12802,7 +14284,7 @@
               "pattern": "^[a-zA-Z0-9._-]+$",
               "example": "john.doe"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "in": "header",
@@ -12813,7 +14295,7 @@
               "minLength": 1,
               "example": "abc123def456"
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -13084,7 +14566,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -13095,7 +14577,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "Authentication token for the SOCA user",
+            "description": "Authentication token for the EDH user",
             "example": "abc123token"
           },
           {
@@ -13232,7 +14714,7 @@
               "pattern": "^[a-zA-Z0-9._-]+$",
               "example": "admin"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "in": "header",
@@ -13243,7 +14725,7 @@
               "minLength": 1,
               "example": "abc123token"
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           },
           {
             "in": "query",
@@ -13326,7 +14808,7 @@
               "pattern": "^[a-zA-Z0-9._-]+$",
               "example": "admin"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "in": "header",
@@ -13337,7 +14819,7 @@
               "minLength": 1,
               "example": "abc123token"
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -13447,7 +14929,7 @@
                     },
                     "message": {
                       "type": "string",
-                      "example": "ami-12345678 registered successfully in SOCA as Ubuntu 20.04 LTS"
+                      "example": "ami-12345678 registered successfully in EDH as Ubuntu 20.04 LTS"
                     }
                   }
                 }
@@ -13493,7 +14975,7 @@
               "pattern": "^[a-zA-Z0-9._-]+$",
               "example": "admin"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "in": "header",
@@ -13504,7 +14986,7 @@
               "minLength": 1,
               "example": "abc123token"
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -13546,7 +15028,7 @@
                     },
                     "message": {
                       "type": "string",
-                      "example": "Software Stack removed from SOCA"
+                      "example": "Software Stack removed from EDH"
                     }
                   }
                 }
@@ -13592,7 +15074,7 @@
               "pattern": "^[a-zA-Z0-9._-]+$",
               "example": "admin"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "in": "header",
@@ -13603,7 +15085,7 @@
               "minLength": 1,
               "example": "abc123token"
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -13714,7 +15196,7 @@
                     },
                     "message": {
                       "type": "string",
-                      "example": "ami-12345678 updated successfully in SOCA"
+                      "example": "ami-12345678 updated successfully in EDH"
                     }
                   }
                 }
@@ -13759,7 +15241,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -13770,7 +15252,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "Authentication token for the SOCA user",
+            "description": "Authentication token for the EDH user",
             "example": "abc123token"
           }
         ],
@@ -13858,7 +15340,7 @@
               "pattern": "^[a-zA-Z0-9._-]+$",
               "example": "john.doe"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "in": "header",
@@ -13869,7 +15351,7 @@
               "minLength": 1,
               "example": "abc123def456"
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -14048,7 +15530,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -14059,7 +15541,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "Authentication token for the SOCA user",
+            "description": "Authentication token for the EDH user",
             "example": "abc123token"
           }
         ],
@@ -14200,7 +15682,7 @@
               "pattern": "^[a-zA-Z0-9._-]+$",
               "example": "admin"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "in": "header",
@@ -14211,7 +15693,7 @@
               "minLength": 1,
               "example": "abc123token"
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           },
           {
             "in": "query",
@@ -14293,7 +15775,7 @@
               "pattern": "^[a-zA-Z0-9._-]+$",
               "example": "admin"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "in": "header",
@@ -14304,7 +15786,7 @@
               "minLength": 1,
               "example": "abc123token"
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -14415,7 +15897,7 @@
               "pattern": "^[a-zA-Z0-9._-]+$",
               "example": "admin"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "in": "header",
@@ -14426,7 +15908,7 @@
               "minLength": 1,
               "example": "abc123token"
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -14521,7 +16003,7 @@
               "pattern": "^[a-zA-Z0-9._-]+$",
               "example": "admin"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "in": "header",
@@ -14532,7 +16014,7 @@
               "minLength": 1,
               "example": "abc123token"
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -14642,7 +16124,7 @@
               "pattern": "^[a-zA-Z0-9._-]+$",
               "example": "john.doe"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "in": "header",
@@ -14653,7 +16135,7 @@
               "minLength": 1,
               "example": "abc123def456"
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -14834,7 +16316,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "admin.user"
           },
           {
@@ -14845,7 +16327,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "Authentication token for the SOCA user",
+            "description": "Authentication token for the EDH user",
             "example": "abc123token"
           },
           {
@@ -14934,7 +16416,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "admin.user"
           },
           {
@@ -14945,7 +16427,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "Authentication token for the SOCA user",
+            "description": "Authentication token for the EDH user",
             "example": "abc123token"
           }
         ],
@@ -15013,7 +16495,7 @@
                     },
                     "message": {
                       "type": "string",
-                      "example": "high-performance-profile registered successfully in SOCA"
+                      "example": "high-performance-profile registered successfully in EDH"
                     }
                   }
                 }
@@ -15059,7 +16541,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "admin.user"
           },
           {
@@ -15070,7 +16552,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "Authentication token for the SOCA user",
+            "description": "Authentication token for the EDH user",
             "example": "abc123token"
           }
         ],
@@ -15109,7 +16591,7 @@
                     },
                     "message": {
                       "type": "string",
-                      "example": "Target Node Profile removed from SOCA"
+                      "example": "Target Node Profile removed from EDH"
                     }
                   }
                 }
@@ -15155,7 +16637,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "admin.user"
           },
           {
@@ -15166,7 +16648,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "Authentication token for the SOCA user",
+            "description": "Authentication token for the EDH user",
             "example": "abc123token"
           }
         ],
@@ -15283,7 +16765,7 @@
               "pattern": "^[a-zA-Z0-9._-]+$",
               "example": "john.doe"
             },
-            "description": "SOCA username for authentication"
+            "description": "EDH username for authentication"
           },
           {
             "in": "header",
@@ -15294,7 +16776,7 @@
               "minLength": 1,
               "example": "abc123def456"
             },
-            "description": "SOCA authentication token"
+            "description": "EDH authentication token"
           }
         ],
         "requestBody": {
@@ -15492,7 +16974,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "admin"
           },
           {
@@ -15503,7 +16985,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token"
           },
           {
@@ -15573,7 +17055,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "admin"
           },
           {
@@ -15584,7 +17066,7 @@
               "minLength": 1
             },
             "required": true,
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token"
           }
         ],
@@ -15708,11 +17190,6 @@
                           "endpoint": {
                             "type": "string",
                             "description": "Server endpoint URL"
-                          },
-                          "headers": {
-                            "type": "object",
-                            "nullable": true,
-                            "description": "Optional HTTP headers for the server connection"
                           }
                         }
                       }
@@ -16135,7 +17612,7 @@
               "maxLength": 100,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication (must be admin)",
+            "description": "EDH username for authentication (must be admin)",
             "example": "admin.user"
           },
           {
@@ -16147,7 +17624,7 @@
               "minLength": 10,
               "maxLength": 1000
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
           },
           {
@@ -16300,7 +17777,7 @@
               "maxLength": 100,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication (must be admin)",
+            "description": "EDH username for authentication (must be admin)",
             "example": "admin.user"
           },
           {
@@ -16312,7 +17789,7 @@
               "minLength": 10,
               "maxLength": 1000
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
           }
         ],
@@ -16479,7 +17956,7 @@
               "maxLength": 100,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication (must be admin)",
+            "description": "EDH username for authentication (must be admin)",
             "example": "admin.user"
           },
           {
@@ -16491,7 +17968,7 @@
               "minLength": 10,
               "maxLength": 1000
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
           }
         ],
@@ -16659,7 +18136,7 @@
               "maxLength": 100,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication (must be admin)",
+            "description": "EDH username for authentication (must be admin)",
             "example": "admin.user"
           },
           {
@@ -16671,7 +18148,7 @@
               "minLength": 10,
               "maxLength": 1000
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
           }
         ],
@@ -16813,7 +18290,7 @@
               "maxLength": 100,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication (must be admin)",
+            "description": "EDH username for authentication (must be admin)",
             "example": "admin.user"
           },
           {
@@ -16825,7 +18302,7 @@
               "minLength": 10,
               "maxLength": 1000
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
           },
           {
@@ -16984,7 +18461,7 @@
               "maxLength": 100,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication (must be admin)",
+            "description": "EDH username for authentication (must be admin)",
             "example": "admin.user"
           },
           {
@@ -16996,7 +18473,7 @@
               "minLength": 10,
               "maxLength": 1000
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
           }
         ],
@@ -17145,7 +18622,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -17157,7 +18634,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           },
           {
@@ -17348,7 +18825,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -17360,7 +18837,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           },
           {
@@ -17732,7 +19209,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -17744,7 +19221,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           }
         ],
@@ -17858,6 +19335,87 @@
         }
       }
     },
+    "/api/placement/history": {
+      "get": {
+        "operationId": "getPlacementHistory",
+        "tags": [
+          "Placement"
+        ],
+        "summary": "GET /api/placement/history",
+        "description": "GET operation for /api/placement/history",
+        "security": [
+          {
+            "socaAuth": [],
+            "socaToken": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "domain",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Who owns the ordered candidate list. \"vdi_capacity_group\" today; any lower-case slug is accepted so a new subsystem (for example \"hpc_queue\") can record history without a change here."
+          },
+          {
+            "name": "subject_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Id of the candidate list within its domain"
+          },
+          {
+            "name": "window_days",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Look-back window; defaults to 30, capped at the 90-day retention"
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "summary",
+                "raw"
+              ]
+            },
+            "description": "summary (default) returns the aggregated counts: per candidate in LAUNCH units (reached / served / refused) and per (candidate, AZ) in PROBE units (probes and what each answered). raw returns the underlying records, newest first."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Max records for view=raw (default 100, max 500)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid input"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "500": {
+            "description": "Server error"
+          }
+        }
+      }
+    },
     "/api/containers/ecr/repository": {
       "get": {
         "operationId": "listEcrRepositoryImages",
@@ -17865,7 +19423,7 @@
           "Elastic Container Registry (ECR)"
         ],
         "summary": "Retrieve ECR repository images",
-        "description": "Lists Amazon ECR images from repositories tagged with the current SOCA cluster ID",
+        "description": "Lists Amazon ECR images from repositories tagged with the current EDH cluster ID",
         "security": [
           {
             "socaAuth": [],
@@ -17883,7 +19441,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -17895,7 +19453,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           },
           {
@@ -18067,7 +19625,7 @@
           "Elastic Kubernetes Service (EKS)"
         ],
         "summary": "List available EKS clusters",
-        "description": "Retrieves a list of EKS clusters that are tagged for visibility with the current SOCA cluster ID",
+        "description": "Retrieves a list of EKS clusters that are tagged for visibility with the current EDH cluster ID",
         "security": [
           {
             "socaAuth": [],
@@ -18085,7 +19643,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -18097,7 +19655,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           },
           {
@@ -18248,7 +19806,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -18260,7 +19818,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           },
           {
@@ -18288,20 +19846,6 @@
             },
             "description": "Name of the job to retrieve",
             "example": "simulation-job-001"
-          },
-          {
-            "name": "namespace",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 63,
-              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
-              "default": "default"
-            },
-            "description": "Kubernetes namespace",
-            "example": "default"
           }
         ],
         "responses": {
@@ -18515,7 +20059,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -18527,7 +20071,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           }
         ],
@@ -18557,15 +20101,6 @@
                     "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
                     "description": "Name of the job to delete",
                     "example": "simulation-job-001"
-                  },
-                  "namespace": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 63,
-                    "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
-                    "default": "default",
-                    "description": "Kubernetes namespace where the job is located",
-                    "example": "default"
                   }
                 }
               }
@@ -18745,7 +20280,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -18757,7 +20292,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           },
           {
@@ -18772,20 +20307,6 @@
             },
             "description": "Name of the EKS cluster to query",
             "example": "my-soca-cluster"
-          },
-          {
-            "name": "namespace",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 63,
-              "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
-              "default": "default"
-            },
-            "description": "Kubernetes namespace to search in",
-            "example": "default"
           }
         ],
         "responses": {
@@ -19012,7 +20533,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -19024,7 +20545,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           },
           {
@@ -19191,7 +20712,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -19203,7 +20724,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           }
         ],
@@ -19395,7 +20916,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -19407,7 +20928,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           }
         ],
@@ -19589,7 +21110,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -19601,7 +21122,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           },
           {
@@ -19813,7 +21334,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -19825,7 +21346,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           },
           {
@@ -20008,7 +21529,7 @@
               "maxLength": 64,
               "pattern": "^[a-zA-Z0-9._-]+$"
             },
-            "description": "SOCA username for authentication",
+            "description": "EDH username for authentication",
             "example": "john.doe"
           },
           {
@@ -20020,7 +21541,7 @@
               "minLength": 1,
               "maxLength": 256
             },
-            "description": "SOCA authentication token",
+            "description": "EDH authentication token",
             "example": "abc123token456"
           },
           {

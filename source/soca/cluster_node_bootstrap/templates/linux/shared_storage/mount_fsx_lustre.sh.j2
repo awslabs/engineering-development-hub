@@ -7,14 +7,14 @@
 
   {% include "templates/linux/shared_storage/fstab_wrapper.sh.j2" %}
 
-  {% if context.get("/job/BaseOS") in ("rhel7", "rhel8", "rhel9", "rocky8", "rocky9") %}
+  {% if context.get("/job/BaseOS") in ("rhel7", "rhel8", "rhel9", "rhel10", "rocky8", "rocky9", "rocky10") %}
     function rhel_driver_install {
       log_info "Installing FSx Lustre Driver for RHEL based distro"
       local EL_VERSION=${1}
       local REPO_VERSION_REWRITE=${2}
 
-      if [[ ! ${EL_VERSION} =~ ^(7|8|9)$ ]]; then
-        log_error "EL Version must be either 7, 8 or 9"
+      if [[ ! ${EL_VERSION} =~ ^(7|8|9|10)$ ]]; then
+        log_error "EL Version must be either 7, 8, 9 or 10"
       else
         log_info "Getting FSx Lustre repo for RHEL distros version ${EL_VERSION}"
 
@@ -35,7 +35,7 @@
           log_warning "Unable to locate ${EDH_BOOTSTRAP_ASSETS_FOLDER}/fsx-rpm-public-key.asc, installing without gpgcheck"
           packages_install kmod-lustre-client lustre-client --nogpgcheck
         else
-          {% if context.get("/job/BaseOS") in ("centos7", "rhel7", "rhel8", "rhel9", "rocky8", "rocky9") %}
+          {% if context.get("/job/BaseOS") in ("centos7", "rhel7", "rhel8", "rhel9", "rhel10", "rocky8", "rocky9", "rocky10") %}
             rpm --import "${EDH_BOOTSTRAP_ASSETS_FOLDER}/fsx-rpm-public-key.asc"
           {% endif %}
           packages_install kmod-lustre-client lustre-client
@@ -183,7 +183,14 @@
               *"5.14.0-70"*) rhel_driver_install 9 's#9#9.0#' ;;
               *) log_error "Can't install FSx for Lustre client as kernel version $KERNEL isn't matching expected versions for EL9";;
             esac
-        {% elif context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404") %}
+        {% elif context.get("/job/BaseOS") in ("rhel10", "rocky10") %}
+            case "$KERNEL$MACHINE" in
+              *"6.12.0-211"*) rhel_driver_install 10 ;;
+              *"6.12.0-124"*) rhel_driver_install 10 's#10#10.1#' ;;
+              *) log_error "Can't install FSx for Lustre client as kernel version $KERNEL isn't matching expected versions for EL10";;
+            esac
+            
+        {% elif context.get("/job/BaseOS") in ("ubuntu2204", "ubuntu2404", "ubuntu2604") %}
             file_download --download-url="https://fsx-lustre-client-repo-public-keys.s3.amazonaws.com/fsx-ubuntu-public-key.asc" --save-as="${EDH_BOOTSTRAP_ASSETS_FOLDER}/fsx-ubuntu-public-key.asc"
             gpg --dearmor < ${EDH_BOOTSTRAP_ASSETS_FOLDER}/fsx-ubuntu-public-key.asc | sudo tee /usr/share/keyrings/fsx-ubuntu-public-key.gpg >/dev/null
             echo "deb [signed-by=/usr/share/keyrings/fsx-ubuntu-public-key.gpg] https://fsx-lustre-client-repo.s3.amazonaws.com/ubuntu $(lsb_release -cs) main" > /etc/apt/sources.list.d/fsxlustreclientrepo.list

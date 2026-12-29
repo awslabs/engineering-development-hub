@@ -9,12 +9,18 @@ from flask import request, redirect, session, flash, abort, g
 from flask_babel import gettext as _
 import logging
 from typing import Optional
+from utils.error import SocaError
 from utils.http_client import SocaHttpClient
+from utils.identity_provider_client import BIND_FAILED_MESSAGE
 from utils.response import SocaResponse
+from utils import auth_response_deadline
 import feature_flags
 from utils.token_service import (
     validate_token as _validate_token_v2,
     get_or_rotate_session_token,
+    revoke_session_token_record,
+    session_login_expired,
+    stamp_session_login,
 )
 
 logger = logging.getLogger("soca_logger")
@@ -88,12 +94,27 @@ def validate_api_key(
     record = ApiKeys.query.filter_by(user=user, token=token, is_active=True).first()
     if not record:
         return False
+    if getattr(record, "suspended_at", None):
+        logger.warning("Refusing a suspended API key for %s", user)
+        g.auth_denied_reason = "suspended"
+        return False
     if check_sudo:
         from utils.group_resolver import is_sudoer
 
         if not is_sudoer(user):
             return False
     return True
+
+
+def account_refused(user: Optional[str] = None) -> bool:
+    """Whether the directory reports this account missing or disabled. Cached
+    300s. Call only after a credential was accepted, so an unauthenticated
+    header cannot drive a lookup. An unknown state never refuses."""
+    if not Validators.is_string_not_empty(value=user) or user == "_root":
+        return False
+    from utils.account_state import account_blocks_access
+
+    return account_blocks_access(user=user).get("message") is True
 
 
 def validate_api_token(
@@ -142,12 +163,29 @@ def validate_token(
 
 def validate_password(
     user: Optional[str] = None, password: Optional[str] = None
-) -> bool:
-    logger.debug(f"Validate if pair or username/password is valid for {user}")
+) -> SocaResponse:
+    """Verify a username/password pair against the directory.
+
+    Does NOT time the attempt. The hold belongs to the
+    constant_time_auth_response decorator on whichever route is being served,
+    so a route that returns before reaching this helper is held on the same
+    deadline as one that reaches it.
+
+    A failure carries BIND_FAILED_MESSAGE rather than anything the directory
+    said, so a caller that surfaces the message cannot leak which usernames
+    exist. Callers MUST test `.success`: a SocaError is a truthy object, so
+    using the result for truthiness reads a failed bind as a pass.
+
+    On success the message is the canonical directory name for the account.
+    """
+    logger.debug("Validate if pair or username/password is valid for %s", user)
     if user is None or password is None:
-        return False
+        return SocaError.IDENTITY_PROVIDER_ERROR(helper=BIND_FAILED_MESSAGE)
     else:
         # password are not stored in DB. We determine successfully login via LDAP bind
+        # Not bounded to the deadline: the endpoint's post-bind work needs
+        # valid credentials and may take seconds. The bind is bounded inside
+        # the endpoint.
         check_auth = SocaHttpClient(
             endpoint="/api/ldap/authenticate",
             headers={"X-EDH-TOKEN": config.Config.API_ROOT_KEY},
@@ -155,10 +193,20 @@ def validate_password(
 
         if check_auth.get("success") is True:
             logger.debug(f"Valid login received for {user}")
-            return True
+            _resolved = check_auth.get("message")
+            _canonical = (
+                _resolved.get("user") if Validators.is_dict(value=_resolved) else None
+            )
+            if not _canonical:
+                logger.warning(
+                    "Authenticate did not resolve a canonical name for %s; falling back to the posted login",
+                    user,
+                )
+                _canonical = user.lower()
+            return SocaResponse(success=True, message=_canonical)
         else:
             logger.error(f"Invalid login received for {user}")
-            return False
+            return SocaError.IDENTITY_PROVIDER_ERROR(helper=BIND_FAILED_MESSAGE)
 
 
 from utils.validators import Validators
@@ -177,14 +225,17 @@ def _feature_flag_member_of_any(login, group_refs):
     from utils.group_resolver import resolve_membership
 
     for _group_ref in group_refs:
-        _member = resolve_membership(login, _group_ref)
+        _member = resolve_membership(login=login, group_ref=_group_ref)
         if _member.get("success") is True and _member.get("message") is True:
             return True
     return False
 
 
 # Enable/Disable feature
-def feature_flag(flag_name, mode):
+# pre_auth=True reads only the global switch and the dependency chain: before
+# authentication the per-user rules can only be read off the X-EDH-USER
+# header, and their reply tells an anonymous caller which names are listed.
+def feature_flag(flag_name, mode, pre_auth=False):
     def decorator(f):
         @wraps(f)
         def wrapped(*args, **kwargs):
@@ -199,8 +250,19 @@ def feature_flag(flag_name, mode):
             if _ff.get("success") is not True:
                 return _deny_access(_("Invalid feature flag configuration"))
             _feature = _ff.get("message")
-            _current_user = session.get("user") or request.headers.get("X-EDH-USER")
-            logger.debug(f"Checking {_current_user} permission to {_feature}")
+            # The authenticated identity first: a raw header is whatever the
+            # caller typed, and the directory resolves it to another spelling.
+            # The header names the user only after a root key authenticated, or pre-auth.
+            _authenticated = g.get("authenticated_user")
+            _header_trusted = pre_auth or _authenticated == "_root"
+            if _authenticated == "_root":
+                _authenticated = None
+            _current_user = (
+                _authenticated
+                or session.get("user")
+                or (request.headers.get("X-EDH-USER") if _header_trusted else None)
+            )
+            logger.debug("Checking %s permission to %s", _current_user, _feature)
 
             if not Validators.is_dict(_feature):
                 return _deny_access(_("Invalid feature flag configuration"))
@@ -269,13 +331,18 @@ def feature_flag(flag_name, mode):
                     if d not in _visited
                 )
 
+            if pre_auth:
+                return f(*args, **kwargs)
+
             _denied_users = _feature.get("denied_users", []) or []
             _allowed_users = _feature.get("allowed_users", []) or []
             _denied_groups = _feature.get("denied_groups", []) or []
             _allowed_groups = _feature.get("allowed_groups", []) or []
 
             # Explicit deny by user (deny always wins over any allow)
-            if _current_user in _denied_users:
+            if feature_flags.user_denied(
+                user=_current_user, denied_users=_denied_users
+            ):
                 return _deny_access(
                     _(
                         "Feature not available for you on this EDH cluster. Please contact your Administrator to enable it."
@@ -283,7 +350,9 @@ def feature_flag(flag_name, mode):
                 )
 
             # Explicit deny by group membership (fail-closed resolver)
-            if _feature_flag_member_of_any(_current_user, _denied_groups):
+            if _feature_flag_member_of_any(
+                login=_current_user, group_refs=_denied_groups
+            ):
                 return _deny_access(
                     _(
                         "Feature not available for you on this EDH cluster. Please contact your Administrator to enable it."
@@ -294,9 +363,10 @@ def feature_flag(flag_name, mode):
             # empty; otherwise the user must be named in allowed_users OR be a
             # member of one of allowed_groups.
             if _allowed_users or _allowed_groups:
-                _permitted = (
-                    _current_user in _allowed_users
-                    or _feature_flag_member_of_any(_current_user, _allowed_groups)
+                _permitted = feature_flags.user_listed(
+                    user=_current_user, users=_allowed_users
+                ) or _feature_flag_member_of_any(
+                    login=_current_user, group_refs=_allowed_groups
                 )
                 if not _permitted:
                     return _deny_access(
@@ -342,6 +412,112 @@ def restricted_api(f):
     return restricted_resource
 
 
+# --- Route-scoped service auth for the AD OTP ODJ endpoint (design 10.7) -------
+# Accepts ONLY the dedicated route token (X-EDH-TOKEN), never the root API key,
+# so a compromise of this single caller (the authority Lambda) cannot reach any
+# other restricted route. Token lives in Secrets Manager (BSC5); resolved via the
+# ARN SSM param and cached briefly so rotation propagates without a restart.
+import hmac as _hmac
+import time as _time
+from utils.config import SocaConfig, get_optional_config
+from utils.error import SocaError
+from utils.aws.secretsmanager_client import SocaSecret
+
+_AD_OTP_WEB_TOKEN_CACHE = {
+    "tokens": [],
+    "expires": 0.0,
+    "miss_window_start": 0.0,
+    "miss_refreshes": 0,
+}
+_AD_OTP_WEB_TOKEN_TTL = 300
+# Empty results expire on this instead of the full TTL: a Secrets Manager
+# failure must not persist a no-tokens state for five minutes, and must not
+# leave every request re-reading either.
+_AD_OTP_WEB_TOKEN_EMPTY_TTL = 30
+# Refreshes allowed per window on the miss path. A budget rather than one
+# timestamp, so a caller presenting a wrong token cannot starve a legitimate
+# caller presenting a just-promoted one, and rather than a per-token key,
+# because the key space belongs to the caller and would lift the ceiling
+# entirely.
+_AD_OTP_WEB_TOKEN_MISS_WINDOW = 30
+_AD_OTP_WEB_TOKEN_MISS_BUDGET = 3
+
+
+def _ad_otp_web_tokens(after_miss: bool = False) -> list:
+    # Return the currently-valid route tokens. During a secret rotation BOTH
+    # AWSCURRENT and AWSPREVIOUS are accepted, so an in-flight caller still
+    # presenting the not-yet-refreshed token is not spuriously rejected (BSC5
+    # rotation overlap). AWSPREVIOUS is absent before the first rotation --
+    # that is expected and simply yields a single-token list.
+    #
+    # after_miss re-reads the secret while the cache is still live. Rotation
+    # promotes AWSPENDING to AWSCURRENT, and that token is in neither half of a
+    # cache filled before the promotion, so the authority would be rejected for
+    # the rest of the TTL. The re-read is budgeted so a caller presenting a
+    # wrong token cannot drive one Secrets Manager call per request.
+    _now = _time.time()
+    if after_miss:
+        _window_age = _now - _AD_OTP_WEB_TOKEN_CACHE["miss_window_start"]
+        if _window_age >= _AD_OTP_WEB_TOKEN_MISS_WINDOW:
+            _AD_OTP_WEB_TOKEN_CACHE["miss_window_start"] = _now
+            _AD_OTP_WEB_TOKEN_CACHE["miss_refreshes"] = 0
+        if _AD_OTP_WEB_TOKEN_CACHE["miss_refreshes"] >= _AD_OTP_WEB_TOKEN_MISS_BUDGET:
+            return []
+        _AD_OTP_WEB_TOKEN_CACHE["miss_refreshes"] += 1
+    elif _now < _AD_OTP_WEB_TOKEN_CACHE["expires"]:
+        # Served even when empty: a read that yielded nothing is an answer, and
+        # without this every request on that path re-reads the secret twice.
+        return _AD_OTP_WEB_TOKEN_CACHE["tokens"]
+    _arn_result = get_optional_config(
+        key="/configuration/UserDirectory/ad_otp_join/web_api_token_secret_arn"
+    )
+    if not _arn_result.success:
+        logger.error(
+            "Unable to read web_api_token_secret_arn: %s", _arn_result.message
+        )
+    _arn = _arn_result.message if _arn_result.success else None
+    _tokens = []
+    if _arn:
+        for _stage in ("AWSCURRENT", "AWSPREVIOUS"):
+            _resp = SocaSecret(
+                secret_id=_arn, secret_id_prefix="", version_stage=_stage
+            ).get_secret()
+            if _resp.get("success"):
+                _tok = (_resp.get("message") or {}).get("token")
+                if _tok and Validators.is_string(value=_tok):
+                    _tokens.append(_tok)
+    _AD_OTP_WEB_TOKEN_CACHE["tokens"] = _tokens
+    _AD_OTP_WEB_TOKEN_CACHE["expires"] = _now + (
+        _AD_OTP_WEB_TOKEN_TTL if _tokens else _AD_OTP_WEB_TOKEN_EMPTY_TTL
+    )
+    return _tokens
+
+
+def web_service_token(f):
+    @wraps(f)
+    def _guarded(*args, **kwargs):
+        _presented = request.headers.get("X-EDH-TOKEN", None)
+        if not _presented:
+            return SocaError.CLIENT_MISSING_HEADER(
+                header="X-EDH-TOKEN",
+                helper="This route accepts only its own service token",
+                status_code=401,
+            ).as_flask()
+        # Compared as bytes: compare_digest rejects a str carrying any
+        # non-ASCII codepoint, which a client controls through the header.
+        _probe = _presented.encode()
+        for _after_miss in (False, True):
+            for _token in _ad_otp_web_tokens(after_miss=_after_miss):
+                if _hmac.compare_digest(_probe, _token.encode()):
+                    return f(*args, **kwargs)
+        return SocaError.API_KEY_ERROR(
+            helper="The presented token is not the route token for this endpoint",
+            status_code=401,
+        ).as_flask()
+
+    return _guarded
+
+
 # Admin API: same auth paths as private_api, but every path additionally
 # requires sudo. Accepts (0) the Flask root API key, (1) an X-EDH-USER +
 # X-EDH-TOKEN pair belonging to a sudoer (validated via /api/ldap/sudo), or
@@ -366,6 +542,8 @@ def admin_api(f):
         _user = request.headers.get("X-EDH-USER", None)
         if _user and _token:
             if validate_token(user=_user, token=_token, check_sudo=True):
+                if account_refused(user=_user):
+                    return {"success": False, "message": _("Not authorized")}, 401
                 g.authenticated_user = _user
                 return f(*args, **kwargs)
             return {"success": False, "message": _("Not authorized")}, 401
@@ -380,7 +558,11 @@ def admin_api(f):
             _sess_token = session["api_key"]
             if not _header_user_matches_session(_user, _sess_user):
                 return {"success": False, "message": _("Not authorized")}, 401
+            if session_login_expired(flask_session=session).get("message") is True:
+                return {"success": False, "message": _("Not authorized")}, 401
             if validate_token(user=_sess_user, token=_sess_token, check_sudo=True):
+                if account_refused(user=_sess_user):
+                    return {"success": False, "message": _("Not authorized")}, 401
                 g.authenticated_user = _sess_user
                 return f(*args, **kwargs)
             return {"success": False, "message": _("Not authorized")}, 401
@@ -400,7 +582,14 @@ def retrieve_api_key(f):
         token = request.headers.get("X-EDH-TOKEN", None)
         if token == config.Config.API_ROOT_KEY:
             g.authenticated_user = "_root"
+            auth_response_deadline.release_without_hold()
             return f(*args, **kwargs)
+
+        from utils.oidc_provider import password_login_allowed
+
+        if password_login_allowed().get("message") is not True:
+            auth_response_deadline.release_without_hold()
+            return SocaError.SSO_REQUIRED().as_flask()
 
         # Ensure requester can only retrieve her/his own key
         get_key_for_user = request.args.get("user", None)
@@ -410,7 +599,19 @@ def retrieve_api_key(f):
             )
             return {"success": False, "message": _("Not authorized")}, 401
         else:
-            if validate_password(user, password):
+            if (_bind := validate_password(user=user, password=password)).success:
+                # The key is stored under the name in the query string, so that
+                # name must be the one the bind resolved to and not another
+                # spelling of it.
+                if _bind.message.lower() != get_key_for_user.lower():
+                    logger.error(
+                        "Refusing an API key request for %s: the credential belongs to %s",
+                        get_key_for_user,
+                        _bind.message,
+                    )
+                    return {"success": False, "message": _("Not authorized")}, 401
+                g.authenticated_user = _bind.message
+                auth_response_deadline.release_without_hold()
                 return f(*args, **kwargs)
 
         return {"success": False, "message": _("Not authorized")}, 401
@@ -433,6 +634,8 @@ def private_api(f):
         _user = request.headers.get("X-EDH-USER", None)
         if _user and _token:
             if validate_token(user=_user, token=_token, check_sudo=False):
+                if account_refused(user=_user):
+                    return {"success": False, "message": _("Not authorized")}, 401
                 g.authenticated_user = _user
                 return f(*args, **kwargs)
             return {"success": False, "message": _("Not authorized")}, 401
@@ -443,7 +646,11 @@ def private_api(f):
             _sess_token = session["api_key"]
             if not _header_user_matches_session(_user, _sess_user):
                 return {"success": False, "message": _("Not authorized")}, 401
+            if session_login_expired(flask_session=session).get("message") is True:
+                return {"success": False, "message": _("Not authorized")}, 401
             if validate_token(user=_sess_user, token=_sess_token, check_sudo=False):
+                if account_refused(user=_sess_user):
+                    return {"success": False, "message": _("Not authorized")}, 401
                 g.authenticated_user = _sess_user
                 return f(*args, **kwargs)
             return {"success": False, "message": _("Not authorized")}, 401
@@ -459,8 +666,39 @@ def login_required(f):
     def validate_account(*args, **kwargs):
 
         if "user" in session:
-            # Use the new session token system: get or rotate on expiry
-            get_or_rotate_session_token(session, session["user"])
+            stamp_session_login(flask_session=session)
+            if session_login_expired(flask_session=session).get("message") is True:
+                logger.info(
+                    "Ending the web session for %s: maximum lifetime reached",
+                    session["user"],
+                )
+                revoke_session_token_record(flask_session=session)
+                session.clear()
+                flash(_("Session ended. Sign in again."), "error")
+                return redirect("/login")
+
+            _session_token = get_or_rotate_session_token(
+                flask_session=session, user=session["user"]
+            )
+            if _session_token.success is not True:
+                logger.info(
+                    "Ending the web session for %s: %s",
+                    session["user"],
+                    _session_token.message,
+                )
+                session.clear()
+                flash(_("Session ended. Sign in again."), "error")
+                return redirect("/login")
+
+            if account_refused(user=session["user"]):
+                logger.warning(
+                    "Ending the web session for %s: the directory no longer accepts it",
+                    session["user"],
+                )
+                revoke_session_token_record(flask_session=session)
+                session.clear()
+                flash(_("Session ended. Sign in again."), "error")
+                return redirect("/login")
 
             # Sync sudoers status from LDAP. Cached 60s (utils.group_resolver.is_sudoer):
             # calling /api/ldap/sudo on every page view hammered the directory.
@@ -470,19 +708,22 @@ def login_required(f):
 
             return f(*args, **kwargs)
         else:
-            if config.Config.ENABLE_SSO:
-                data = {
-                    "redirect_uri": config.Config.COGNITO_CALLBACK_URL,
-                    "client_id": config.Config.COGNITO_APP_ID,
-                    "response_type": "code",
-                    "state": request.path,
-                }
-                oauth_url = (
-                    config.Config.COGNITO_OAUTH_AUTHORIZE_ENDPOINT
-                    + "?"
-                    + urllib.parse.urlencode(data)
-                )
-                return redirect(oauth_url)
+            from utils.oidc_provider import sso_enabled
+
+            if sso_enabled().get("message") is True:
+                import oidc_auth
+
+                _redirect = oidc_auth.authorization_redirect(next_path=request.path)
+                if _redirect.get("success") is not True:
+                    logger.error(
+                        "Unable to start single sign-on: %s", _redirect.get("message")
+                    )
+                    flash(
+                        _("Single sign-on is unavailable."),
+                        "error",
+                    )
+                    return redirect("/login")
+                return redirect(_redirect.get("message"))
             else:
                 request_to_forward = request.path
                 if request_to_forward == "/":

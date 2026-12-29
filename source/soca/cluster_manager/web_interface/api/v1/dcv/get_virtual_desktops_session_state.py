@@ -12,11 +12,13 @@
 ######################################################################################################################
 
 
+from flask import request
 from flask_restful import Resource, reqparse
 import logging
 from models import db, VirtualDesktopSessions
 from utils.response import SocaResponse
 from utils.error import SocaError
+from utils.session_authz import can_access_session
 from decorators import private_api
 
 logger = logging.getLogger("soca_logger")
@@ -43,7 +45,7 @@ class GetVirtualDesktopsSessionState(Resource):
               minLength: 1
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: "john.doe"
           - name: X-EDH-TOKEN
             in: header
@@ -52,7 +54,7 @@ class GetVirtualDesktopsSessionState(Resource):
               type: string
               minLength: 1
               maxLength: 256
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "abc123token456"
           - name: session_uuid
             in: query
@@ -160,7 +162,11 @@ class GetVirtualDesktopsSessionState(Resource):
             return SocaError.CLIENT_MISSING_PARAMETER(
                 parameter="session_uuid"
             ).as_flask()
-        
+
+        _user = request.headers.get("X-EDH-USER")
+        if not _user:
+            return SocaError.CLIENT_MISSING_HEADER(header="X-EDH-USER").as_flask()
+
         _sessions_uuid = args["session_uuid"].split(",")
         _session_results = {}
         for _session in _sessions_uuid:
@@ -169,6 +175,15 @@ class GetVirtualDesktopsSessionState(Resource):
                 VirtualDesktopSessions.is_active == True,
             ).first()
             if _check_session:
+                # Skip rather than 403: a row the caller cannot read answers
+                # like one that does not exist.
+                if not can_access_session(
+                    user=_user, session_owner=_check_session.session_owner
+                ):
+                    logger.warning(
+                        f"{_user} polled session state for a desktop they do not own, ignoring"
+                    )
+                    continue
                 _session_results[_check_session.session_uuid] = {
                     "state": _check_session.session_state,
                     "ssm_ping": _check_session.ssm_ping_status or "Unknown",
@@ -192,11 +207,18 @@ class GetVirtualDesktopsSessionState(Resource):
                 # desktop's CURRENT live session and hand its uuid back as
                 # `current_session_uuid`. The client repoints to the live session
                 # instead of connecting to the dead one -- deterministic (driven
-                # by the DB row, not a timer) and gated to the desktop's owner.
+                # by the DB row, not a timer) and gated to the caller.
                 _old = VirtualDesktopSessions.query.filter(
                     VirtualDesktopSessions.session_uuid == _session,
                 ).first()
                 if _old:
+                    if not can_access_session(
+                        user=_user, session_owner=_old.session_owner
+                    ):
+                        logger.warning(
+                            f"{_user} polled session state for a desktop they do not own, ignoring"
+                        )
+                        continue
                     _successor = (
                         VirtualDesktopSessions.query.filter(
                             VirtualDesktopSessions.session_name == _old.session_name,

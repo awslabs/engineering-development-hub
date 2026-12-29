@@ -41,13 +41,13 @@ class UserTokenRenew(Resource):
             required: true
             schema:
               type: string
-            description: SOCA username for authentication
+            description: EDH username for authentication
           - name: X-EDH-TOKEN
             in: header
             required: true
             schema:
               type: string
-            description: SOCA authentication token
+            description: EDH authentication token
           - name: token_id
             in: path
             required: true

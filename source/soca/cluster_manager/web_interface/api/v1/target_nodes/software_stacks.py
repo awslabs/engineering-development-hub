@@ -112,7 +112,7 @@ class TargetNodeSoftwareStacksManager(Resource):
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
               example: "admin"
-            description: SOCA username for authentication
+            description: EDH username for authentication
           - in: header
             name: X-EDH-TOKEN
             required: true
@@ -120,7 +120,7 @@ class TargetNodeSoftwareStacksManager(Resource):
               type: string
               minLength: 1
               example: "abc123token"
-            description: SOCA authentication token
+            description: EDH authentication token
           - in: query
             name: software_stack_id
             required: false
@@ -156,7 +156,7 @@ class TargetNodeSoftwareStacksManager(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA authentication using username and token headers
+              description: EDH authentication using username and token headers
         """
         parser = reqparse.RequestParser()
         parser.add_argument("software_stack_id", type=str, location="args")
@@ -217,7 +217,7 @@ class TargetNodeSoftwareStacksManager(Resource):
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
               example: "admin"
-            description: SOCA username for authentication
+            description: EDH username for authentication
           - in: header
             name: X-EDH-TOKEN
             required: true
@@ -225,7 +225,7 @@ class TargetNodeSoftwareStacksManager(Resource):
               type: string
               minLength: 1
               example: "abc123token"
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:
@@ -310,7 +310,7 @@ class TargetNodeSoftwareStacksManager(Resource):
                       example: true
                     message:
                       type: string
-                      example: "ami-12345678 registered successfully in SOCA as Ubuntu 20.04 LTS"
+                      example: "ami-12345678 registered successfully in EDH as Ubuntu 20.04 LTS"
           '400':
             description: Invalid input parameters
           '401':
@@ -325,7 +325,7 @@ class TargetNodeSoftwareStacksManager(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA authentication using username and token headers
+              description: EDH authentication using username and token headers
         """
         parser = reqparse.RequestParser()
         parser.add_argument("ami_id", type=str, location="form")
@@ -481,13 +481,13 @@ class TargetNodeSoftwareStacksManager(Resource):
         else:
             _ami_alias = None
 
-        _get_image = ec2_helper.describe_images(image_ids=[_ami_id])
+        _get_image = ec2_helper.describe_trusted_image(image_id=_ami_id)
         logger.debug(f"API response - AMI {_ami_id}: {_get_image}")
         if _get_image.get("success") is False:
             return SocaError.IMAGE_REGISTER_ERROR(
                 image_id=_ami_id,
                 image_label=_stack_name,
-                helper=f"{_ami_id} is not available in AWS account. If you just created it, make sure the state of the image is 'available' on the AWS console",
+                helper=f"{_get_image.get('message')}",
             ).as_flask()
         else:
             _image_details = _get_image.get("message")
@@ -585,7 +585,7 @@ class TargetNodeSoftwareStacksManager(Resource):
 
             return SocaResponse(
                 success=True,
-                message=f"{_ami_id} registered successfully in SOCA as {_stack_name} {_extra_logging}",
+                message=f"{_ami_id} registered successfully in EDH as {_stack_name} {_extra_logging}",
             ).as_flask()
 
     @admin_api
@@ -612,7 +612,7 @@ class TargetNodeSoftwareStacksManager(Resource):
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
               example: "admin"
-            description: SOCA username for authentication
+            description: EDH username for authentication
           - in: header
             name: X-EDH-TOKEN
             required: true
@@ -620,7 +620,7 @@ class TargetNodeSoftwareStacksManager(Resource):
               type: string
               minLength: 1
               example: "abc123token"
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:
@@ -651,7 +651,7 @@ class TargetNodeSoftwareStacksManager(Resource):
                       example: true
                     message:
                       type: string
-                      example: "Software Stack removed from SOCA"
+                      example: "Software Stack removed from EDH"
           '400':
             description: Invalid software_stack_id parameter
           '401':
@@ -666,7 +666,7 @@ class TargetNodeSoftwareStacksManager(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA authentication using username and token headers
+              description: EDH authentication using username and token headers
         """
         parser = reqparse.RequestParser()
         parser.add_argument("software_stack_id", type=str, location="form")
@@ -707,9 +707,9 @@ class TargetNodeSoftwareStacksManager(Resource):
                     helper=f"Unable to deactivate software stack {_software_stack_id} due to {err}",
                 ).as_flask()
 
-            logger.info(f"AMI Label {_software_stack_id} deleted from SOCA")
+            logger.info(f"AMI Label {_software_stack_id} deleted from EDH")
             return SocaResponse(
-                success=True, message=_("Software Stack removed from SOCA")
+                success=True, message=_("Software Stack removed from EDH")
             ).as_flask()
 
         else:
@@ -741,7 +741,7 @@ class TargetNodeSoftwareStacksManager(Resource):
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
               example: "admin"
-            description: SOCA username for authentication
+            description: EDH username for authentication
           - in: header
             name: X-EDH-TOKEN
             required: true
@@ -749,7 +749,7 @@ class TargetNodeSoftwareStacksManager(Resource):
               type: string
               minLength: 1
               example: "abc123token"
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:
@@ -835,7 +835,7 @@ class TargetNodeSoftwareStacksManager(Resource):
                       example: true
                     message:
                       type: string
-                      example: "ami-12345678 updated successfully in SOCA"
+                      example: "ami-12345678 updated successfully in EDH"
           '400':
             description: Invalid input parameters
           '401':
@@ -850,7 +850,7 @@ class TargetNodeSoftwareStacksManager(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA authentication using username and token headers
+              description: EDH authentication using username and token headers
         """
         parser = reqparse.RequestParser()
         parser.add_argument("software_stack_id", type=str, location="form")
@@ -1010,7 +1010,7 @@ class TargetNodeSoftwareStacksManager(Resource):
         else:
             _ami_alias = None
 
-        _get_image = ec2_helper.describe_images(image_ids=[_ami_id])
+        _get_image = ec2_helper.describe_trusted_image(image_id=_ami_id)
 
         logger.debug(f"API response - AMI {_ami_id}: {_get_image}")
         if _get_image.get("success") is True:
@@ -1093,7 +1093,7 @@ class TargetNodeSoftwareStacksManager(Resource):
                 db.session.commit()
                 return SocaResponse(
                     success=True,
-                    message=f"{_ami_id} updated successfully in SOCA {_extra_logging}",
+                    message=f"{_ami_id} updated successfully in EDH {_extra_logging}",
                 ).as_flask()
 
             except Exception as err:
@@ -1105,5 +1105,5 @@ class TargetNodeSoftwareStacksManager(Resource):
 
         else:
             return SocaError.GENERIC_ERROR(
-                helper=f"{_ami_id} is not available in AWS account. If you just created it, make sure the state of the image is 'available' on the AWS console",
+                helper=f"{_get_image.get('message')}",
             ).as_flask()

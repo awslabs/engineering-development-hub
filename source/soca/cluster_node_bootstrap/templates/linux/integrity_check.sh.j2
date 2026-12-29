@@ -91,7 +91,7 @@ try:
 
     _manifest = _integrity.read_manifest(tree_root=_tree)
     if not (_manifest.get("files") or {}):
-        print("ERROR 0 0")
+        print("ERROR 0 0 EmptyManifest: manifest lists no files")
         raise SystemExit(0)
 
     _deviations = _integrity.compute_deviations(
@@ -114,15 +114,18 @@ try:
 
     _status = "OK" if (_modified + _missing) == 0 else "DEVIATIONS"
     print(f"{_status} {_modified} {_missing}")
-except Exception:
+except Exception as _exc:
     # Producing the check failed. Never fatal.
-    print("ERROR 0 0")
+    _detail = " ".join(f"{type(_exc).__name__}: {_exc}".split())[:200]
+    print(f"ERROR 0 0 {_detail}")
 EDH_INTEGRITY_PY
     )
 
     _EDH_INTEGRITY_STATUS=$(echo "${_EDH_INTEGRITY_RESULT}" | awk '{print $1}')
     _EDH_INTEGRITY_MODIFIED=$(echo "${_EDH_INTEGRITY_RESULT}" | awk '{print $2}')
     _EDH_INTEGRITY_MISSING=$(echo "${_EDH_INTEGRITY_RESULT}" | awk '{print $3}')
+    # Fields 4+ carry the reason when status is ERROR.
+    _EDH_INTEGRITY_DETAIL=$(echo "${_EDH_INTEGRITY_RESULT}" | cut -d' ' -f4-)
 
     case "${_EDH_INTEGRITY_STATUS}" in
         OK)
@@ -139,7 +142,7 @@ EDH_INTEGRITY_PY
             ;;
         *)
             # Includes ERROR and any unexpected output. Non-fatal by design.
-            log_warning "Integrity check could not be completed; continuing. This is never fatal."
+            log_warning "Integrity check could not be completed (${_EDH_INTEGRITY_DETAIL:-no detail reported}); continuing. This is never fatal."
             ;;
     esac
 fi

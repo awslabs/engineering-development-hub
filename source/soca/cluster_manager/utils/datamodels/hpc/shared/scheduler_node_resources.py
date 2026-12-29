@@ -9,6 +9,7 @@ import logging
 import re
 from typing import Optional, Union, Literal
 from utils.cast import coerce_scalar_fields_to_str
+from utils.response import SocaResponse
 from utils.validators import Validators
 from utils.datamodels.hpc.scheduler import SocaHpcScheduler
 
@@ -54,6 +55,49 @@ class SocaSchedulerNodeResourceModel(BaseModel):
     stack_id: Optional[str] = None
     # Scheduler Specific attributes will be added in the relevant class (e.g: SocaHpcNodePBS, SocaHpcNodeLSF ...)
 
+    def free_cpu_slots(self) -> Optional[int]:
+        """
+        CPU slots this node could still accept, or None when unknown.
+
+        None rather than 0 because the two lead to opposite decisions: a
+        caller sizing capacity treats unknown as unavailable and provisions,
+        which costs an instance, where treating it as free would leave a job
+        queued behind capacity that may not exist. Overridden per scheduler;
+        the base model cannot answer it.
+        """
+        return None
+
+    def idle_since(self) -> Optional[int]:
+        """
+        The epoch from which to measure how long this node has been idle.
+
+        Defaults to the node's last state change, which is the only signal the
+        base model has. Overridden where the scheduler reports something
+        better.
+        """
+        return getattr(self, "last_state_change_timestamp", None)
+
+    def assigned_cpu_slots(self) -> Optional[int]:
+        """
+        CPU slots currently carrying work, or None when unknown.
+
+        Not derivable from free_cpu_slots(): a node can have free slots and
+        still be running jobs, which is the whole point of packing. The idle
+        reaper needs this rather than the scheduler's own state, because PBS
+        reports a shared node with spare capacity as "free" whether or not it
+        is running anything. Overridden per scheduler.
+        """
+        return None
+
+    def has_carried_work(self) -> SocaResponse:
+        """
+        Whether the scheduler has already placed work on this node.
+
+        False in the base model, so a caller gating on it treats unknown as
+        unproven. Overridden per scheduler.
+        """
+        return SocaResponse(success=True, message=False)
+
     @model_validator(mode="before")
     @classmethod
     def coerce_scalar_str_fields(cls, data):
@@ -71,9 +115,12 @@ class SocaSchedulerNodeResourceModel(BaseModel):
             if v == "tbd":
                 return v
 
-            # Allow compute node starting with "job" or "alwayson". `job<job_id>` is the legacy convention and will be superseded by just int<job_id>.
-            # alwayson-<uuid> are identifier for alwayson instance
-            if re.match(r"^(job|alwayson)", v):
+            # Allow compute node starting with "job", "alwayson" or "shared".
+            # `job<job_id>` is the legacy convention and will be superseded by
+            # just int<job_id>. alwayson-<uuid> are identifier for alwayson
+            # instance. shared-<digest> is capacity several jobs of one shape
+            # share on a multiple_jobs queue.
+            if re.match(r"^(job|alwayson|shared)", v):
                 return v
 
             # LSF always returns a string, we just validate if it's a number
@@ -96,6 +143,7 @@ class SocaSchedulerNodeResourceModel(BaseModel):
             return v
 
         raise ValueError(
-            "compute_node must be 'tbd', start with 'job', start with 'alwayson', "
-            "be numeric, or be a job array subjob key (<parent>-<index>)"
+            "compute_node must be 'tbd', start with 'job', 'alwayson' or "
+            "'shared', be numeric, or be a job array subjob key "
+            "(<parent>-<index>)"
         )

@@ -110,7 +110,7 @@ class AwsPrice(Resource):
               minLength: 1
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: "john.doe"
           - name: X-EDH-TOKEN
             in: header
@@ -119,7 +119,7 @@ class AwsPrice(Resource):
               type: string
               minLength: 1
               maxLength: 256
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "abc123token456"
           - name: instance_type
             in: query
@@ -371,20 +371,23 @@ class AwsPrice(Resource):
                 message=_("Cost estimation is not available in the GovCloud partition (the AWS Pricing API is not offered in aws-us-gov)."),
             ).as_flask()
 
+        # trim=True strips surrounding whitespace before the type cast.
         parser = reqparse.RequestParser()
-        parser.add_argument("instance_type", type=str, location="args")
+        parser.add_argument("instance_type", type=str, location="args", trim=True)
         parser.add_argument(
             "wall_time",
             type=str,
             location="args",
             help="Please specify wall_time using HH:MM:SS format",
             default="01:00:00",
+            trim=True,
         )
         parser.add_argument(
             "vcpus",
             type=int,
             location="args",
             help="Please specify how many vcpus you want to allocate",
+            trim=True,
         )
         parser.add_argument(
             "scratch_size",
@@ -392,6 +395,7 @@ class AwsPrice(Resource):
             location="args",
             help="Please specify storage in GB to allocate to /scratch partition (Default 0)",
             default=0,
+            trim=True,
         )
         parser.add_argument(
             "root_size",
@@ -399,6 +403,7 @@ class AwsPrice(Resource):
             location="args",
             help="Please specify your AMI root disk space (Default 40gb)",
             default=40,
+            trim=True,
         )
         parser.add_argument(
             "fsx_capacity",
@@ -406,8 +411,11 @@ class AwsPrice(Resource):
             location="args",
             help="Please specify fsx_storage in GB",
             default=0,
+            trim=True,
         )
-        parser.add_argument("fsx_type", type=str, location="args", default="SCRATCH_2")
+        parser.add_argument(
+            "fsx_type", type=str, location="args", default="SCRATCH_2", trim=True
+        )
         args = parser.parse_args()
         instance_type = args["instance_type"]
         scratch_size = args["scratch_size"]

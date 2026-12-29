@@ -24,6 +24,7 @@ from utils.datamodels.hpc.scheduler import SocaHpcScheduler, SocaHpcSchedulerPro
 from utils.datamodels.hpc.lsf.job import SocaHpcJobLSF
 from utils.datamodels.hpc.pbs.job import SocaHpcJobPBS
 from utils.datamodels.hpc.slurm.job import SocaHpcJobSlurm
+from utils.datamodels.hpc.shared.job import get_stack_max_retry_attempts
 from utils.hpc.job_identity import count_array_indices, parse_array_state_count
 from utils.hpc.pbs_memory import parse_pbs_memory_to_mib
 
@@ -76,8 +77,76 @@ def _parse_pbs_time(value) -> Optional[int]:
         # Formatted form
         return int(datetime.strptime(_value, "%a %b %d %H:%M:%S %Y").timestamp())
     except (TypeError, ValueError):
-        logger.debug(f"Unable to parse PBS time value {_value!r}")
+        logger.debug("Unable to parse PBS time value %r", _value)
         return None
+
+
+def _pbs_str(value) -> str:
+    _cast = SocaCastEngine(data=value).cast_as(expected_type=str)
+    return _cast.get("message") if _cast.get("success") is True else ""
+
+
+def _pbs_finished_sort_time(job: dict) -> Optional[int]:
+    _end = job.get("obittime")
+    if _end is None and _pbs_str(value=job.get("job_state", "")).lower() == "f":
+        _end = job.get("mtime")
+    return _parse_pbs_time(value=_end) or _parse_pbs_time(value=job.get("qtime"))
+
+
+def _pbs_trim_finished(
+    jobs: dict,
+    since: Optional[int] = None,
+    until: Optional[int] = None,
+    limit: Optional[int] = None,
+) -> dict:
+    """
+    Keep every unfinished job, and the newest finished jobs inside since/until.
+
+    Returns limit + 1 finished jobs at most, so a caller can tell the list was capped.
+    """
+    _active = {}
+    _finished = []
+    for _k, _v in jobs.items():
+        if _pbs_str(value=_v.get("job_state", "")).lower() != "f":
+            _active[_k] = _v
+            continue
+        _t = _pbs_finished_sort_time(job=_v)
+        if since is not None or until is not None:
+            if _t is None:
+                continue
+            if since is not None and _t < since:
+                continue
+            if until is not None and _t > until:
+                continue
+        _finished.append((_t or 0, _k, _v))
+
+    _finished.sort(key=lambda _item: _item[0], reverse=True)
+    if limit is not None and limit >= 0:
+        _finished = _finished[: limit + 1]
+
+    _active.update({_k: _v for _, _k, _v in _finished})
+    return _active
+
+
+def _parse_retry_attempt(value, job_id) -> int:
+    """
+    Read the provisioning retry counter, falling back to 0 for this job only.
+    """
+    _cast = SocaCastEngine(data=value).cast_as(expected_type=int)
+    if _cast.get("success") is not True:
+        logger.warning(
+            f"Unable to read retry_attempt={value!r} for {job_id}; treating as 0"
+        )
+        return 0
+
+    _retry_attempt = _cast.get("message")
+    if _retry_attempt < 0:
+        logger.warning(
+            f"Negative retry_attempt={value!r} for {job_id}; treating as 0"
+        )
+        return 0
+
+    return _retry_attempt
 
 
 def get_job_orchestration_mapping(value: str) -> SocaHpcJobOrchestrationMethod:
@@ -230,14 +299,19 @@ class SocaHpcJobFetcher:
                 helper=f"Unable to get job info for user {user} due to {_jobs_info.get('message')}"
             )
 
-    def by_job_id(self, job_id: str) -> SocaResponse:
+    def by_job_id(self, job_id: str, include_finished: bool = False) -> SocaResponse:
         logger.info(f"Retrieving HPC job for {job_id=}")
         if job_id is None:
             return SocaError.GENERIC_ERROR(
                 helper="Unable to get job info for job id when args job_id is not specified"
             )
 
-        _jobs_info = self.get_all_jobs(job_id=str(job_id))
+        _job_id_cast = SocaCastEngine(data=job_id).cast_as(expected_type=str)
+        if _job_id_cast.get("success") is not True:
+            return SocaError.GENERIC_ERROR(helper=f"Invalid job id {job_id!r}")
+        _jobs_info = self.get_all_jobs(
+            job_id=_job_id_cast.get("message"), include_finished=include_finished
+        )
         if _jobs_info.get("success"):
             return SocaResponse(success=True, message=_jobs_info.get("message"))
 
@@ -268,6 +342,9 @@ class SocaHpcJobFetcher:
         user: Optional[str] = None,
         job_id: Optional[str] = None,
         include_finished: bool = False,
+        finished_since: Optional[int] = None,
+        finished_until: Optional[int] = None,
+        finished_limit: Optional[int] = None,
     ) -> SocaResponse:
 
         logger.debug(
@@ -350,6 +427,28 @@ class SocaHpcJobFetcher:
                     # PBS does not natively have a flag to list only jobs in a specific queue, so some post-processing is needed
 
                     _qstat_output = _get_output_as_json.get("message")
+                    if queue or user:
+                        _qstat_output["Jobs"] = {
+                            _k: _v
+                            for _k, _v in _qstat_output.get("Jobs", {}).items()
+                            if (not queue or _v.get("queue") == queue)
+                            and (
+                                not user
+                                or _pbs_str(value=_v.get("Job_Owner", "")).split("@")[0]
+                                == user
+                            )
+                        }
+                    if include_finished and (
+                        finished_since is not None
+                        or finished_until is not None
+                        or finished_limit is not None
+                    ):
+                        _qstat_output["Jobs"] = _pbs_trim_finished(
+                            jobs=_qstat_output.get("Jobs", {}),
+                            since=finished_since,
+                            until=finished_until,
+                            limit=finished_limit,
+                        )
 
                     _jobs_list = self.__pbs_parser(
                         qstat_output=_qstat_output,
@@ -385,7 +484,7 @@ class SocaHpcJobFetcher:
             )
 
         logger.debug(
-            f"Received jobs list for  {self.scheduler_info.identifier} {_jobs_list=}"
+            "Received jobs list for %s %s", self.scheduler_info.identifier, _jobs_list
         )
         return SocaResponse(success=True, message=_jobs_list)
 
@@ -393,18 +492,19 @@ class SocaHpcJobFetcher:
         """
         Parser for LSF
         """
-        logger.debug(f"Received LSF parser with bjobs output {bjobs_output=}")
+        logger.debug("Received LSF parser with bjobs output %s", bjobs_output)
         _jobs_list = []
         if bjobs_output.get("JOBS", 0) == 0:
             logger.debug("No jobs found")
             return _jobs_list
+        _max_retry_attempts = get_stack_max_retry_attempts().get("message")
         try:
             _jobs_count = bjobs_output.get("JOBS")
-            logger.debug(f"Processing {_jobs_count} job")
+            logger.debug("Processing %s job", _jobs_count)
             for _job_data in bjobs_output.get("RECORDS"):
                 # when using bjobs -o "all", all attributes will be returned. Unset attributes will return an empty string ""
 
-                logger.debug(f"Processing LSF Job: {_job_data}")
+                logger.debug("Processing LSF Job: %s", _job_data)
                 _job_lsf = SocaHpcJobLSF.model_construct()
 
                 # Required Attributes from SocaHpcJob
@@ -453,7 +553,7 @@ class SocaHpcJobFetcher:
                     matches = re.findall(r"(\w+)\[([^\]]+)\]", _job_request)
                     _res_request = [{k: v for k, v in matches}]
 
-                logger.debug(f"Found {_res_request=} for {_job_lsf.job_id}")
+                logger.debug("Found _res_request=%s for %s", _res_request, _job_lsf.job_id)
                 for _res in _res_request:
                     for res_name, res_data in _res.items():
                         if res_name == "select":
@@ -536,10 +636,14 @@ class SocaHpcJobFetcher:
                 for _resource, attr in _job_resource_mapping.items():
                     _resource_value = _job_description_variables.get(_resource)
                     if _resource_value is not None:
-                        if (
-                            _resource == "retry_attempt"
-                        ):  # retry_attempt must be an integer
-                            setattr(_job_lsf, attr, int(_resource_value))
+                        if _resource == "retry_attempt":
+                            setattr(
+                                _job_lsf,
+                                attr,
+                                _parse_retry_attempt(
+                                    value=_resource_value, job_id=_job_lsf.job_id
+                                ),
+                            )
                         elif re.match(r"^(?!_lic_).+_lic_.+", _resource):
                             # Handle Licenses
                             _job_lsf.licenses.append(
@@ -733,34 +837,43 @@ class SocaHpcJobFetcher:
                 )
 
                 # Retrieve the current job provisioning state
-                _job_lsf.job_provisioning_state = _job_lsf.get_job_provisioning_state()
+                _job_lsf.job_provisioning_state = _job_lsf.get_job_provisioning_state(
+                    max_retry_attempts=_max_retry_attempts
+                ).get("message")
 
-                logger.debug(f"Found LSF Job {_job_lsf}")
+                logger.debug("Found LSF Job %s", _job_lsf)
                 # Add job to jobs list
                 _jobs_list.append(_job_lsf)
 
-            logger.debug(f"LSFParser: {_jobs_list}")
+            logger.debug("LSFParser: %s", _jobs_list)
             return _jobs_list
         except Exception as err:
             exc_type, exc_obj, exc_tb = sys.exc_info()
             fname = os.path.split(exc_tb.tb_frame.f_code.co_filename)[1]
-            f"__lsf_parser: Error trying to parse bjobs output due to {err} {exc_type} {fname} {exc_tb.tb_lineno}"
+            logger.error(
+                "__lsf_parser: Error trying to parse bjobs output due to %s %s %s %s",
+                err,
+                exc_type,
+                fname,
+                exc_tb.tb_lineno,
+            )
         return _jobs_list
 
     def __slurm_parser(self, squeue_output: dict) -> list[SocaHpcJobSlurm]:
         """
         Parser for Slurm
         """
-        logger.debug(f"Received Slurm parser with squeue output {squeue_output=}")
+        logger.debug("Received Slurm parser with squeue output %s", squeue_output)
         _jobs_list = []
         if not squeue_output.get("jobs", []):
             logger.debug("No jobs found")
             return _jobs_list
+        _max_retry_attempts = get_stack_max_retry_attempts().get("message")
         try:
             _jobs_count = len(squeue_output.get("jobs"))
-            logger.debug(f"Processing {_jobs_count} job")
+            logger.debug("Processing %s job", _jobs_count)
             for _job_data in squeue_output.get("jobs"):
-                logger.debug(f"Processing Slurm Job: {_job_data}")
+                logger.debug("Processing Slurm Job: %s", _job_data)
                 _job_slurm = SocaHpcJobSlurm.model_construct()
 
                 # Required Attributes from SocaHpcJob
@@ -791,7 +904,9 @@ class SocaHpcJobFetcher:
 
                 # Retrieve the current job provisioning state
                 _job_slurm.job_provisioning_state = (
-                    _job_slurm.get_job_provisioning_state()
+                    _job_slurm.get_job_provisioning_state(
+                        max_retry_attempts=_max_retry_attempts
+                    ).get("message")
                 )
 
                 # Optional Slurm job parameters
@@ -1015,10 +1130,14 @@ class SocaHpcJobFetcher:
                 for _resource, attr in _job_resource_mapping.items():
                     _resource_value = _job_comment_variables.get(_resource)
                     if _resource_value is not None:
-                        if (
-                            _resource == "retry_attempt"
-                        ):  # retry_attempt must be an integer
-                            setattr(_job_slurm, attr, int(_resource_value))
+                        if _resource == "retry_attempt":
+                            setattr(
+                                _job_slurm,
+                                attr,
+                                _parse_retry_attempt(
+                                    value=_resource_value, job_id=_job_slurm.job_id
+                                ),
+                            )
                         elif _resource == "error_message":
                             _job_slurm.error_message = re.findall(
                                 r"ERROR_(.*?)_END_OF_ERROR", _resource_value
@@ -1043,11 +1162,11 @@ class SocaHpcJobFetcher:
                         else:
                             setattr(_job_slurm, attr, _resource_value)
 
-                logger.debug(f"Found Slurm Job {_job_slurm}")
+                logger.debug("Found Slurm Job %s", _job_slurm)
                 # Add job to jobs list
                 _jobs_list.append(_job_slurm)
 
-            logger.debug(f"SlurmParser: {_jobs_list}")
+            logger.debug("SlurmParser: %s", _jobs_list)
             return _jobs_list
         except Exception as err:
             exc_type, exc_obj, exc_tb = sys.exc_info()
@@ -1064,15 +1183,16 @@ class SocaHpcJobFetcher:
         """
         Parser for PBSPro and OpenPBS
         """
-        logger.debug(f"Received PBS parser with qstat output {qstat_output=}")
+        logger.debug("Received PBS parser with qstat output %s", qstat_output)
         _jobs_list = []
 
         if not "Jobs" in qstat_output.keys():
             return _jobs_list
 
+        _max_retry_attempts = get_stack_max_retry_attempts().get("message")
         try:
             _jobs_count = len(qstat_output.get("Jobs"))
-            logger.debug(f"Processing {_jobs_count} job")
+            logger.debug("Processing %s job", _jobs_count)
             for _k, _v in qstat_output.get("Jobs").items():
                 _job_pbs = SocaHpcJobPBS.model_construct()
 
@@ -1245,6 +1365,7 @@ class SocaHpcJobFetcher:
                     "nested_virtualization": "nested_virtualization",
                     "select": "",
                     "retry_attempt": "job_failed_provisioning_retry_count",
+                    "provisioning_state": "job_recorded_provisioning_state",
                     "capacity_reservation_id": "capacity_reservation_id",
                     "error_message": "error_message",
                     "x_soca_aws_orchestration_method": "job_orchestration_method",
@@ -1254,7 +1375,7 @@ class SocaHpcJobFetcher:
                     _resource_value = _v.get("Resource_List", {}).get(_resource)
                     # Handle Licenses
                     if re.match(r"^(?!_lic_).+_lic_.+", _resource):
-                        logger.debug(f"Found License {_resource}={_resource_value}")
+                        logger.debug("Found License %s=%s", _resource, _resource_value)
                         _job_pbs.licenses.append(
                             SocaHpcJobLicense(name=_resource, count=_resource_value)
                         )
@@ -1262,10 +1383,14 @@ class SocaHpcJobFetcher:
                     if _resource in _resource_mapping.keys():
                         attr = _resource_mapping.get(_resource)
                         if _resource_value is not None:
-                            if (
-                                _resource == "retry_attempt"
-                            ):  # retry_attempt must be an integer
-                                setattr(_job_pbs, attr, int(_resource_value))
+                            if _resource == "retry_attempt":
+                                setattr(
+                                    _job_pbs,
+                                    attr,
+                                    _parse_retry_attempt(
+                                        value=_resource_value, job_id=_job_pbs.job_id
+                                    ),
+                                )
                             elif _resource == "mem":
                                 # PBS reports a unit-suffixed string ("6gb");
                                 # the model stores MiB. A value we cannot read
@@ -1304,7 +1429,14 @@ class SocaHpcJobFetcher:
                                     _resource_value
                                 )  # force to string in case select value is just an integer (e.g: select=1 if there is no ncpus/ppn specified )
                                 if "compute_node=" in _resource_value:
-                                    _pattern = r"compute_node=([^:]+)(?::|$)"
+                                    # "+" separates select chunks, so the
+                                    # value has to stop there: otherwise a
+                                    # multi-chunk select reads as "tbd+1"
+                                    # and nothing comparing against "tbd"
+                                    # sees an unplaced job.
+                                    _pattern = (
+                                        r"compute_node=([^:+\s]+)(?=[:+\s]|$)"
+                                    )
                                     _match = re.search(_pattern, _resource_value)
                                     if _match:
                                         _job_pbs.job_compute_node = _match.group(1)
@@ -1354,13 +1486,17 @@ class SocaHpcJobFetcher:
                 _job_pbs.pbs_project = _v.get("project", None)
                 _job_pbs.pbs_submit_host = _v.get("Submit_Host", None)
 
-                # Retrieve the current job provisioning state
-                _job_pbs.job_provisioning_state = _job_pbs.get_job_provisioning_state()
+                if _job_pbs.job_state != SocaHpcJobState.FINISHED:
+                    _job_pbs.job_provisioning_state = (
+                        _job_pbs.get_job_provisioning_state(
+                            max_retry_attempts=_max_retry_attempts
+                        ).get("message")
+                    )
 
-                logger.debug(f"Found PBS Job {_job_pbs}")
+                logger.debug("Found PBS Job %s", _job_pbs)
                 # Add job to jobs list
                 _jobs_list.append(_job_pbs)
-            logger.debug(f"PBSParser: {_jobs_list}")
+            logger.debug("PBSParser: %s", _jobs_list)
             return _jobs_list
         except Exception as err:
             exc_type, exc_obj, exc_tb = sys.exc_info()

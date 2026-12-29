@@ -146,7 +146,7 @@ def user_data_template_edit():
         )
     else:
         flash(_(
-            f"Unable to list SOCA User Data Template because of {_get_template_info.get('message')}"),
+            f"Unable to list EDH User Data Template because of {_get_template_info.get('message')}"),
             "error",
         )
         return redirect("/admin/target_nodes/user_data")

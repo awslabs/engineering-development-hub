@@ -34,7 +34,7 @@ class SocaResponse:
         request: Optional[str] = None,
         trace: Optional[str] = None,
     ):
-        logger.debug(f"Creating SocaResponse with attr: {locals()}")
+        logger.debug("Creating SocaResponse with attr: %s", locals())
         # Init attributes
         self.success = success
         self.message = message
@@ -63,7 +63,7 @@ class SocaResponse:
             else:
                 self.status_code = status_code
 
-        logger.debug(f"Returning SocaResponse: {self}")
+        logger.debug("Returning SocaResponse: %s", self)
 
     def __repr__(self) -> str:
         return f"<{self.__class__.__name__}: {self.__dict__}>"

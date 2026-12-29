@@ -40,6 +40,9 @@ class SocaHpcJobLicense(BaseModel):
 class SocaCapacityReservation(BaseModel):
     reservation_id: str
     reservation_exist: bool  # whether the specified capacity reservation exists
+    # True when the lookup itself failed, so reservation_exist is False only
+    # because EC2 could not be asked.
+    lookup_failed: Optional[bool] = False
 
     # Note: Optional parameters only if reservation_exist is False
     instance_type: Optional[str] = None

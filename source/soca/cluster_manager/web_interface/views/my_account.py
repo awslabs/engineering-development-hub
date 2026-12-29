@@ -16,7 +16,7 @@ import config
 from flask import render_template, Blueprint, request, redirect, session, flash
 from flask_babel import gettext as _
 from requests import get, post, put
-from decorators import login_required, feature_flag
+from decorators import login_required, feature_flag, validate_password
 import string
 import secrets
 from utils.error import SocaError
@@ -24,9 +24,26 @@ from utils.identity_provider_client import SocaIdentityProviderClient
 from utils.response import SocaResponse
 from utils.config import SocaConfig
 from utils.http_client import SocaHttpClient
+from utils.token_service import (
+    revoke_all_user_tokens,
+    revoke_other_user_tokens,
+    revoke_user_api_keys,
+)
 
 logger = logging.getLogger("soca_logger")
 my_account = Blueprint("my_account", __name__, template_folder="templates")
+
+
+def _password_login_session() -> bool:
+    """Whether this session signed in with a directory password.
+
+    A single sign-on session holds the provider's ID token and no password EDH
+    can verify, so the current-password check applies to the password path
+    only.
+    """
+    from oidc_auth import SESSION_ID_TOKEN
+
+    return not session.get(SESSION_ID_TOKEN)
 
 
 @my_account.route("/my_account", methods=["GET"])
@@ -38,15 +55,15 @@ def index():
         endpoint="/api/ldap/group", headers={"X-EDH-TOKEN": config.Config.API_ROOT_KEY}
     ).get(params={"group": group_name})
     # Add-user picker uses /api/ldap/users?q= typeahead; no full fetch here.
-    all_users = []
     group_members = []
 
-    if _get_user_ldap_group.success:
-        for _member in _get_user_ldap_group.message.get("members"):
-            if (
-                f"{'uid=' if config.Config.DIRECTORY_AUTH_PROVIDER in ['openldap', 'existing_openldap'] else 'cn='}{session['user']},"
-                not in _member.lower()
-            ):
+    if _get_user_ldap_group.get("success") is True:
+        # member_details carries the account name. The raw members list holds
+        # whatever the directory stores -- a DN on Active Directory -- which is
+        # neither readable here nor accepted by /manage_group. The owner is
+        # always in their own group, so drop them from the list they act on.
+        for _member in _get_user_ldap_group.get("message").get("member_details") or []:
+            if _member.get("username", "").lower() != session["user"].lower():
                 group_members.append(_member)
 
     # Resolved user preferences for the generic Preferences panel (one control
@@ -84,14 +101,14 @@ def index():
     return render_template(
         "my_account.html",
         group_members=group_members,
-        all_users=all_users,
         user_preferences=_prefs_view,
+        password_login_session=_password_login_session(),
     )
 
 
 @my_account.route("/manage_group", methods=["POST"])
-@feature_flag(flag_name="MY_ACCOUNT_MANAGEMENT", mode="view")
 @login_required
+@feature_flag(flag_name="MY_ACCOUNT_MANAGEMENT", mode="view")
 def manage_group():
     group_name = f"{session['user']}{config.Config.DIRECTORY_GROUP_NAME_SUFFIX}"
     user = request.form.get("user")
@@ -100,17 +117,25 @@ def manage_group():
         endpoint="/api/ldap/group", headers={"X-EDH-TOKEN": config.Config.API_ROOT_KEY}
     ).put(data={"group": group_name, "user": user, "action": action})
 
-    if _update_group.success:
-        flash(_("Group update successfully"), "success")
+    if _update_group.get("success") is not True:
+        flash(
+            _(
+                "Could not update your group: %(reason)s",
+                reason=_update_group.get("message"),
+            ),
+            "error",
+        )
+    elif action == "remove":
+        flash(_("%(user)s removed from your group", user=user), "success")
     else:
-        flash(_(f"Unable to update group:{_update_group.message}"), "error")
+        flash(_("%(user)s added to your group", user=user), "success")
 
     return redirect("/my_account")
 
 
 @my_account.route("/reset_password", methods=["POST"])
-@feature_flag(flag_name="MY_ACCOUNT_MANAGEMENT", mode="view")
 @login_required
+@feature_flag(flag_name="MY_ACCOUNT_MANAGEMENT", mode="view")
 def reset_key():
     password = request.form.get("password", None)
     password_verif = request.form.get("password_verif", None)
@@ -149,14 +174,30 @@ def reset_key():
                 verify=False,
             )  # nosec
             if change_password.status_code == 200:
-                flash(_(
-                    "Password for ")
-                    + user
-                    + " has been changed to "
-                    + password
-                    + "<hr> User is recommended to change it using 'My Account' section",
+                # An admin resets a password to end someone else's access, so
+                # every credential the account holds goes with it.
+                _revoked_tokens = revoke_all_user_tokens(user=user)
+                if _revoked_tokens.success is not True:
+                    logger.error(
+                        "Password reset for %s but its tokens are still active: %s",
+                        user,
+                        _revoked_tokens.message,
+                    )
+                _revoked_keys = revoke_user_api_keys(user=user)
+                if _revoked_keys.success is not True:
+                    logger.error(
+                        "Password reset for %s but its API keys are still active: %s",
+                        user,
+                        _revoked_keys.message,
+                    )
+                flash(
+                    _(
+                        "Password for %(user)s has been changed. User is recommended to change it using the My Account section.",
+                        user=user,
+                    ),
                     "success",
                 )
+                flash(password, "temp_password")
                 return redirect("/admin/users")
             else:
                 flash(_(
@@ -168,6 +209,19 @@ def reset_key():
         if password is not None:
             # User can change their own password
             if password == password_verif:
+                if _password_login_session():
+                    current_password = request.form.get("current_password", None)
+                    if not current_password:
+                        flash(_("Enter your current password."), "error")
+                        return redirect("/my_account")
+                    _current_bind = validate_password(user=session["user"], password=current_password).success
+                    if not _current_bind:
+                        logger.warning(
+                            "Refused a password change for %s: wrong current password",
+                            session["user"],
+                        )
+                        flash(_("Your current password is not correct."), "error")
+                        return redirect("/my_account")
                 change_password = post(
                     config.Config.FLASK_ENDPOINT + "/api/user/reset_password",
                     headers={
@@ -179,6 +233,23 @@ def reset_key():
                 )  # nosec
 
                 if change_password.status_code == 200:
+                    _revoked = revoke_other_user_tokens(
+                        user=session["user"],
+                        keep_token_id=session.get("session_token_id"),
+                    )
+                    if _revoked.success is not True:
+                        logger.error(
+                            "Password changed for %s but its other tokens are still valid: %s",
+                            session["user"],
+                            _revoked.message,
+                        )
+                    _revoked_keys = revoke_user_api_keys(user=session["user"])
+                    if _revoked_keys.success is not True:
+                        logger.error(
+                            "Password changed for %s but its API keys are still active: %s",
+                            session["user"],
+                            _revoked_keys.message,
+                        )
                     flash(_("Your password has been changed successfully."), "success")
                     return redirect("/my_account")
                 else:

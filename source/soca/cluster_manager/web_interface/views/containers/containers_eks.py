@@ -138,7 +138,9 @@ def list_jobs():
     )
 
 
-@containers_eks.route("/containers/eks/delete", methods=["GET"])
+# POST (with CSRF token, enforced by CSRFProtect): a state-changing GET could be triggered
+# by a link or an image on another site.
+@containers_eks.route("/containers/eks/delete", methods=["POST"])
 @login_required
 @feature_flag(flag_name="CONTAINERS_MANAGEMENT_EKS", mode="view")
 def delete_job():
@@ -148,7 +150,13 @@ def delete_job():
             "X-EDH-USER": session.get("user"),
             "X-EDH-TOKEN": session.get("api_key"),
         },
-    ).delete(data=request.args.to_dict())
+    ).delete(
+        data={
+            _key: _value
+            for _key, _value in request.form.to_dict().items()
+            if _key != "csrf_token"
+        }
+    )
     if _delete_job.get("success") is True:
         flash(_(f"Your job was deleted successfully"), "success")
     else:

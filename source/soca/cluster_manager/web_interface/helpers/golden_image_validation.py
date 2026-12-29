@@ -16,7 +16,7 @@ Validation is opt-in per software stack via a SocaConfig key:
   /configuration/GoldenImage/Validation/<stack_id>/Script
 
 If no script is configured for a stack, validation is skipped entirely.
-The script value is the SSM command(s) to run — they should exit 0 on
+The script value is the SSM command(s) to run, they should exit 0 on
 success, non-zero on failure.
 
 Default validation (when Script is set to "default"):
@@ -127,7 +127,7 @@ def _validation_worker(
         try:
             _passed = _do_validation(stack_id, ami_id, os_family, script)
             _status = "passed" if _passed else "failed"
-            logger.info(f"Golden validation: stack {stack_id} version {version_id} → {_status}")
+            logger.info(f"Golden validation: stack {stack_id} version {version_id} is {_status}")
             _update_validation_status(version_id, _status)
         except Exception as err:
             logger.error(f"Golden validation: failed for stack {stack_id}: {err}")
@@ -147,10 +147,13 @@ def _do_validation(stack_id: int, ami_id: str, os_family: str, script: str) -> b
 
     _subnet_id = _get_private_subnet()
     _instance_profile_arn = _get_instance_profile_arn()
-    _security_group_id = _get_controller_sg()
+    _security_group_id = _get_validation_sg()
 
     if not _subnet_id or not _instance_profile_arn:
         raise RuntimeError("Cannot resolve subnet or instance profile for validation")
+
+    if not _security_group_id:
+        raise RuntimeError("Cannot resolve the VDI security group for validation")
 
     _timeout = _get_validation_timeout(stack_id)
     instance_id = None
@@ -289,9 +292,9 @@ def _get_instance_profile_arn() -> Optional[str]:
     return None
 
 
-def _get_controller_sg() -> Optional[str]:
+def _get_validation_sg() -> Optional[str]:
     try:
-        return SocaConfig(key="/configuration/ControllerSecurityGroup").get_value().get("message")
+        return SocaConfig(key="/configuration/VdiNodeSecurityGroup").get_value().get("message")
     except Exception:
         pass
     return None

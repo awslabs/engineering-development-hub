@@ -65,7 +65,7 @@ class TargetNodeUserDataManager(Resource):
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
               example: "admin"
-            description: SOCA username for authentication
+            description: EDH username for authentication
           - in: header
             name: X-EDH-TOKEN
             required: true
@@ -73,7 +73,7 @@ class TargetNodeUserDataManager(Resource):
               type: string
               minLength: 1
               example: "abc123token"
-            description: SOCA authentication token
+            description: EDH authentication token
           - in: query
             name: template_id
             required: false
@@ -111,7 +111,7 @@ class TargetNodeUserDataManager(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA authentication using username and token headers
+              description: EDH authentication using username and token headers
         """
         parser = reqparse.RequestParser()
         parser.add_argument("template_id", type=str, location="args")
@@ -174,7 +174,7 @@ class TargetNodeUserDataManager(Resource):
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
               example: "admin"
-            description: SOCA username for authentication
+            description: EDH username for authentication
           - in: header
             name: X-EDH-TOKEN
             required: true
@@ -182,7 +182,7 @@ class TargetNodeUserDataManager(Resource):
               type: string
               minLength: 1
               example: "abc123token"
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:
@@ -247,7 +247,7 @@ class TargetNodeUserDataManager(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA authentication using username and token headers
+              description: EDH authentication using username and token headers
         """
         parser = reqparse.RequestParser()
         parser.add_argument("template_name", type=str, location="form")
@@ -359,7 +359,7 @@ class TargetNodeUserDataManager(Resource):
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
               example: "admin"
-            description: SOCA username for authentication
+            description: EDH username for authentication
           - in: header
             name: X-EDH-TOKEN
             required: true
@@ -367,7 +367,7 @@ class TargetNodeUserDataManager(Resource):
               type: string
               minLength: 1
               example: "abc123token"
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:
@@ -417,7 +417,7 @@ class TargetNodeUserDataManager(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA authentication using username and token headers
+              description: EDH authentication using username and token headers
         """
         parser = reqparse.RequestParser()
         parser.add_argument("template_id", type=str, location="form")
@@ -516,7 +516,7 @@ class TargetNodeUserDataManager(Resource):
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
               example: "admin"
-            description: SOCA username for authentication
+            description: EDH username for authentication
           - in: header
             name: X-EDH-TOKEN
             required: true
@@ -524,7 +524,7 @@ class TargetNodeUserDataManager(Resource):
               type: string
               minLength: 1
               example: "abc123token"
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:
@@ -587,7 +587,7 @@ class TargetNodeUserDataManager(Resource):
               type: apiKey
               in: header
               name: X-EDH-USER
-              description: SOCA authentication using username and token headers
+              description: EDH authentication using username and token headers
         """
         parser = reqparse.RequestParser()
         parser.add_argument("template_id", type=str, location="form")

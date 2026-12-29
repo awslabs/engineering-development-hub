@@ -12,6 +12,7 @@ from commands.db.snapshot import snapshot
 from commands.db.vacuum import vacuum
 from commands.db.pitr import pitr
 from commands.db.migrate import db_export, db_import
+from commands.db.upgrade import upgrade
 
 
 @click.group()
@@ -32,3 +33,4 @@ db.add_command(vacuum)
 db.add_command(pitr)
 db.add_command(db_export)
 db.add_command(db_import)
+db.add_command(upgrade)

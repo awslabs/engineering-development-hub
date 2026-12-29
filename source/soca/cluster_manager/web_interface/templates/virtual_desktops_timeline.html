@@ -41,7 +41,7 @@
                                         <span class="badge
                                             {% if session_state == 'running' %}bg-success
                                             {% elif session_state in ['pending', 'placing'] %}bg-warning text-white
-                                            {% elif session_state == 'error' %}bg-danger
+                                            {% elif session_state == 'error' %}bg-danger text-white
                                             {% else %}bg-secondary{% endif %}">
                                             {{ session_state }}
                                         </span>
@@ -105,9 +105,9 @@
                                                 <td><small class="dcv-event-impact text-muted"></small></td>
                                                 <td>
                                                     <span class="dcv-event-status me-1"></span>
-                                                    {% if ev.event_type == 'session-ready' %}<span class="badge bg-success text-white"">{{ ev.event_type }}</span>
-                                                    {% elif ev.event_type == 'session-failed' %}<span class="badge bg-danger text-white"">{{ ev.event_type }}</span>
-                                                    {% elif ev.event_type == 'bootstrap-checkpoint' %}<span class="badge bg-primary text-white"">{{ ev.event_type }}</span>
+                                                    {% if ev.event_type == 'session-ready' %}<span class="badge bg-success text-white">{{ ev.event_type }}</span>
+                                                    {% elif ev.event_type in ['session-failed', 'placement_failed'] %}<span class="badge bg-danger text-white">{{ ev.event_type }}</span>
+                                                    {% elif ev.event_type == 'bootstrap-checkpoint' %}<span class="badge bg-primary text-white">{{ ev.event_type }}</span>
                                                     {% elif ev.event_type == 'bootstrap-status' %}<span class="badge bg-info text-white">{{ ev.event_type }}</span>
                                                     {% else %}<span class="badge bg-secondary text-white">{{ ev.event_type }}</span>
                                                     {% endif %}
@@ -556,7 +556,7 @@
     function eventTypeBadge(eventType) {
         var cls = 'bg-secondary';
         if (eventType === 'session-ready') cls = 'bg-success';
-        else if (eventType === 'session-failed') cls = 'bg-danger';
+        else if (eventType === 'session-failed' || eventType === 'placement_failed') cls = 'bg-danger text-white';
         else if (eventType === 'bootstrap-checkpoint') cls = 'bg-primary';
         else if (eventType === 'bootstrap-status') cls = 'bg-info text-white';
         return '<span class="badge ' + cls + '">' + escapeText(eventType) + '</span>';

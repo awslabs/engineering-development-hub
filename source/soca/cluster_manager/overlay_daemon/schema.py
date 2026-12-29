@@ -284,6 +284,13 @@ def _validate_peer_v1(item: dict) -> Peer:
         ),
         lifecycle_history=list(item.get("lifecycle_history", [])),
         endpoint_ipv6=item.get("endpoint_ipv6"),
+        # Additive, so it is read by the v1 validator rather than behind a
+        # version bump: a row written before the field existed reads as "", and
+        # a daemon too old to know the field ignores the attribute and publishes
+        # none of its own. Both of those compare unequal to a real fingerprint,
+        # so a mixed-version mesh renders no PSK on either end of such a pair,
+        # which is the safe answer rather than a one-sided key.
+        psk_fingerprint=item.get("psk_fingerprint", "") or "",
         schema_version=int(item.get("schema_version", 1)),
         min_compatible_version=int(item.get("min_compatible_version", 1)),
         revision=int(item.get("revision", 0)),

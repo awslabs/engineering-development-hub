@@ -229,7 +229,7 @@ print(req.json())
                                 <div class="alert alert-danger">
                                     {% trans token='<strong class="apiToken blurred">' ~ user_token ~ '</strong>'|safe, show_btn='<button class="btn btn-sm btn-primary toggleTokenBtn" onclick="toggleToken()">' ~ _("Show") ~ '</button>'|safe %}Generating a new API key will invalidate the previous key ({{ token }} {{ show_btn }}).{% endtrans %}
                                     <hr>
-                                    <strong>{{ _("Any script authenticating to SOCA using this key will return") }} <code>{{ _("HTTP 401/Unauthorized") }}</code>.
+                                    <strong>{{ _("Any script authenticating to EDH using this key will return") }} <code>{{ _("HTTP 401/Unauthorized") }}</code>.
                                         <br>{{ _("To prevent outage, you must update all your scripts (if any) with the new key") }}</strong>.<br>
                                     <hr>
                                     <form action="/reset_api_key" method="post">

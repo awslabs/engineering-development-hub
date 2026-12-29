@@ -82,6 +82,7 @@ EXCLUDE_PER_SESSION_PREFIXES: tuple[str, ...] = (
     "/job/KeepForever",
     "/job/TerminateWhenIdle",
     "/dcv/Session",  # catches /dcv/SessionId, /dcv/SessionName, /dcv/SessionOwner, /dcv/SessionType
+    "/dcv/LocalAdminPassword",
 )
 
 

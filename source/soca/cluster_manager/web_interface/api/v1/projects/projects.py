@@ -33,6 +33,7 @@ from utils.error import SocaError
 from utils.cast import SocaCastEngine
 from utils.response import SocaResponse
 from utils.http_client import SocaHttpClient
+from utils.directory_existence import existing_identities
 from flask import request
 from flask_babel import gettext as _
 from sqlalchemy.orm import joinedload
@@ -112,7 +113,7 @@ class ProjectsManager(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: admin
           - name: X-EDH-TOKEN
             in: header
@@ -120,7 +121,7 @@ class ProjectsManager(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA authentication token
+            description: EDH authentication token
             example: abc123token
           - name: project_id
             in: query
@@ -155,7 +156,7 @@ class ProjectsManager(Resource):
         parser.add_argument("project_id", type=str, location="args")
         args = parser.parse_args()
 
-        logger.debug(f"List SOCA projects with {request.args}")
+        logger.debug(f"List EDH projects with {request.args}")
         _project_info = {}
         if args["project_id"] is None:
             _list_project_profiles = Projects.query.filter_by(is_active=True).options(
@@ -222,7 +223,7 @@ class ProjectsManager(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: admin
           - name: X-EDH-TOKEN
             in: header
@@ -230,7 +231,7 @@ class ProjectsManager(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA authentication token
+            description: EDH authentication token
             example: abc123token
         requestBody:
           required: true
@@ -474,28 +475,48 @@ class ProjectsManager(Resource):
             # Populate membership table
             try:
                 # Indivirual users (allow/deny)
-                _list_all_users = SocaHttpClient(
+                _headers = {
+                    "X-EDH-TOKEN": request.headers.get("X-EDH-TOKEN"),
+                    "X-EDH-USER": request.headers.get("X-EDH-USER"),
+                }
+                _found_users = existing_identities(
                     endpoint="/api/ldap/users",
-                    headers={
-                        "X-EDH-TOKEN": request.headers.get("X-EDH-TOKEN"),
-                        "X-EDH-USER": request.headers.get("X-EDH-USER"),
-                    },
-                ).get()
-                logger.debug(f"List all SOCA Users {_list_all_users}")
-                if _list_all_users.get("success") is False:
+                    names=[
+                        _u
+                        for _u in list(_allowed_users or []) + list(_denied_users or [])
+                        if _u and _u.strip() != "*"
+                    ],
+                    headers=_headers,
+                )
+                if not _found_users.success:
                     return SocaError.GENERIC_ERROR(
-                        helper="Project created, but unable to manage group membership, unable to list SOCA users"
+                        helper=f"Project created, but unable to manage group membership, unable to verify EDH users: {_found_users.message}"
                     ).as_flask()
-                else:
-                    _valid_users = list(_list_all_users.get("message").keys())
-                    _valid_users.append("*")  # add wildcard as valid option
+                _valid_users = list(_found_users.message)
+                _valid_users.append("*")  # add wildcard as valid option
+
+                # Both lookups run before any membership is written, so a
+                # failed lookup cannot leave a partial set. The writes below are
+                # held to one commit, so a failed write cannot either.
+                _found_groups = existing_identities(
+                    endpoint="/api/ldap/groups",
+                    names=list(_allowed_groups or []) + list(_denied_groups or []),
+                    headers=_headers,
+                )
+                if not _found_groups.success:
+                    return SocaError.GENERIC_ERROR(
+                        helper=f"Project created, but unable to manage group membership, unable to verify EDH groups: {_found_groups.message}"
+                    ).as_flask()
+                _valid_groups = list(_found_groups.message)
 
                 if _allowed_users:
                     logger.info(
                         f"Adding {_allowed_users} membership (allow) to {_new_project_creation.id}"
                     )
                     _allowed_users = [
-                        user for user in _allowed_users if user in _valid_users
+                        user.strip()
+                        for user in _allowed_users
+                        if user.strip() in _valid_users
                     ]
                     logger.info(
                         f"List of user to add (ALLOW) to project after removing any invalid soca users: {_allowed_users}"
@@ -511,14 +532,15 @@ class ProjectsManager(Resource):
                         for user in _allowed_users
                     ]
                     db.session.add_all(allow_memberships)
-                    db.session.commit()
 
                 if _denied_users:
                     logger.info(
                         f"Adding {_denied_users} membership (deny) to {_new_project_creation.id}"
                     )
                     _denied_users = [
-                        user for user in _denied_users if user in _valid_users
+                        user.strip()
+                        for user in _denied_users
+                        if user.strip() in _valid_users
                     ]
                     logger.info(
                         f"List of user to add (DENY) to project after removing any invalid soca users: {_denied_users}"
@@ -534,30 +556,17 @@ class ProjectsManager(Resource):
                         for user in _denied_users
                     ]
                     db.session.add_all(deny_memberships)
-                    db.session.commit()
 
-                # Groups users (allow/deny)
-                _list_all_groups = SocaHttpClient(
-                    endpoint="/api/ldap/groups",
-                    headers={
-                        "X-EDH-TOKEN": request.headers.get("X-EDH-TOKEN"),
-                        "X-EDH-USER": request.headers.get("X-EDH-USER"),
-                    },
-                ).get()
-                logger.debug(f"List all SOCA Groups {_list_all_users}")
-                if _list_all_groups.get("success") is False:
-                    return SocaError.GENERIC_ERROR(
-                        helper="Project created, but unable to manage group membership, unable to list SOCA groups"
-                    ).as_flask()
-                else:
-                    _valid_groups = list(_list_all_groups.get("message").keys())
+                # Groups users (allow/deny). Verified above, before any commit.
 
                 if _allowed_groups:
                     logger.info(
                         f"Adding {_allowed_groups} membership (allow) to {_new_project_creation.id}"
                     )
                     _allowed_groups = [
-                        group for group in _allowed_groups if group in _valid_groups
+                        group.strip()
+                        for group in _allowed_groups
+                        if group.strip() in _valid_groups
                     ]
                     logger.info(
                         f"List of group to add (ALLOW) to project after removing any invalid soca group: {_allowed_groups}"
@@ -573,14 +582,15 @@ class ProjectsManager(Resource):
                         for group in _allowed_groups
                     ]
                     db.session.add_all(allow_group_memberships)
-                    db.session.commit()
 
                 if _denied_groups:
                     logger.info(
                         f"Adding {_denied_groups} membership (deny) to {_new_project_creation.id}"
                     )
                     _denied_groups = [
-                        group for group in _denied_groups if group in _valid_groups
+                        group.strip()
+                        for group in _denied_groups
+                        if group.strip() in _valid_groups
                     ]
                     logger.info(
                         f"List of group to add (DENY) to project after removing any invalid soca users: {_denied_groups}"
@@ -596,7 +606,12 @@ class ProjectsManager(Resource):
                         for group in _denied_groups
                     ]
                     db.session.add_all(deny_memberships)
-                    db.session.commit()
+
+                # One commit for every membership added above. Committing each
+                # block separately left users persisted without their groups
+                # when a later block failed, and the rollback below could not
+                # undo a commit that had already completed.
+                db.session.commit()
 
             except Exception as err:
                 logger.error(
@@ -636,7 +651,7 @@ class ProjectsManager(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: admin
           - name: X-EDH-TOKEN
             in: header
@@ -644,7 +659,7 @@ class ProjectsManager(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA authentication token
+            description: EDH authentication token
             example: abc123token
         requestBody:
           required: true
@@ -806,7 +821,7 @@ class ProjectsManager(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: admin
           - name: X-EDH-TOKEN
             in: header
@@ -814,7 +829,7 @@ class ProjectsManager(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA authentication token
+            description: EDH authentication token
             example: abc123token
         requestBody:
           required: true
@@ -1120,35 +1135,35 @@ class ProjectsManager(Resource):
                 new_members = allowed_users_set | denied_users_set | allowed_groups_set | denied_groups_set
 
                 # Validate entries
-                _list_all_users = SocaHttpClient(
+                _headers = {
+                    "X-EDH-TOKEN": request.headers.get("X-EDH-TOKEN"),
+                    "X-EDH-USER": request.headers.get("X-EDH-USER"),
+                }
+                _found_users = existing_identities(
                     endpoint="/api/ldap/users",
-                    headers={
-                        "X-EDH-TOKEN": request.headers.get("X-EDH-TOKEN"),
-                        "X-EDH-USER": request.headers.get("X-EDH-USER"),
-                    },
-                ).get()
-
-                if not _list_all_users.get("success"):
+                    names=[
+                        _n
+                        for (_n, _t, _st) in new_members
+                        if _t == "user" and _n != "*"
+                    ],
+                    headers=_headers,
+                )
+                if not _found_users.success:
                     return SocaError.GENERIC_ERROR(
-                        helper="Project edited, but unable to manage project membership, unable to list SOCA users"
+                        helper=f"Project edited, but unable to manage project membership, unable to verify EDH users: {_found_users.message}"
                     ).as_flask()
+                _valid_users = set(_found_users.message) | {"*"}
 
-                _valid_users = set(_list_all_users.get("message").keys()) | {"*"}
-
-                _list_all_groups = SocaHttpClient(
+                _found_groups = existing_identities(
                     endpoint="/api/ldap/groups",
-                    headers={
-                        "X-EDH-TOKEN": request.headers.get("X-EDH-TOKEN"),
-                        "X-EDH-USER": request.headers.get("X-EDH-USER"),
-                    },
-                ).get()
-
-                if not _list_all_groups.get("success"):
+                    names=[_n for (_n, _t, _st) in new_members if _t == "group"],
+                    headers=_headers,
+                )
+                if not _found_groups.success:
                     return SocaError.GENERIC_ERROR(
-                        helper="Project edited, but unable to manage group membership, unable to list SOCA groups"
+                        helper=f"Project edited, but unable to manage group membership, unable to verify EDH groups: {_found_groups.message}"
                     ).as_flask()
-
-                _valid_groups = set(_list_all_groups.get("message").keys())
+                _valid_groups = set(_found_groups.message)
 
                 # Filter out invalid identities
                 new_members = {

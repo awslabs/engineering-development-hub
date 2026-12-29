@@ -80,7 +80,10 @@ def resolve_launch_ami(source_ami_id: str, region: str = None) -> SocaResponse:
             return SocaResponse(success=True, message=_row.owned_ami_id)
     except Exception as e:
         # Fail-safe: structured-log the error but still pass through to source so launches never break
-        SocaError.DB_ERROR(helper=f"resolve_launch_ami query failed for {source_ami_id} in {region}: {e}")
+        SocaError.DB_ERROR(
+            query="SELECT base_image_registry",
+            helper=f"resolve_launch_ami query failed for {source_ami_id} in {region}: {e}",
+        )
     return SocaResponse(success=True, message=source_ami_id)
 
 
@@ -107,5 +110,8 @@ def list_status(region: str = None) -> SocaResponse:
             ).all()
         ]
     except Exception as e:
-        return SocaError.DB_ERROR(helper=f"BaseImageAcceleration status query failed: {e}")
+        return SocaError.DB_ERROR(
+            query="SELECT base_image_acceleration",
+            helper=f"BaseImageAcceleration status query failed: {e}",
+        )
     return SocaResponse(success=True, message=out)

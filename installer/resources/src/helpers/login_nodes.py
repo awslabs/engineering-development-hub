@@ -22,6 +22,7 @@ from aws_cdk import (
 from types import SimpleNamespace
 
 from helpers import storage as storage_helper, user_data as user_data_helper
+from helpers.ami_launch_probe import PROBE_REJECTED
 import pathlib
 import logging
 
@@ -185,6 +186,14 @@ def login_nodes(
         f"LoginNode - Selected instance type: {_selected_instance} / Arch: {_instance_arch}"
     )
 
+    if not _selected_instance:
+        raise ValueError(
+            f"No {user_specified_variables.base_os} instance available for "
+            f"{_instance_arch} in {user_specified_variables.region}, needed to deploy "
+            f"the login node. Set Config.login_node.instance_type to a type the region "
+            f"offers."
+        )
+
     # Do we have any configuration over-rides in the login_node.ami.<arch> configuration?
     _desired_ami: str = get_config_key(
         key_name=f"Config.login_node.ami.{_instance_arch}",
@@ -255,6 +264,34 @@ def login_nodes(
             if _volume_throughput:
                 _volume_throughput = None
 
+    # _desired_ami can be a config override select_best_instance() never saw, so
+    # the pair is probed here with the configured root size.
+    _root_device_name: str = scope.return_ebs_volume_name(
+        base_os=user_specified_variables.base_os
+    )
+    _configured_volume_size: int = get_config_key(
+        key_name="Config.login_node.volume_size",
+        expected_type=int,
+        required=False,
+        default=50,
+    )
+    _ami_probe = scope.probe_instance_against_ami(
+        instance_type=_selected_instance,
+        image_id=_desired_ami,
+        region=user_specified_variables.region,
+        root_device_name=_root_device_name,
+        volume_size=_configured_volume_size,
+    )
+    if _ami_probe.get("verdict") == PROBE_REJECTED:
+        raise ValueError(
+            f"AMI {_desired_ami} cannot launch on {_selected_instance}, needed to "
+            f"deploy the login node ({_ami_probe.get('code')}: "
+            f"{_ami_probe.get('message')}). Set Config.login_node.instance_type to a "
+            f"type this AMI permits, or Config.login_node.ami.{_instance_arch} to a "
+            f"different image."
+        )
+    _volume_size: int = _ami_probe.get("volume_size") or _configured_volume_size
+
     _login_node_launch_template = ec2.LaunchTemplate(
         scope,
         "LoginNodeLT",
@@ -272,9 +309,7 @@ def login_nodes(
         role=scope.soca_resources["login_node_role"],
         block_devices=[
             ec2.BlockDevice(
-                device_name=scope.return_ebs_volume_name(
-                    base_os=user_specified_variables.base_os
-                ),
+                device_name=_root_device_name,
                 volume=ec2.BlockDeviceVolume(
                     ebs_device=ec2.EbsDeviceProps(
                         encrypted=True,
@@ -287,12 +322,7 @@ def login_nodes(
                             if _ebs_volume_key_id
                             else None
                         ),
-                        volume_size=get_config_key(
-                            key_name="Config.login_node.volume_size",
-                            expected_type=int,
-                            required=False,
-                            default=50,
-                        ),
+                        volume_size=_volume_size,
                         volume_type=_volume_type,
                         iops=_volume_iops if _volume_iops else None,
                         throughput=(
@@ -432,6 +462,22 @@ def login_nodes(
         f"LoginNode SSH port: Front: {_login_node_ssh_back_port} / Back: {_login_node_ssh_front_port}"
     )
 
+    # Health-check SSH via the webshell service's /healthz/sshd endpoint, not
+    # by connecting to the SSH port: a TCP probe that closes without
+    # negotiating makes sshd log two records per check, ~51840 per login node
+    # per day. The endpoint reads the kernel socket table instead.
+    #
+    # Dedicated path, NOT /healthz, which also checks tmux and controller
+    # reachability -- a controller outage must not drop SSH rotation. The
+    # tradeoff: SSH rotation now depends on edh-webshell being alive, which is
+    # supervised (Restart=on-failure, RestartSec=5s) and always installed here.
+    _webshell_health_port: int = get_config_key(
+        key_name="Config.webshell.health_port",
+        expected_type=int,
+        required=False,
+        default=919,
+    )
+
     _login_node_target_groups = elbv2.NetworkTargetGroup(
         scope,
         f"{user_specified_variables.cluster_id}-LoginNodesTargetGroup",
@@ -442,7 +488,13 @@ def login_nodes(
         targets=[_login_node_asg],
         target_group_name=f"{user_specified_variables.cluster_id}-LoginNodes",
         health_check=elbv2.HealthCheck(
-            port=str(_login_node_ssh_back_port), protocol=elbv2.Protocol.TCP
+            port=str(_webshell_health_port),
+            protocol=elbv2.Protocol.HTTP,
+            path="/healthz/sshd",
+            # Pinned rather than left to the 200-399 default. The endpoint
+            # answers 200 or 503 and nothing else, and an unpinned matcher
+            # would quietly accept a 3xx if the endpoint ever grew a redirect.
+            healthy_http_codes="200",
         ),
         connection_termination=True,
     )

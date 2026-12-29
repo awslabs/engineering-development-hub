@@ -54,14 +54,14 @@ class VirtualDesktopProfilesManager(Resource):
             schema:
               type: string
               example: "admin.user"
-            description: SOCA username for authentication (must be admin)
+            description: EDH username for authentication (must be admin)
           - in: header
             name: X-EDH-TOKEN
             required: true
             schema:
               type: string
               example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-            description: SOCA authentication token
+            description: EDH authentication token
           - in: query
             name: profile_id
             required: false
@@ -197,14 +197,14 @@ class VirtualDesktopProfilesManager(Resource):
             schema:
               type: string
               example: "admin.user"
-            description: SOCA username for authentication (must be admin)
+            description: EDH username for authentication (must be admin)
           - in: header
             name: X-EDH-TOKEN
             required: true
             schema:
               type: string
               example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:
@@ -252,7 +252,7 @@ class VirtualDesktopProfilesManager(Resource):
                       example: true
                     message:
                       type: string
-                      example: "Engineering Profile registered successfully in SOCA"
+                      example: "Engineering Profile registered successfully in EDH"
           '400':
             description: Invalid request parameters
             content:
@@ -446,7 +446,7 @@ class VirtualDesktopProfilesManager(Resource):
 
         return SocaResponse(
             success=True,
-            message=_(f"{_profile_name} registered successfully in SOCA"),
+            message=_(f"{_profile_name} registered successfully in EDH"),
         ).as_flask()
 
     @admin_api
@@ -468,14 +468,14 @@ class VirtualDesktopProfilesManager(Resource):
             schema:
               type: string
               example: "admin.user"
-            description: SOCA username for authentication (must be admin)
+            description: EDH username for authentication (must be admin)
           - in: header
             name: X-EDH-TOKEN
             required: true
             schema:
               type: string
               example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:
@@ -502,7 +502,7 @@ class VirtualDesktopProfilesManager(Resource):
                       example: true
                     message:
                       type: string
-                      example: "VDI Profile removed from SOCA"
+                      example: "VDI Profile removed from EDH"
           '400':
             description: Missing or invalid profile ID
             content:
@@ -616,9 +616,9 @@ class VirtualDesktopProfilesManager(Resource):
                     helper=f"Unable to deactivate software stack {_profile_id} due to {err}",
                 ).as_flask()
 
-            logger.info(f"VDI Profile deleted from SOCA")
+            logger.info(f"VDI Profile deleted from EDH")
             return SocaResponse(
-                success=True, message=_(f"VDI Profile removed from SOCA")
+                success=True, message=_(f"VDI Profile removed from EDH")
             ).as_flask()
 
         else:
@@ -645,14 +645,14 @@ class VirtualDesktopProfilesManager(Resource):
             schema:
               type: string
               example: "admin.user"
-            description: SOCA username for authentication (must be admin)
+            description: EDH username for authentication (must be admin)
           - in: header
             name: X-EDH-TOKEN
             required: true
             schema:
               type: string
               example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:

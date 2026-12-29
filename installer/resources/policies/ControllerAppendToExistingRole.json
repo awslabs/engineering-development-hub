@@ -15,6 +15,14 @@
             "Resource": "arn:%%AWS_PARTITION%%:elasticloadbalancing:%%AWS_REGION%%:%%AWS_ACCOUNT_ID%%:listener/app/%%CLUSTER_ID%%*/*/*",
             "Effect": "Allow"
         },
+        {
+            "Sid": "CryptoApplyTlsPolicyToOwnListener",
+            "Action": [
+                "elasticloadbalancing:ModifyListener"
+            ],
+            "Resource": "arn:%%AWS_PARTITION%%:elasticloadbalancing:%%AWS_REGION%%:%%AWS_ACCOUNT_ID%%:listener/app/%%CLUSTER_ID%%*/*/*",
+            "Effect": "Allow"
+        },
        {
             "Condition": {
                 "StringLikeIfExists": {
@@ -55,6 +63,28 @@
                 "arn:%%AWS_PARTITION%%:fsx:%%AWS_REGION%%:%%AWS_ACCOUNT_ID%%:file-system/*"
             ],
             "Effect": "Allow"
+        },
+        {
+            "Sid": "ReadManagedPrefixListsNoResourceLevel",
+            "Action": [
+                "ec2:DescribeManagedPrefixLists"
+            ],
+            "Resource": "*",
+            "Effect": "Allow"
+        },
+        {
+            "Sid": "ManageThisClustersClientPrefixListEntries",
+            "Action": [
+                "ec2:GetManagedPrefixListEntries",
+                "ec2:ModifyManagedPrefixList"
+            ],
+            "Resource": "arn:%%AWS_PARTITION%%:ec2:%%AWS_REGION%%:%%AWS_ACCOUNT_ID%%:prefix-list/*",
+            "Effect": "Allow",
+            "Condition": {
+                "StringEquals": {
+                    "aws:ResourceTag/edh:ClusterId": "%%CLUSTER_ID%%"
+                }
+            }
         }
     ]
 }

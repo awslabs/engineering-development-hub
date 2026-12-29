@@ -4,6 +4,7 @@
 import os
 import sys
 import re
+from flask import g, session
 from flask_restful import Resource, reqparse
 import logging
 from decorators import private_api, feature_flag
@@ -14,7 +15,10 @@ from utils.cast import SocaCastEngine
 from utils.validators import Validators
 from utils.hpc.job_fetcher import SocaHpcJobFetcher
 from utils.hpc.job_dependencies import describe_wait_reason, parse_pbs_depend
+from utils.hpc.job_scope import resolve_job_scope
+from utils.datamodels.hpc.job_scope_result import SocaJobScopeResult
 from utils.datamodels.hpc.scheduler import get_schedulers
+from utils.group_resolver import is_sudoer
 from utils.config import SocaConfig
 import json
 
@@ -22,6 +26,91 @@ logger = logging.getLogger("soca_logger")
 
 # Server-side allowlist for identifier-style query args (matches the documented OpenAPI pattern)
 _ARG_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+
+# Internal caller injected by the API decorators; it is not a directory user.
+INTERNAL_CALLER = "_root"
+
+
+def _project_peers(caller: str) -> set:
+    """User-member peers across the caller's shared projects (+ self)."""
+    _peers = {caller}
+    try:
+        from models import Projects
+        from extensions import db
+
+        _groups = session.get("groups", []) or []
+        _project_ids = Projects.get_allowed_projects_for_user(
+            db_session=db.session, user_name=caller, groups=_groups
+        )
+        if _project_ids:
+            for _project in (
+                db.session.query(Projects).filter(Projects.id.in_(_project_ids)).all()
+            ):
+                _peers.update(_project.allowed_users)
+    except Exception as err:
+        logger.error(
+            f"Unable to resolve project peers for {caller}, defaulting to self only: {err}"
+        )
+    return _peers
+
+
+def resolve_caller_job_scope(requested_user: str = None) -> SocaResponse:
+    """Resolve the authenticated caller's job visibility ceiling.
+
+    Shared by the jobs listing and the single-job lookup so both honor
+    /configuration/HPC/JobListing/VisibilityScope. The SocaJobScopeResult is carried
+    in the response message; a caller that cannot be resolved gets the narrowest
+    ceiling rather than an error, so this never reports failure.
+    """
+    _caller = getattr(g, "authenticated_user", None) or ""
+
+    if _caller == INTERNAL_CALLER:
+        return SocaResponse(
+            success=True,
+            message=SocaJobScopeResult(
+                effective_user=requested_user or None, allowed_owners=None
+            ),
+        )
+
+    _posture_resp = SocaConfig(
+        key="/configuration/HPC/JobListing/VisibilityScope"
+    ).get_value(default="all")
+    _posture_raw = (
+        _posture_resp.get("message") if _posture_resp.get("success") is True else "all"
+    )
+    _posture_cast = SocaCastEngine(data=_posture_raw).cast_as(expected_type=str)
+    _posture = (
+        _posture_cast.get("message").strip().lower()
+        if _posture_cast.get("success") is True
+        else "all"
+    )
+
+    if not Validators.is_string_not_empty(value=_caller):
+        logger.error("No authenticated caller resolved, restricting job visibility")
+        return SocaResponse(
+            success=True,
+            message=SocaJobScopeResult(effective_user=_caller, allowed_owners=set()),
+        )
+
+    _is_admin = is_sudoer(login=_caller)
+
+    _peers = None
+    if not _is_admin and _posture == "project":
+        _peers = _project_peers(caller=_caller)
+
+    _scope_resp = resolve_job_scope(
+        caller=_caller,
+        is_admin=_is_admin,
+        posture=_posture,
+        requested_user=requested_user,
+        project_peers=_peers,
+    )
+    if _scope_resp.get("success") is True:
+        return SocaResponse(success=True, message=_scope_resp.get("message"))
+    return SocaResponse(
+        success=True,
+        message=SocaJobScopeResult(effective_user=_caller, allowed_owners={_caller}),
+    )
 
 
 def _job_state_upper(job: dict) -> str:
@@ -84,7 +173,7 @@ class Jobs(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: admin
           - name: X-EDH-TOKEN
             in: header
@@ -92,7 +181,7 @@ class Jobs(Resource):
               type: string
               minLength: 1
             required: true
-            description: SOCA authentication token
+            description: EDH authentication token
             example: abc123token
           - name: user
             in: query
@@ -163,12 +252,12 @@ class Jobs(Resource):
           '401':
             description: Authentication required
           '500':
-            description: SOCA scheduler error or JSON parsing failure
+            description: EDH scheduler error or JSON parsing failure
         """
         parser = reqparse.RequestParser()
         parser.add_argument("user", type=str, location="args")
         parser.add_argument("queue", type=str, location="args")
-        parser.add_argument("scheduler_id", type=str, location="args")
+        parser.add_argument("scheduler_id", type=str, location="args", default="all")
         parser.add_argument("include_finished", type=str, location="args")
         parser.add_argument("since", type=int, location="args")
         parser.add_argument("until", type=int, location="args")
@@ -184,6 +273,10 @@ class Jobs(Resource):
                 return SocaError.GENERIC_ERROR(
                     helper=f"Invalid {_label}: must match ^[a-zA-Z0-9._-]+$"
                 ).as_flask()
+        _scope = resolve_caller_job_scope(requested_user=_user).get("message")
+        _user = _scope.effective_user or ""
+        _allowed_owners = _scope.allowed_owners
+
         _inc_cast = SocaCastEngine(data=args.get("include_finished")).cast_as(bool)
         _include_finished = (
             _inc_cast.get("message") is True if _inc_cast.get("success") is True else False
@@ -235,11 +328,11 @@ class Jobs(Resource):
                     queue=None if not _queue else _queue,
                     user=None if not _user else _user,
                     include_finished=_include_finished,
+                    finished_since=_since,
+                    finished_until=_until,
+                    finished_limit=_max_rows,
                 )
                 if _get_jobs_response.get("success") is True:
-                    logger.debug(
-                        f"Retrieved jobs: {_get_jobs_response.get('message')=}"
-                    )
                     _get_jobs = _get_jobs_response.get("message")
                     if not _get_jobs:
                         logger.info(
@@ -266,6 +359,13 @@ class Jobs(Resource):
                         f"Unable to retrieve jobs for {_queue=} / {_user=} on {_scheduler.identifier} due to {_get_jobs_response.get('message')}"
                     )
                     _unsuccessful_schedulers.append(_scheduler.identifier)
+
+            if _allowed_owners is not None:
+                _all_jobs = [
+                    _job
+                    for _job in _all_jobs
+                    if _job.get("job_owner") in _allowed_owners
+                ]
 
             # Server coarse-bound (D5): active jobs always returned in full;
             # finished jobs are windowed by since/until then capped to max_rows (newest first)

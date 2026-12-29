@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from utils.response import SocaResponse
 from decorators import private_api, feature_flag
 from utils.error import SocaError
+from utils.session_authz import is_session_admin
 from models import db, VirtualDesktopSessions
 import utils.aws.boto3_wrapper as utils_boto3
 from utils.aws.cloudformation_client import SocaCfnClient
@@ -65,7 +66,7 @@ class DeleteVirtualDesktop(Resource):
               minLength: 1
               maxLength: 64
               pattern: '^[a-zA-Z0-9._-]+$'
-            description: SOCA username for authentication
+            description: EDH username for authentication
             example: "john.doe"
           - name: X-EDH-TOKEN
             in: header
@@ -74,7 +75,7 @@ class DeleteVirtualDesktop(Resource):
               type: string
               minLength: 1
               maxLength: 256
-            description: SOCA authentication token
+            description: EDH authentication token
             example: "abc123token456"
         requestBody:
           required: true
@@ -224,21 +225,25 @@ class DeleteVirtualDesktop(Resource):
         if user is None:
             return SocaError.CLIENT_MISSING_HEADER(header="X-EDH-USER").as_flask()
 
-        # Admin can delete any user's session. Admin is either the programmatic
-        # root key (API_ROOT_KEY) or a sudoers user in the web session.
-        # Regular users can only delete their own.
-        import config
-        token = request.headers.get("X-EDH-TOKEN", "")
-        is_admin = token == config.Config.API_ROOT_KEY or session.get("sudoers", False) is True
-        if is_admin:
-            logger.info(f"Admin delete: actor={user!r} session_uuid={session_uuid}")
-            _check_session = VirtualDesktopSessions.query.filter_by(
-                session_uuid=session_uuid, is_active=True
-            ).first()
-        else:
-            _check_session = VirtualDesktopSessions.query.filter_by(
-                session_owner=user, session_uuid=session_uuid, is_active=True
-            ).first()
+        # Regular users can only delete their own. An admin may delete any user's
+        # session: the programmatic root key, or a live sudoers lookup.
+        _check_session = VirtualDesktopSessions.query.filter_by(
+            session_owner=user, session_uuid=session_uuid, is_active=True
+        ).first()
+        if _check_session is None:
+            import config
+            token = request.headers.get("X-EDH-TOKEN", "")
+            is_admin = (
+                token == config.Config.API_ROOT_KEY
+                or is_session_admin(user=user)
+            )
+            if is_admin:
+                logger.info(
+                    f"Admin delete: actor={user!r} session_uuid={session_uuid}"
+                )
+                _check_session = VirtualDesktopSessions.query.filter_by(
+                    session_uuid=session_uuid, is_active=True
+                ).first()
         if _check_session:
             _stack_name = _check_session.stack_name
             # Terminate instance
@@ -257,11 +262,15 @@ class DeleteVirtualDesktop(Resource):
                 # Broker keys deleteSessions on its OWN session Id, not the
                 # SOCA uuid (the uuid is the broker session Name). Resolve it
                 # while the agent is still alive (describeSessions still lists it).
-                _sess = _broker.find_session_by_name(session_uuid)
+                _sess = _broker.find_session_for_desktop(
+                    name=session_uuid,
+                    owner=_check_session.session_owner,
+                    instance_id=_check_session.instance_id,
+                )
                 if _sess:
                     _close = _broker.delete_session(
                         session_id=_sess["Id"],
-                        owner=_sess.get("Owner", _check_session.session_owner),
+                        owner=_check_session.session_owner,
                     )
                     if _close.success:
                         logger.info(f"Broker closeSession ok for {session_uuid}")
@@ -308,9 +317,9 @@ class DeleteVirtualDesktop(Resource):
                     f"(no instance or stack to tear down)"
                 )
                 vdi_pool_allocator.release_reservation(
-                    _check_session.software_stack_id,
-                    _check_session.instance_type,
-                    session_uuid,
+                    stack_id=_check_session.software_stack_id,
+                    instance_type=_check_session.instance_type,
+                    session_uuid=session_uuid,
                 )
             # Pool-served desktops have no CloudFormation stack -- the instance
             # was claimed from a pool ASG and detached. Terminate it directly.

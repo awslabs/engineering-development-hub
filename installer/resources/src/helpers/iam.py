@@ -91,9 +91,9 @@ def iam_roles(
         # than have each feature bolt on its own per-table grant (whack-a-mole +
         # IAM bloat), grant the controller a single cluster-prefixed wildcard.
         # All EDH tables are named <cluster_id>-* (the cluster_id value already
-        # carries any environment prefix, e.g. edh-share1), so the trailing
-        # hyphen keeps this scoped to THIS cluster (edh-share1-* does not match
-        # edh-share10-*). NOTE: this is a CONTROLLER-WIDE grant. Lambdas and
+        # carries any environment prefix), so the trailing hyphen keeps this
+        # scoped to THIS cluster (<cluster_id>-* does not match a cluster whose
+        # id extends it). NOTE: this is a CONTROLLER-WIDE grant. Lambdas and
         # other roles stay per-table scoped to least privilege.
         scope.soca_resources["controller_role"].attach_inline_policy(
             iam.Policy(
@@ -370,6 +370,8 @@ def iam_roles(
         ),
         "%%VPC_ID%%": scope.soca_resources["vpc"].vpc_id,
         "%%CLUSTER_ID%%": user_specified_variables.cluster_id,
+        # An OpenSearch domain name is lowercase and its ARN is case-sensitive.
+        "%%CLUSTER_ID_LOWER%%": user_specified_variables.cluster_id.lower(),
         "%%VERSION%%": get_config_key("Config.version"),
     }
 
@@ -414,7 +416,7 @@ def iam_roles(
             "attach_to_role": "pcs_node_role",
         }
 
-        # Controller permissions split across 4 managed policies (each
+        # Controller permissions split across 6 managed policies (each
         # has its own 6144-byte cap, decoupled from the 10240-byte
         # inline aggregate). Buckets are semantic, not just byte-balanced.
         policy_templates["ControllerEC2ReadPolicy"] = {
@@ -427,6 +429,11 @@ def iam_roles(
             "attach_to_role": "controller_role",
             "policy_type": "managed",
         }
+        policy_templates["ControllerPCSPolicy"] = {
+            "template": "../policies/ControllerPCS.json",
+            "attach_to_role": "controller_role",
+            "policy_type": "managed",
+        }
         policy_templates["ControllerNetworkingPolicy"] = {
             "template": "../policies/ControllerNetworking.json",
             "attach_to_role": "controller_role",
@@ -434,6 +441,16 @@ def iam_roles(
         }
         policy_templates["ControllerServicesPolicy"] = {
             "template": "../policies/ControllerServices.json",
+            "attach_to_role": "controller_role",
+            "policy_type": "managed",
+        }
+        policy_templates["ControllerCryptoPolicy"] = {
+            "template": "../policies/ControllerCrypto.json",
+            "attach_to_role": "controller_role",
+            "policy_type": "managed",
+        }
+        policy_templates["ControllerSchedulerDatastorePolicy"] = {
+            "template": "../policies/ControllerSchedulerDatastore.json",
             "attach_to_role": "controller_role",
             "policy_type": "managed",
         }
@@ -469,8 +486,13 @@ def iam_roles(
                 "template": "../policies/ControllerAppendToExistingRole.json",
                 "attach_to_role": "controller_role",
             }
+            policy_templates["ControllerCryptoPolicy"] = {
+                "template": "../policies/ControllerCrypto.json",
+                "attach_to_role": "controller_role",
+                "policy_type": "managed",
+            }
         else:
-            # Same 4-way split for user-supplied roles.
+            # Same 6-way split for user-supplied roles.
             policy_templates["ControllerEC2ReadPolicy"] = {
                 "template": "../policies/ControllerEC2Read.json",
                 "attach_to_role": "controller_role",
@@ -481,6 +503,11 @@ def iam_roles(
                 "attach_to_role": "controller_role",
                 "policy_type": "managed",
             }
+            policy_templates["ControllerPCSPolicy"] = {
+                "template": "../policies/ControllerPCS.json",
+                "attach_to_role": "controller_role",
+                "policy_type": "managed",
+            }
             policy_templates["ControllerNetworkingPolicy"] = {
                 "template": "../policies/ControllerNetworking.json",
                 "attach_to_role": "controller_role",
@@ -488,6 +515,16 @@ def iam_roles(
             }
             policy_templates["ControllerServicesPolicy"] = {
                 "template": "../policies/ControllerServices.json",
+                "attach_to_role": "controller_role",
+                "policy_type": "managed",
+            }
+            policy_templates["ControllerCryptoPolicy"] = {
+                "template": "../policies/ControllerCrypto.json",
+                "attach_to_role": "controller_role",
+                "policy_type": "managed",
+            }
+            policy_templates["ControllerSchedulerDatastorePolicy"] = {
+                "template": "../policies/ControllerSchedulerDatastore.json",
                 "attach_to_role": "controller_role",
                 "policy_type": "managed",
             }
@@ -534,3 +571,93 @@ def iam_roles(
             if policy_data["attach_to_role"] == "backup_role":
                 # handle for BackupSelection DependsOn (lets IAM propagate the role trust)
                 scope.soca_resources["backup_policy"] = _inline_policy
+
+    _grant_external_prefix_list_adoption(
+        scope, user_specified_variables=user_specified_variables
+    )
+
+
+def _grant_external_prefix_list_adoption(scope, *, user_specified_variables) -> None:
+    """Let `edhctl prefix-lists adopt` tag the external list named at install.
+
+    An external --prefix-list-id is a second, independent ingress grant: the
+    security groups point at a list EDH did not create, so it never receives
+    the edh:ClusterId tag the app-level tagging aspect puts on stack resources.
+    The controller's prefix-list reads and writes are conditioned on that tag,
+    so without this the operator can see the list in `edhctl prefix-lists list`
+    and cannot read its entries or change them. Tagging it at install is not an
+    option: CDK cannot tag a resource it did not create, a custom resource
+    doing it would FAIL THE STACK when the permission is absent, and EDH has no
+    stack updates to repair that with. So the tag is applied after install, on
+    request, where a refusal is a message instead of a dead install.
+
+    WHY THIS IS NARROW, AND WHY IT HAS TO BE. Writing edh:ClusterId is writing
+    the condition key that authorizes the Modify grant, so a principal holding
+    it unconditionally can widen its own authorization. commands/keys.py refuses
+    kms:TagResource on exactly that reasoning. Four conditions together bound it,
+    and all four are load bearing -- verified with simulate-custom-policy, where
+    dropping the pinned resource alone makes every untagged prefix list in the
+    account adoptable:
+
+      * the resource is the ARN or ARNs named at install, never prefix-list/*
+      * aws:RequestTag/edh:ClusterId must equal THIS cluster, so the grant
+        cannot be used to claim a list for another one
+      * aws:TagKeys may contain nothing but edh:ClusterId, so no other tag
+        this or any other policy conditions on can be written
+      * ec2:ResourceTag/edh:ClusterId must be ABSENT, so a list another
+        cluster already claimed cannot be taken from it
+
+    Not granted at all when no external list was named, which is the common
+    case: a cluster without --prefix-list-id gains no new permission from this.
+
+    DeleteTags is deliberately absent. Removing the tag narrows access rather
+    than widening it, so it is not the same risk, but a grant loose enough to be
+    useful could strip the tag from this cluster's OWN clients list and leave
+    every client-facing rule pointing at a list the controller can no longer
+    read. Un-adopting is the operator's own call to make.
+    """
+    _nominated = [
+        _pl_id
+        for _pl_id in (
+            getattr(user_specified_variables, "prefix_list_id", None),
+            getattr(user_specified_variables, "prefix_list_id_ipv6", None),
+        )
+        if _pl_id
+    ]
+    if not _nominated:
+        logger.debug(
+            "No external prefix list was named at install; the adoption grant "
+            "is not attached."
+        )
+        return
+
+    # The same region expression the policy templates are substituted with, and
+    # matching it matters rather than being tidy. %%AWS_REGION%% resolves to "*"
+    # in an EU Sovereign (eusc-) deployment, so a hardcoded Aws.REGION here
+    # would pin this statement to a concrete region while the Get and Modify
+    # grants in ControllerNetworking.json stayed region-wildcarded. Adopt would
+    # then be denied on a list the same role can already read and modify.
+    _region = "*" if user_specified_variables.region.startswith("eusc-") else Aws.REGION
+
+    logger.debug("Granting adoption of external prefix lists: %s", _nominated)
+    scope.soca_resources["controller_role"].add_to_principal_policy(
+        iam.PolicyStatement(
+            sid="AdoptExternalPrefixListNamedAtInstall",
+            effect=iam.Effect.ALLOW,
+            actions=["ec2:CreateTags"],
+            resources=[
+                f"arn:{Aws.PARTITION}:ec2:{_region}:{Aws.ACCOUNT_ID}"
+                f":prefix-list/{_pl_id}"
+                for _pl_id in _nominated
+            ],
+            conditions={
+                "StringEquals": {
+                    "aws:RequestTag/edh:ClusterId": (
+                        user_specified_variables.cluster_id
+                    )
+                },
+                "ForAllValues:StringEquals": {"aws:TagKeys": ["edh:ClusterId"]},
+                "Null": {"ec2:ResourceTag/edh:ClusterId": "true"},
+            },
+        )
+    )

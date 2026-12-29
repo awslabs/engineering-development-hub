@@ -47,14 +47,14 @@ class ResizeVirtualDesktop(Resource):
             schema:
               type: string
               example: "john.doe"
-            description: SOCA username for authentication
+            description: EDH username for authentication
           - in: header
             name: X-EDH-TOKEN
             required: true
             schema:
               type: string
               example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-            description: SOCA authentication token
+            description: EDH authentication token
         requestBody:
           required: true
           content:
@@ -207,6 +207,25 @@ class ResizeVirtualDesktop(Resource):
                     session_number=_session_uuid,
                     session_owner=_user,
                     helper=f"Instance type {_instance_type} is not allowed by the software stack. Allowed instance types are: {allowed_instance_types}",
+                ).as_flask()
+
+            # Cluster instance policy, on the same terms as a launch: a resize
+            # is a new instance type on an existing desktop, so it cannot reach
+            # a type the cluster does not permit.
+            from helpers.instance_policy import effective_instance_types
+
+            _policy = effective_instance_types(instance_types=[_instance_type])
+            if _policy.get("success") is False:
+                return SocaError.VIRTUAL_DESKTOP_MODIFY_ERROR(
+                    session_number=_session_uuid,
+                    session_owner=_user,
+                    helper=f"Unable to check {_instance_type} against the cluster instance policy because of {_policy.get('message')}",
+                ).as_flask()
+            if _instance_type not in (_policy.get("message") or []):
+                return SocaError.VIRTUAL_DESKTOP_MODIFY_ERROR(
+                    session_number=_session_uuid,
+                    session_owner=_user,
+                    helper=f"Instance type {_instance_type} is not permitted by the cluster instance policy",
                 ).as_flask()
 
             _instance_id = session_info.instance_id
